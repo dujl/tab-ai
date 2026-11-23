@@ -6,6 +6,10 @@ export function agentEnvironment(secretKeys: string[] = []): NodeJS.ProcessEnv {
     if (
       key.startsWith('TAB_AI_') ||
       [
+        'TAB_AI',
+        'TRAECLI_THREAD_ID',
+        'TRAECLI_SESSION_INBOX',
+        'TRAECLI_SESSION_ID',
         'CODEX_SESSION_ID',
         'CODEX_THREAD_ID',
         'CODEX_TOOL_CALL_ID',
