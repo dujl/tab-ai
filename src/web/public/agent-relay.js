@@ -128,7 +128,7 @@ export function showAgentRelay(api, sessionId, agents, onChange = () => {}) {
     const current = ++generation;
     prepare.disabled = true;
     error.textContent = '';
-    approval.replaceChildren(element('option', '沿用目标 Agent 默认'));
+    approval.replaceChildren(element('option', '继承本会话执行策略'));
     approval.firstElementChild.value = '';
     approval.disabled = true;
     approvalNote.textContent = '';
@@ -140,14 +140,16 @@ export function showAgentRelay(api, sessionId, agents, onChange = () => {}) {
       );
       if (current !== generation || !dialog.open) return;
       models = data.models;
-      approval.replaceChildren();
+      const inheritPolicy = element('option', '继承本会话执行策略（由目标 Agent 核验）');
+      inheritPolicy.value = '';
+      approval.replaceChildren(inheritPolicy);
       for (const mode of data.approvalModes || []) {
         const option = element('option', mode.label);
         option.value = mode.id;
         option.dataset.description = mode.description;
         approval.append(option);
       }
-      approval.value = data.defaultApprovalPolicy || 'native';
+      approval.value = '';
       approval.disabled = false;
       approval.onchange();
       model.replaceChildren(element('option', '沿用目标 Agent 默认'));

@@ -1,3 +1,4 @@
+import { executionPolicySchema } from '../core/execution-policy.js';
 import { agentKindSchema } from '../core/agent-kind.js';
 import { approvalModes, selectedApprovalPolicy } from '../core/approval-policy.js';
 import { executionRecords } from '../core/execution-records.js';
@@ -42,7 +43,7 @@ const answerSchema = z.union([
   z
     .object({
       allow: z.boolean(),
-      scope: z.enum(['once', 'session', 'auto']).optional(),
+      scope: z.enum(['once', 'session', 'auto', 'class']).optional(),
       cancel: z.boolean().optional(),
     })
     .strict(),
@@ -391,7 +392,7 @@ export function createDashboard(manager: Manager, token: string, setup?: SetupSe
         return json(response, 201, session);
       }
       const match =
-        /^\/api\/sessions\/([^/]+)\/(events|records|usage|todos|approval-policy|messages|begin|stop|answer|detach|attach|close|open|settings|replace-workspace|maintenance|compact|loops|loop-stop|reset|im-entry|relay|relay-models)$/.exec(
+        /^\/api\/sessions\/([^/]+)\/(events|records|usage|todos|approval-audit|approval-policy|messages|begin|stop|answer|detach|attach|close|open|settings|replace-workspace|maintenance|compact|loops|loop-stop|reset|im-entry|relay|relay-models)$/.exec(
           path,
         );
       if (match) {
@@ -405,6 +406,7 @@ export function createDashboard(manager: Manager, token: string, setup?: SetupSe
           return json(response, 200, {
             models: await manager.relay.models(id, agent),
             approvalModes: approvalModes(agent),
+            carriedExecutionPolicy: manager.store.get(id)?.executionPolicy,
             defaultApprovalPolicy: selectedApprovalPolicy({ agent }),
           });
         }
@@ -526,21 +528,49 @@ export function createDashboard(manager: Manager, token: string, setup?: SetupSe
             return json(response, 201, await manager.resetSession(id, data.revision));
           }
         }
+        if (action === 'approval-audit' && request.method === 'GET')
+          return json(response, 200, { items: manager.store.approvals.records(id) });
         if (action === 'approval-policy') {
-          if (request.method === 'GET') return json(response, 200, manager.approvalPolicyInfo(id));
+          if (request.method === 'GET') {
+            const load =
+              new URL(request.url!, 'http://localhost').searchParams.get('refresh') === '1';
+            return json(
+              response,
+              200,
+              load ? await manager.loadNativeApprovalModes(id) : manager.approvalPolicyInfo(id),
+            );
+          }
           if (request.method === 'POST') {
             const data = z
               .object({
-                mode: z.string().min(1).max(80),
+                mode: z.string().min(1).max(80).optional(),
+                executionPolicy: executionPolicySchema.optional(),
+                frameworkMode: z.enum(['risk-based', 'manual', 'native']).optional(),
                 revision: z.string().min(1),
                 revoke: z.boolean().default(false),
               })
               .strict()
               .parse(await body(request));
+            if (data.executionPolicy) {
+              if (data.mode || data.frameworkMode || data.revoke)
+                throw Error('请单独提交执行策略，不能与旧审批设置混用');
+              return json(
+                response,
+                200,
+                await manager.setExecutionPolicy(id, data.executionPolicy, data.revision),
+              );
+            }
+            if (!data.mode) throw Error('缺少审批或执行策略');
             return json(
               response,
               200,
-              await manager.setApprovalPolicy(id, data.mode, data.revision, data.revoke),
+              await manager.setApprovalPolicy(
+                id,
+                data.mode,
+                data.revision,
+                data.revoke,
+                data.frameworkMode,
+              ),
             );
           }
         }

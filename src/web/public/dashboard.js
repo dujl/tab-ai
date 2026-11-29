@@ -1800,6 +1800,30 @@ export function createExecutionRecords({ api, showError }) {
         }
         item.append(meta);
         if (request) {
+          if (record.risk)
+            item.append(
+              element(
+                'p',
+                '',
+                `风险：${{ low: '低', medium: '中', high: '高', unknown: '未知' }[record.risk.level]} · ${record.risk.reason} · 依据 ${record.risk.rule}`,
+              ),
+            );
+          if (record.decisionSource)
+            item.append(
+              element(
+                'p',
+                'footnote',
+                `决定来源：${{ human: '用户', rule: '风险规则', grant: '按类授权', 'native-grant': '原生精确授权' }[record.decisionSource] || record.decisionSource}`,
+              ),
+            );
+          if (record.risk?.profile)
+            item.append(
+              element(
+                'p',
+                'footnote',
+                `执行授权：${record.risk.profile.id === 'trusted-project-test' ? '可信项目测试' : '限定本机检查'}${record.risk.profile.project ? ` · ${record.risk.profile.project}` : ''} · 原生本次权限；非操作系统隔离保证`,
+              ),
+            );
           if (request.approvalSummary?.facts)
             for (const f of request.approvalSummary.facts)
               item.append(element('p', '', `${f.label}：${f.value}`));
@@ -1809,7 +1833,7 @@ export function createExecutionRecords({ api, showError }) {
               element(
                 'p',
                 '',
-                `授权范围：${record.answer.scope === 'auto' ? '本会话自动允许命令及文件审批' : record.answer.scope === 'session' ? '仅此会话（当时的原生授权范围）' : '仅本次'}${record.automatic ? ' · 自动批准' : ''}`,
+                `授权范围：${record.answer.scope === 'auto' ? '风险分级自动（高风险和未知仍确认）' : record.answer.scope === 'class' ? '本阶段这一类受限操作' : record.answer.scope === 'session' ? '仅此会话（当时的原生授权范围）' : '仅本次'}${record.automatic ? ' · 自动批准' : ''}`,
               ),
             );
           if (record.answer)

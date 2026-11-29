@@ -110,7 +110,13 @@ test('session and admin cards have disjoint menus, complete navigation, distinct
         if (command === '/tab menu') {
           assert.deepEqual(
             view.buttons.filter((b) => !b.group).map((b) => b.command),
-            ['/tab compact', '/tab reset', '/tab settings', '/tab workspace'],
+            [
+              '/tab compact',
+              '/tab reset',
+              '/tab settings',
+              '/tab approval execution-menu',
+              '/tab workspace',
+            ],
           );
           for (const text of ['chosen', 'high', f.dir, s.id, 'Codex'])
             assert.ok(JSON.stringify(view.information).includes(text));

@@ -63,7 +63,28 @@ createInterface({ input: process.stdin }).on('line', (line) => {
           },
         },
       });
-    send({ id: message.id, result: { thread: { id: 'native-test-1' } } });
+    const execution = existsSync(join(process.cwd(), 'execution-policy-fixture'));
+    send({
+      id: message.id,
+      result: {
+        thread: { id: 'native-test-1' },
+        ...(execution
+          ? {
+              approvalPolicy: message.params.approvalPolicy,
+              approvalsReviewer: message.params.approvalsReviewer,
+              sandbox: {
+                type: existsSync(join(process.cwd(), 'execution-policy-mismatch'))
+                  ? 'readOnly'
+                  : ({
+                      'read-only': 'readOnly',
+                      'workspace-write': 'workspaceWrite',
+                      'danger-full-access': 'dangerFullAccess',
+                    }[message.params.sandbox] ?? 'workspaceWrite'),
+              },
+            }
+          : {}),
+      },
+    });
   } else if (message.method === 'thread/goal/get') {
     const file = join(process.cwd(), 'goal.json');
     send({
@@ -138,7 +159,31 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     const text = message.params.input[0].text;
     mode = text;
     send({ method: 'turn/started', params: { turn: { id: 'turn-1', status: 'inProgress' } } });
-    if (text === 'topic-report-fixture')
+    if (text === 'file-approval-fixture') {
+      const context = { threadId: 'native-test-1', turnId: 'turn-1' };
+      send({
+        method: 'item/started',
+        params: {
+          ...context,
+          item: {
+            id: 'file-1',
+            type: 'fileChange',
+            changes: [
+              {
+                path: join(process.cwd(), 'example.ts'),
+                kind: { type: 'update', movePath: null },
+                diff: '@@ -1 +1 @@\n-old\n+new',
+              },
+            ],
+          },
+        },
+      });
+      send({
+        id: 'approval-1',
+        method: 'item/fileChange/requestApproval',
+        params: { ...context, itemId: 'file-1' },
+      });
+    } else if (text === 'topic-report-fixture')
       send({
         id: 'topic-report-1',
         method: 'item/tool/call',
@@ -157,11 +202,43 @@ createInterface({ input: process.stdin }).on('line', (line) => {
           },
         },
       });
-    else if (text === 'approval')
+    else if (text === 'output-activity-fixture') {
+      for (const [threadId, nativeTurn, delta] of [
+        ['foreign-session', 'turn-1', 'foreign'],
+        ['native-test-1', 'foreign-turn', 'foreign'],
+        ['native-test-1', 'turn-1', 'private thought'],
+        ['native-test-1', 'turn-1', ''],
+      ])
+        send({
+          method: 'item/reasoning/textDelta',
+          params: {
+            threadId,
+            turnId: nativeTurn,
+            delta,
+          },
+        });
+      complete('Visible result');
+    } else if (text === 'approval' || text === 'pytest-approval-fixture')
       send({
         id: 'approval-1',
         method: 'item/commandExecution/requestApproval',
-        params: { command: 'echo hello', threadId: 'native-test-1', turnId: 'turn-1' },
+        params: {
+          command:
+            text === 'approval'
+              ? 'echo hello'
+              : "/bin/zsh -lc 'UV_CACHE_DIR=.uv-cache uv run --no-sync pytest -q --disable-warnings --junitxml=artifacts/full.xml'",
+          threadId: 'native-test-1',
+          turnId: 'turn-1',
+          ...(text === 'pytest-approval-fixture'
+            ? {
+                cwd: process.cwd(),
+                itemId: 'pytest-1',
+                additionalPermissions: { network: { enabled: true } },
+                availableDecisions: ['accept', 'decline', 'cancel'],
+                reason: 'Temporary HTTP test servers require local ports',
+              }
+            : {}),
+        },
       });
     else if (text === 'question')
       send({

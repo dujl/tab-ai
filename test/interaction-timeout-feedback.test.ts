@@ -13,6 +13,10 @@ const approval = {
   kind: 'approval' as const,
   title: 'Codex 请求执行命令',
   detail: 'long-script-secret',
+  approvalSummary: {
+    operation: '系统服务重启',
+    facts: [{ label: '涉及服务', value: 'com.example.worker' }],
+  },
 };
 
 class Socket extends EventEmitter {
@@ -68,6 +72,9 @@ test('WeCom approval timeout proactively notifies the original group without wai
     assert.equal(notices[0]!.message.route.conversation, 'original-group');
     assert.match(notices[0]!.text, /未获批准/);
     assert.match(notices[0]!.text, /旧卡片已失效/);
+    assert.match(notices[0]!.text, /系统服务重启/);
+    assert.match(notices[0]!.text, /com\.example\.worker/);
+    assert.match(notices[0]!.text, /\/tab inspect/);
     assert.ok(!notices[0]!.text.includes('long-script-secret'));
     assert.equal(approved, false);
     assert.equal(f.manager.interactions().length, 0);
@@ -120,6 +127,7 @@ for (const rejectPatch of [false, true])
       await until(() => patches.length === 1 && f.channel.sent.length === 1);
       const card = JSON.parse(patches[0].data.content);
       assert.match(card.header.title.content, /审批已超时/);
+      assert.match(card.header.title.content, /系统服务重启/);
       assert.equal(card.header.template, 'red');
       assert.ok(!card.elements.some((e: any) => e.tag === 'action' || e.tag === 'form'));
       assert.equal(f.channel.sent[0]!.message.route.thread, 'om_root');
@@ -240,6 +248,10 @@ test('child approval timeout notice stays in the originating child topic', async
 
 test('native Codex approval timeout preserves the timeout result and sends no duplicate generic error', async () => {
   const f = fixture();
+  // Native process startup is independent of the deliberately short approval
+  // deadline below, especially alongside other adapter fixtures.
+  f.config.turnTimeoutMs = 15000;
+  f.config.turnIdleTimeoutMs = 15000;
   f.config.interactionTimeoutMs = 50;
   const executable = join(f.dir, 'fake-codex.mjs');
   copyFileSync(new URL('./fixtures/fake-codex.mjs', import.meta.url), executable);

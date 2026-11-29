@@ -166,10 +166,11 @@ test('management policy choices include visible consequences and pending request
     await f.manager.receive(incoming('/tab menu more'));
     assert.ok(views.at(-1).buttons.some((b: any) => b.command === '/tab menu tools'));
     await f.manager.receive(incoming('/tab menu tools'));
-    assert.ok(views.at(-1).buttons.some((b: any) => b.command === '/tab approval'));
+    assert.ok(views.at(-1).buttons.some((b: any) => b.command === '/tab approval execution-menu'));
     await f.manager.receive(incoming('/tab approval'));
-    assert.match(views.at(-1).text, /不是允许所有/);
-    assert.match(views.at(-1).text, /on-request/);
+    assert.match(views.at(-1).text, /高风险及未知/);
+    assert.ok(views.at(-1).buttons.some((b: any) => b.command === '/tab approval native-menu'));
+    assert.ok(!views.at(-1).buttons.some((b: any) => b.command === '/tab approval never'));
     assert.equal(f.agent.inputs.length, 0);
     f.agent.handler = async (run) => {
       await run.hooks.ask(

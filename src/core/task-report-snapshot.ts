@@ -15,6 +15,7 @@ export function taskReportFingerprint(store: Store, session: Session): string {
         workspace: session.workspace,
         instructions: session.instructions,
         approvalPolicy: session.approvalPolicy,
+        executionPolicy: session.executionPolicy,
         title: session.title,
         routeKey: session.routeKey,
         goal: task?.objective ?? session.topicObjective,

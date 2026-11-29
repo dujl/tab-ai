@@ -710,9 +710,10 @@ test('Codex resumes the same native ID in a new workspace and sets actual turn c
         return { allow: false };
       },
     };
-    await adapter.run({ session: s, text: 'first', hooks, signal: AbortSignal.timeout(2000) });
+    // Allow native fixture startup on a loaded host; this test asserts cwd and identity, not a two-second deadline.
+    await adapter.run({ session: s, text: 'first', hooks, signal: AbortSignal.timeout(10000) });
     s.workspace = target;
-    await adapter.run({ session: s, text: 'continue', hooks, signal: AbortSignal.timeout(2000) });
+    await adapter.run({ session: s, text: 'continue', hooks, signal: AbortSignal.timeout(10000) });
     const calls = readFileSync(join(target, 'rpc-trace.jsonl'), 'utf8')
       .trim()
       .split('\n')

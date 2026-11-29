@@ -102,7 +102,7 @@ test('Antigravity CLI tasks persist in Store and appear in agentCatalog', async 
     assert.equal(entry?.name, 'Antigravity CLI');
     assert.deepEqual(
       approvalModes('agy').map((m) => m.id),
-      ['native', 'default', 'accept-edits', 'auto', 'auto-allow', 'plan'],
+      ['native', 'default', 'accept-edits', 'auto', 'plan'],
     );
   } finally {
     await f.cleanup();
@@ -411,9 +411,10 @@ test('AgyAdapter handles permissions (allow/deny/cancel), session-scoped grants,
     });
     assert.equal(cancelTexts.at(-1), 'approval=cancelled');
 
-    // 3. Session-scoped grant reuses approval within session without re-asking, sends allow_once.
+    // 3. Both requests reach the host; only the exact repeat carries a native grant match.
     let askCount = 0;
     const repeatTexts: string[] = [];
+    const matches: boolean[] = [];
     await adapter.run({
       session: s,
       text: 'repeat-approval',
@@ -423,14 +424,16 @@ test('AgyAdapter handles permissions (allow/deny/cancel), session-scoped grants,
           repeatTexts.push(t);
         },
         activity() {},
-        async ask() {
+        async ask(request) {
           askCount++;
+          matches.push(!!request.approvalEvidence?.nativeGrantMatched);
           return { allow: true, scope: 'session' };
         },
       },
       signal: AbortSignal.timeout(5000),
     });
-    assert.equal(askCount, 1);
+    assert.equal(askCount, 2);
+    assert.deepEqual(matches, [false, true]);
     assert.deepEqual(repeatTexts, ['allow_once,allow_once']);
 
     // Release clears session-scoped grants.

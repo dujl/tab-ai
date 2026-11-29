@@ -21,7 +21,13 @@
 | `session_reports`       | 会话版本报告、Task revision、触发来源、状态、授权 scope 与正文                |
 | `schema_migrations`     | 已应用的数据登记版本与备份信息                                                |
 
-表名和建表细节以 `core/store.ts`、`core/agent-stages.ts`、`core/report-store.ts`、`core/task-migration.ts` 为准。JSON 主体便于适配不同原生协议；查询所需身份、父级、状态和时间使用列或表达式索引，不把所有字段拆成独立关系表。
+| `approval_requests` | 请求身份、执行边界、操作指纹与状态；原生请求按 Session/Stage/Run/请求 ID 唯一 |
+| `approval_evaluations` | 追加风险、原因、类别、规则版本与指纹 |
+| `approval_decisions` | 每请求唯一的最终决定、来源、策略版本与授权引用 |
+| `approval_grants` | 当前阶段的类别许可、边界、4 小时有效期和撤销状态 |
+| `approval_outbox` | 已落库决定的原生发送/受理/未确认状态；不自动重发 |
+
+表名和建表细节以 `core/store.ts`、`core/agent-stages.ts`、`core/report-store.ts`、`core/task-migration.ts`、`core/approval-store.ts` 为准。JSON 主体便于适配不同原生协议；查询所需身份、父级、状态和时间使用列或表达式索引，不把所有字段拆成独立关系表。
 
 ## 关系与状态
 
@@ -60,3 +66,9 @@ Session 写入及对应任务同步、任务结果/队列变化使用同一 SQLi
 Session 的 currentStageId 指向当前执行阶段，agent/nativeId 是当前投影。`agent_stages` 保存 Agent、nativeId、设置、来源阶段、输入报告及轻量接力状态，`request_key` 保证同一请求幂等；部分唯一索引限制每个 Session 最多一个 active 和 preparing 阶段。阶段激活、旧阶段结束、Session 和 Task 当前 Agent 的更新在同一 SQLite 事务中完成。没有独立 handoff 表，报告内容复用 `session_reports`，用途写入报告 JSON。
 
 首次登记已有会话前保存 0600 SQLite 备份；登记不更新会话时间、原生 ID 或绑定，也不给旧事件虚构阶段。events.stage_id 和用量轮次 stageId 关联新记录。提交未知和处理中的消息不在重启后自动重放。操作流程与恢复方式见 [Agent 接力](agent-relay.md)。
+
+## 审批持久化边界
+
+首次为已有状态库增加审批表前生成权限为 0600 的 SQLite 备份，随后增量建表和索引，不重建会话。请求完整参数只用于内存评估，新增审批表保留身份、摘要指纹和风险依据。既有审批详情与工具事件仍按原存储规则保留。
+
+决定和 outbox 在同一 SQLite 事务写入；请求 ID 的唯一约束防止 Web/IM/自动路径重复决定。SQLite 提交不能证明原生进程收包；只有可关联的原生回执或工具事件才标记受理，工具成功另存。进程启动将未决请求标记 interrupted、未确认决定标记 native_unconfirmed，并撤销有效类别许可，不恢复旧 Promise、不重发许可、不重跑命令。原生回复不具备幂等/查询协议时，outbox 仅作状态审计。

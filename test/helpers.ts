@@ -89,6 +89,7 @@ export function fixture(
     },
     maxConcurrentRuns: 2,
     turnTimeoutMs: 5000,
+    turnIdleTimeoutMs: 5000,
     interactionTimeoutMs: 1000,
     channels: [
       {
@@ -126,8 +127,8 @@ export function fixture(
     },
   };
 }
-export async function until(condition: () => boolean) {
-  const deadline = Date.now() + 2000;
+export async function until(condition: () => boolean, timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs;
   while (!condition()) {
     if (Date.now() > deadline) throw new Error('Condition timed out');
     await new Promise((r) => setTimeout(r, 5));

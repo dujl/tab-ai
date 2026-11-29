@@ -12,6 +12,10 @@ const incoming = (text: string) => baseIncoming(text, 'alice', 'om_topic-root');
 async function setup() {
   const f = fixture(),
     executable = join(f.dir, 'fake-codex.mjs');
+  // Keep native cold-start time separate from interaction-expiry assertions.
+  f.config.turnTimeoutMs = 15000;
+  f.config.turnIdleTimeoutMs = 15000;
+  f.config.interactionTimeoutMs = 10000;
   copyFileSync(new URL('./fixtures/fake-codex.mjs', import.meta.url), executable);
   chmodSync(executable, 0o755);
   const adapter = new CodexAdapter(executable);
@@ -90,7 +94,7 @@ test('Feishu async questions render once, keep analysis running and deliver sele
   const f = await setup();
   try {
     await f.manager.receive(incoming('async-question'));
-    await until(() => f.cards.length === 1);
+    await until(() => f.cards.length === 1, 10000);
     const session = f.store.list()[0]!,
       card = JSON.parse(f.cards[0].data.content);
     assert.equal(session.status, 'running');
@@ -131,7 +135,7 @@ test('Feishu late custom answers resume the same native conversation after the o
   const f = await setup();
   try {
     await f.manager.receive(incoming('async-complete'));
-    await until(() => f.cards.length === 1);
+    await until(() => f.cards.length === 1, 10000);
     await f.manager.idle();
     const id = f.store.list()[0]!.id;
     assert.equal(f.manager.interactions().length, 1);
@@ -154,7 +158,7 @@ test('Feishu plain option replies bypass the busy guard and do not start a secon
   const f = await setup();
   try {
     await f.manager.receive(incoming('async-question'));
-    await until(() => f.cards.length === 1);
+    await until(() => f.cards.length === 1, 10000);
     await f.manager.receive(incoming('2'));
     await until(() => f.channel.sent.some((m) => m.text.includes('收到补充')));
     await f.manager.idle();
@@ -170,7 +174,7 @@ test('Feishu async answer delivery errors do not retry, start another turn or in
   const f = await setup();
   try {
     await f.manager.receive(incoming('async-steer-error'));
-    await until(() => f.cards.length === 1);
+    await until(() => f.cards.length === 1, 10000);
     await f.choose();
     await until(() => f.channel.sent.some((m) => m.text.includes('未确认送达')));
     assert.equal(f.trace().filter((m) => m.method === 'turn/steer').length, 1);
@@ -186,7 +190,7 @@ test('Feishu async cards expire without choosing or stopping analysis, and stop 
   try {
     f.config.interactionTimeoutMs = 40;
     await f.manager.receive(incoming('async-question'));
-    await until(() => f.cards.length === 1);
+    await until(() => f.cards.length === 1, 10000);
     await until(() => f.manager.interactions().length === 0);
     assert.equal(f.store.list()[0]!.status, 'running');
     assert.equal((await f.choose()).toast.type, 'error');
@@ -197,7 +201,7 @@ test('Feishu async cards expire without choosing or stopping analysis, and stop 
   const g = await setup();
   try {
     await g.manager.receive(incoming('async-question'));
-    await until(() => g.cards.length === 1);
+    await until(() => g.cards.length === 1, 10000);
     g.manager.stop(g.store.list()[0]!.id);
     await g.manager.idle();
     assert.equal((await g.choose()).toast.type, 'error');
@@ -211,7 +215,7 @@ test('Feishu a new task invalidates unanswered older async cards', async () => {
   const f = await setup();
   try {
     await f.manager.receive(incoming('async-complete'));
-    await until(() => f.cards.length === 1);
+    await until(() => f.cards.length === 1, 10000);
     await f.manager.idle();
     await f.manager.receive(incoming('different task'));
     await f.manager.idle();
@@ -226,7 +230,7 @@ test('Feishu multi-question async cards aggregate all answers and preserve the a
   const f = await setup();
   try {
     await f.manager.receive(incoming('async-multiple'));
-    await until(() => f.cards.length === 2);
+    await until(() => f.cards.length === 2, 10000);
     assert.equal((await f.choose('0')).toast.type, 'success');
     assert.equal(f.trace().filter((m) => m.method === 'turn/steer').length, 0);
     assert.equal(f.store.list()[0]!.status, 'running');
@@ -270,7 +274,7 @@ test('Feishu late answers cannot run after the original session is closed', asyn
   const f = await setup();
   try {
     await f.manager.receive(incoming('async-complete'));
-    await until(() => f.cards.length === 1);
+    await until(() => f.cards.length === 1, 10000);
     await f.manager.idle();
     f.manager.closeSession(f.store.list()[0]!.id);
     assert.equal((await f.choose()).toast.type, 'error');
@@ -303,7 +307,7 @@ test('Feishu late task answers use the task queue and retain the original task s
       objective: '核对数据',
       workspace: 'default',
     });
-    await until(() => f.cards.length === 1);
+    await until(() => f.cards.length === 1, 10000);
     await f.manager.idle();
     const request = f.manager.interactions()[0]!;
     f.manager.answer(request.sessionId, request.id, { answers: { '1': ['项目甲'] } });

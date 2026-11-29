@@ -10,6 +10,7 @@ export interface AgentStage {
   nativeId?: string;
   settings?: AgentSettings;
   approvalPolicy?: string;
+  executionPolicy?: import('./execution-policy.js').ExecutionPolicy;
   workspace: string;
   state: 'preparing' | 'active' | 'ended' | 'failed' | 'cancelled';
   reason: 'initial' | 'relay' | 'reset' | 'reopen';
@@ -119,6 +120,10 @@ export class AgentStageStore {
       agent: session.agent,
       nativeId: session.nativeId,
       settings: session.settings ? structuredClone(session.settings) : undefined,
+      executionPolicy: session.executionPolicy
+        ? structuredClone(session.executionPolicy)
+        : undefined,
+      approvalPolicy: session.approvalPolicy,
       workspace: session.workspace,
       state,
       reason,
@@ -150,6 +155,10 @@ export class AgentStageStore {
     if (stage.agent !== session.agent) throw Error('必须通过 Agent 接力变更执行后端');
     stage.nativeId = session.nativeId;
     stage.settings = session.settings ? structuredClone(session.settings) : undefined;
+    stage.executionPolicy = session.executionPolicy
+      ? structuredClone(session.executionPolicy)
+      : undefined;
+    stage.approvalPolicy = session.approvalPolicy;
     stage.workspace = session.workspace;
     if (session.status === 'closed' && stage.state === 'active') {
       stage.state = 'ended';

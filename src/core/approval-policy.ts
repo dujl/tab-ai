@@ -1,10 +1,22 @@
+import { executionNativePolicy, executionReviewer } from './execution-policy.js';
+import { controlledNativePolicy } from './approval-control.js';
 import type { AgentKind, Interaction, Session } from './types.js';
 import { approvalOptions } from './approval-decisions.js';
 
 export function supportsAutoApproval(
   agent: AgentKind,
-  request: Pick<Interaction, 'kind' | 'approvalAutomation' | 'approvalOptions'>,
+  request: Pick<
+    Interaction,
+    'kind' | 'approvalAutomation' | 'approvalOptions' | 'approvalEvidence'
+  >,
 ) {
+  if (
+    request.kind === 'approval' &&
+    request.approvalEvidence?.agent === agent &&
+    request.approvalEvidence.nativeRequestId &&
+    approvalOptions(request).some((o) => o.id === 'allow')
+  )
+    return true;
   return (
     (agent === 'codex' || agent === 'traecli' || agent === 'agy') &&
     request.kind === 'approval' &&
@@ -19,15 +31,21 @@ export function supportsAutoApproval(
 }
 
 // An explicit `native` opts out of the framework default for this session.
-export function selectedApprovalPolicy(session: Pick<Session, 'agent' | 'approvalPolicy'>): string {
+export function selectedApprovalPolicy(
+  session: Pick<Session, 'agent' | 'approvalPolicy' | 'approvalControl' | 'executionPolicy'>,
+): string {
+  if (session.executionPolicy) return executionNativePolicy(session) ?? 'native';
   return (
     session.approvalPolicy ??
     (session.agent === 'codex' || session.agent === 'traecli' ? 'on-request' : 'native')
   );
 }
 export function nativeApprovalPolicy(
-  session: Pick<Session, 'agent' | 'approvalPolicy'>,
+  session: Pick<Session, 'agent' | 'approvalPolicy' | 'approvalControl' | 'executionPolicy'>,
 ): string | undefined {
+  if (session.executionPolicy) return executionNativePolicy(session);
+  const forced = controlledNativePolicy(session);
+  if (forced) return forced;
   const mode = selectedApprovalPolicy(session);
   if (session.agent === 'agy' && mode === 'auto-allow') return 'default';
   if (
@@ -38,9 +56,18 @@ export function nativeApprovalPolicy(
   return mode === 'native' ? undefined : mode;
 }
 export function manualApprovalPolicy(agent: AgentKind): string {
-  return agent === 'agy' ? 'default' : 'on-request';
+  return agent === 'agy' || agent === 'claude'
+    ? 'default'
+    : agent === 'opencode'
+      ? 'native'
+      : 'on-request';
 }
-export function nativeApprovalReviewer(session: Pick<Session, 'agent' | 'approvalPolicy'>) {
+export function nativeApprovalReviewer(
+  session: Pick<Session, 'agent' | 'approvalPolicy' | 'approvalControl' | 'executionPolicy'>,
+) {
+  if (session.executionPolicy) return executionReviewer(session);
+  if (session.approvalControl && session.approvalControl.mode !== 'native')
+    return session.agent === 'codex' || session.agent === 'traecli' ? ('user' as const) : undefined;
   if (
     (session.agent !== 'codex' && session.agent !== 'traecli') ||
     selectedApprovalPolicy(session) === 'native'
@@ -71,7 +98,7 @@ export function approvalModes(
         id: 'untrusted',
         label: '审慎审批：不可信命令需确认',
         description:
-          '由 Codex 判断可信命令，其余命令申请审批；不是所有工具每次必问。本机协议支持此策略，其他版本可能不支持。',
+          '由 Codex 判断可信命令，其余命令申请审批；不是所有工具每次必问。仅在当前原生版本声明支持时使用。',
       },
       {
         id: 'on-request',
@@ -83,12 +110,6 @@ export function approvalModes(
         label: '按需审批 · 原生自动审查',
         description:
           '本会话的额外权限申请由 Codex 原生自动审查，按风险与用户授权批准或拒绝，减少人工确认；不是全部允许。可能增加模型用量，需原生版本支持。',
-      },
-      {
-        id: 'auto-allow',
-        label: '本会话自动允许',
-        description:
-          '框架自动允许本 Session 的命令和文件审批，不再逐次询问；不自动回答问题或确认登录授权。保留原生沙箱和组织限制，不影响其他会话；关闭、重置或清除授权后取消。',
       },
       {
         id: 'never',
@@ -132,13 +153,8 @@ export function approvalModes(
       {
         id: 'auto',
         label: '原生自动模式',
-        description: '在 Antigravity CLI 原生沙箱与策略内自动处理常规操作，高风险操作仍询问确认。',
-      },
-      {
-        id: 'auto-allow',
-        label: '本会话自动允许',
         description:
-          '框架自动允许本 Session 支持的命令与文件修改审批，不自动回答提问或确认登录授权；保留原生沙箱及组织限制，关闭、重置、接力或清除授权后取消。与原生 auto 模式不同。',
+          '由 Antigravity CLI 原生策略自动处理；框架不把这个模式解释为高风险必经人工，实际边界由原生配置决定。',
       },
       {
         id: 'plan',
@@ -155,6 +171,11 @@ export function approvalPolicyContext(
   policy: unknown,
   reported = false,
 ): { label: string; description: string } {
+  if (policy === 'auto-allow')
+    return {
+      label: '旧版全部自动允许（已暂停）',
+      description: '未按旧策略自动放行；请在本会话选择风险分级自动、人工确认或原生策略。',
+    };
   const mode = approvalModes(agent).find((m) => m.id === (policy ?? 'native'));
   if (mode)
     return {

@@ -1,10 +1,10 @@
 import type { Answer, Interaction } from './types.js';
-export type ApprovalAction = 'allow' | 'session' | 'auto' | 'deny' | 'cancel';
+export type ApprovalAction = 'allow' | 'session' | 'auto' | 'class' | 'deny' | 'cancel';
 export const autoApprovalChoice = {
   id: 'auto' as const,
-  label: '本会话自动允许',
+  label: '开启风险分级自动',
   description:
-    '允许本次及本 Session 后续命令、文件操作审批，不再逐次询问；不含提问或登录授权，不影响其他会话。可恢复人工审批，关闭或重置后取消。',
+    '允许当前操作，并为本 Session 开启风险分级：包含可信工作区的 pytest 测试、插件及本次原生执行/网络权限，不保证沙箱隔离；高风险和信息不足仍确认，不跨会话。',
 };
 export const approvalChoices = (
   session = false,
@@ -40,20 +40,24 @@ export function approvalAnswer(action: ApprovalAction): Answer {
     ? { allow: true }
     : action === 'auto'
       ? { allow: true, scope: 'auto' }
-      : action === 'session'
-        ? { allow: true, scope: 'session' }
-        : action === 'cancel'
-          ? { allow: false, cancel: true }
-          : { allow: false };
+      : action === 'class'
+        ? { allow: true, scope: 'class' }
+        : action === 'session'
+          ? { allow: true, scope: 'session' }
+          : action === 'cancel'
+            ? { allow: false, cancel: true }
+            : { allow: false };
 }
 export function approvalAction(answer: Answer): ApprovalAction {
   if (!('allow' in answer)) throw Error('此请求需要审批决定');
   return answer.allow
     ? answer.scope === 'auto'
       ? 'auto'
-      : answer.scope === 'session'
-        ? 'session'
-        : 'allow'
+      : answer.scope === 'class'
+        ? 'class'
+        : answer.scope === 'session'
+          ? 'session'
+          : 'allow'
     : answer.cancel
       ? 'cancel'
       : 'deny';
@@ -62,7 +66,8 @@ export function approvalDecisionText(answer: Answer) {
   const action = approvalAction(answer);
   return {
     allow: '已允许本次操作',
-    auto: '已允许本次，并开启本会话自动允许',
+    auto: '已允许本次，并开启风险分级自动',
+    class: '已允许本次，并授予本会话内这一类受限操作',
     session: '已允许本会话内的原生授权范围',
     deny: '已拒绝本次操作',
     cancel: '已取消当前请求，未批准',

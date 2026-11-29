@@ -89,9 +89,11 @@ API 与 Dashboard 使用同一服务，默认 `http://127.0.0.1:4317`。请求�
 
 ## 审批与提问
 
-`POST /api/sessions/:id/answer` 接受 `{id,answer}`。审批答案为 `{allow:boolean,scope?:"once"|"session"|"auto",cancel?:boolean}`，只允许请求实际提供的决定；问题答案为 `{answers:{问题ID:[答案]}}`。MCP 表单可附 action 为 accept/decline/cancel，拒绝或取消时答案为空，按原 schema 还原类型。无效答案不结算原请求。
+`POST /api/sessions/:id/answer` 接受 `{id,answer}`。审批答案为 `{allow:boolean,scope?:"once"|"session"|"auto"|"class",cancel?:boolean}`，只允许请求实际提供的决定；问题答案为 `{answers:{问题ID:[答案]}}`。MCP 表单可附 action 为 accept/decline/cancel，拒绝或取消时答案为空，按原 schema 还原类型。无效答案不结算原请求。
 
-`GET /api/sessions/:id/approval-policy` 返回 mode/defaulted/modes/revision/canRevoke；POST `{mode,revision,revoke?}` 保存本会话策略或撤销临时授权。Codex 和 TRAE CLI 未覆盖时默认 on-request，native 是明确选择并沿用原生设置；不修改沙箱或共享原生配置。运行、待审批或终端占用时，除取消本会话自动允许外拒绝修改；版本过时一律拒绝。详见 [审批策略](session-approvals.md)、[MCP 交互](mcp-elicitation.md)。
+`GET /api/sessions/:id/approval-policy` 返回 `frameworkMode/frameworkModes`、`nativeSource`（inherit/session）、`nativeModes/nativeOptionsLoaded`、最近 `nativeState`、覆盖说明及 `mode/defaulted/revision/canRevoke`。普通读取不探测 Agent；显式加 `?refresh=1` 才读取支持的原生策略，不发起用户任务。POST `{mode,frameworkMode?,revision,revoke?}` 保存，`frameworkMode` 为 risk-based/manual/native；原生沿用使用 mode=native，不需要第二次选择。原生细分选项需先发现并核验。原生审批细项不修改共享配置或沙箱，状态版本不匹配拒绝。结构化执行策略使用同一地址 POST `{executionPolicy:{version:1,preset,boundary},revision}`，与旧字段互斥；GET 还返回 executionPolicy、executionPlan、executionCapabilities、executionPresets、executionLabel。执行范围只在明确设置时传给原生，保存后下一轮核验，详见[会话执行策略](execution-policy.md)。运行中可关闭分级自动，其他修改需空闲。`scope:auto` 仅开启后续逐条分级，`scope:class` 仅授权已核验的受限类别，两者向原生只回传单次允许。详见[审批策略](session-approvals.md)、[MCP 交互](mcp-elicitation.md)。
+
+`GET /api/sessions/:id/approval-audit` 返回 `{items}`，最多 100 条最近请求，含请求身份、最新风险/规则、决定来源及原生回执状态；不返回原始证据载荷。不重放操作。认证与会话范围沿用其他 Dashboard 管理接口。
 
 ## 记录、待办与交付
 
@@ -143,4 +145,4 @@ API 与 Dashboard 使用同一服务，默认 `http://127.0.0.1:4317`。请求�
 
 同一入口还支持 cancel、retry-input、acknowledge-input、resume-queue、retry-queue、dismiss-queue，均需 stageId。未知输入不自动重放；retry-input 和 retry-queue 是用户核对后的明确重试。流程见 [Agent 接力](agent-relay.md)。
 
-Agent 接力的 prepare 请求还可携带目标 Agent 支持的 `approvalPolicy`；未指定时使用目标默认策略，不继承来源授权。`GET /api/sessions/:id/relay-models?agent=...` 同时返回 `approvalModes` 和 `defaultApprovalPolicy`，供预览选择。relay 响应中的阶段包含轻量的 `inputReceipt` / `reportRead`（均在 transition 下），对话 transcript 返回服务端 `task_report_read` 事件。输入快照的 sending 不代表原生受理；submitted 带 receipt 时才有本版本的受理依据，历史无回执记录不据此推断成功。
+Agent 接力的 prepare 请求还可携带目标 Agent 支持的 `approvalPolicy`；未指定时继承已设置的可移植 executionPolicy 并重新核验目标能力；没有此策略时使用目标默认。不继承来源原生临时许可。prepare 也可显式提供目标支持的 executionPolicy，与 approvalPolicy 互斥。`GET /api/sessions/:id/relay-models?agent=...` 同时返回 `approvalModes` 和 `defaultApprovalPolicy`，供预览选择。relay 响应中的阶段包含轻量的 `inputReceipt` / `reportRead`（均在 transition 下），对话 transcript 返回服务端 `task_report_read` 事件。输入快照的 sending 不代表原生受理；submitted 带 receipt 时才有本版本的受理依据，历史无回执记录不据此推断成功。

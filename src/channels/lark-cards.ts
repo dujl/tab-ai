@@ -5,6 +5,7 @@ import {
   cardBody,
   cardHint,
   approvalReference,
+  approvalPreview,
   approvalCardText,
   type CardPrompt,
   type CardRegistry,
@@ -33,17 +34,27 @@ export function larkCard(prompt: CardPrompt) {
         tag: 'button',
         text: plain(o.label),
         type:
-          o.id === 'allow' || o.id === 'session' || o.id === 'auto'
+          o.id === 'allow' || o.id === 'session' || o.id === 'auto' || o.id === 'class'
             ? 'primary'
             : o.id === 'deny'
               ? 'danger'
               : 'default',
         value: { id: prompt.id, action: o.id },
         ...(o.id === 'auto'
-          ? { confirm: { title: plain('开启本会话自动允许？'), text: plain(o.description ?? '') } }
+          ? { confirm: { title: plain('开启风险分级自动？'), text: plain(o.description ?? '') } }
           : {}),
       })),
       { tag: 'button', text: plain('查看完整请求'), value: { id: prompt.id, action: 'details' } },
+      ...(prompt.canOpenExecutionPolicy
+        ? [
+            {
+              tag: 'button',
+              text: plain('调整会话策略'),
+              type: 'default',
+              value: { id: prompt.id, action: 'execution-policy' },
+            },
+          ]
+        : []),
     ];
     for (let i = 0; i < actions.length; i += 3)
       elements.push({ tag: 'action', actions: actions.slice(i, i + 3) });
@@ -118,9 +129,7 @@ export function larkCard(prompt: CardPrompt) {
     config: { wide_screen_mode: true, update_multi: true, enable_forward: false },
     header: {
       title: plain(
-        prompt.status?.includes('已超时')
-          ? prompt.status
-          : `${appearance.label} · ${prompt.request.title}`,
+        `${appearance.label} · ${prompt.question ? prompt.request.title : approvalPreview(prompt, 55)}`,
       ),
       template: appearance.color,
     },
@@ -133,7 +142,17 @@ const actionSchema = z.object({
   action: z.object({
     value: z.object({
       id: z.string().uuid(),
-      action: z.enum(['allow', 'session', 'auto', 'deny', 'cancel', 'submit', 'details']),
+      action: z.enum([
+        'allow',
+        'session',
+        'auto',
+        'class',
+        'deny',
+        'cancel',
+        'submit',
+        'details',
+        'execution-policy',
+      ]),
     }),
     form_value: z
       .object({
@@ -165,6 +184,7 @@ export function larkCardAction(registry: CardRegistry, raw: unknown) {
   return {
     toast: { type: result.ok ? 'success' : 'error', content: result.message },
     ...(result.details ? { details: result.details } : {}),
+    ...(result.navigation ? { navigation: result.navigation } : {}),
     ...(result.prompt ? { card: { type: 'raw', data: larkCard(result.prompt) } } : {}),
   };
 }

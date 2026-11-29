@@ -75,6 +75,11 @@ const schema = z
       .number()
       .int()
       .min(1000)
+      .default(4 * 60 * 60 * 1000),
+    turnIdleTimeoutMs: z
+      .number()
+      .int()
+      .min(1000)
       .default(30 * 60 * 1000),
     interactionTimeoutMs: z
       .number()

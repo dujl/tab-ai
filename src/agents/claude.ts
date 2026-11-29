@@ -1,3 +1,6 @@
+import { executionNativePolicy, type ExecutionCapabilities } from '../core/execution-policy.js';
+import { approvalEvidence } from './approval-evidence.js';
+import { approvalControlMode, controlledNativePolicy } from '../core/approval-control.js';
 import { claudeUsage } from './token-usage.js';
 import { TASK_MCP_SERVER } from '../brand.js';
 import { ScopedGrants } from './scoped-grants.js';
@@ -67,6 +70,18 @@ export class ClaudeAdapter implements AgentAdapter {
     private secretKeys: string[] = [],
     private queryRuntime: ClaudeQuery = query,
   ) {}
+  async executionCapabilities(): Promise<ExecutionCapabilities> {
+    return {
+      presets: ['inherit', 'ask', 'risk', 'quiet'],
+      boundaries: ['inherit', 'sandbox', 'unrestricted'],
+      source: 'Claude Agent SDK',
+      detail:
+        'SDK 权限模式与 Bash 沙箱分别设置；组织禁止/强制询问仍生效。沙箱限制仅适用于原生支持的工具。原生 auto 受模型/账户限制，尚未核验则不展示。',
+    };
+  }
+  async approvalModes() {
+    return ['default', 'acceptEdits', 'dontAsk'];
+  }
   async compact(session: Session, signal: AbortSignal): Promise<CompactionResult> {
     signal.throwIfAborted();
     if (!session.nativeId) throw new Error('此会话尚无原生历史。');
@@ -161,7 +176,27 @@ export class ClaudeAdapter implements AgentAdapter {
         ? [this.command ?? 'claude', '--resume', session.nativeId]
         : [this.command ?? 'claude']),
       ...(session.settings ? ['--model', session.settings.model] : []),
-      ...(session.approvalPolicy ? ['--permission-mode', session.approvalPolicy] : []),
+      ...((session.executionPolicy ? executionNativePolicy(session) : session.approvalPolicy)
+        ? [
+            '--permission-mode',
+            (session.executionPolicy ? executionNativePolicy(session) : session.approvalPolicy)!,
+          ]
+        : []),
+      ...(session.executionPolicy?.preset === 'quiet' ? ['--dangerously-skip-permissions'] : []),
+      ...(session.executionPolicy?.boundary !== undefined &&
+      session.executionPolicy.boundary !== 'inherit'
+        ? [
+            '--settings',
+            JSON.stringify({
+              sandbox: {
+                enabled: session.executionPolicy.boundary === 'sandbox',
+                ...(session.executionPolicy.boundary === 'sandbox'
+                  ? { failIfUnavailable: true, allowUnsandboxedCommands: false }
+                  : {}),
+              },
+            }),
+          ]
+        : []),
       ...(agentInstructions(session)
         ? ['--append-system-prompt', agentInstructions(session)!]
         : []),
@@ -223,7 +258,9 @@ export class ClaudeAdapter implements AgentAdapter {
     const controller = new AbortController();
     const abort = () => controller.abort();
     signal.addEventListener('abort', abort, { once: true });
-    const grantedRules = this.grants.values(session).flatMap((value) =>
+    const grantedRules = (
+      approvalControlMode(session) === 'risk-based' ? [] : this.grants.values(session)
+    ).flatMap((value) =>
       (
         value as {
           updates: Extract<
@@ -290,14 +327,42 @@ export class ClaudeAdapter implements AgentAdapter {
               },
             }
           : {}),
-        ...(session.approvalPolicy
+        ...((controlledNativePolicy(session) ?? session.approvalPolicy)
           ? {
               permissionMode: z
-                .enum(['default', 'acceptEdits', 'dontAsk'])
-                .parse(session.approvalPolicy),
+                .enum(['default', 'acceptEdits', 'dontAsk', 'bypassPermissions', 'auto'])
+                .parse(controlledNativePolicy(session) ?? session.approvalPolicy),
             }
           : {}),
+        ...(session.executionPolicy?.preset === 'quiet'
+          ? { allowDangerouslySkipPermissions: true }
+          : {}),
+        ...(session.executionPolicy?.boundary === 'sandbox'
+          ? { sandbox: { enabled: true, failIfUnavailable: true, allowUnsandboxedCommands: false } }
+          : session.executionPolicy?.boundary === 'unrestricted'
+            ? { sandbox: { enabled: false } }
+            : {}),
         ...(grantedRules.length ? { allowedTools: [...new Set(grantedRules)] } : {}),
+        ...(approvalControlMode(session) === 'risk-based'
+          ? {
+              hooks: {
+                PreToolUse: [
+                  {
+                    hooks: [
+                      async () => ({
+                        hookSpecificOutput: {
+                          hookEventName: 'PreToolUse' as const,
+                          permissionDecision: 'ask' as const,
+                          permissionDecisionReason:
+                            'tab-ai 风险分级审批，交由宿主按本次完整请求决定。',
+                        },
+                      }),
+                    ],
+                  },
+                ],
+              },
+            }
+          : {}),
         canUseTool: async (tool, input, options) => {
           acceptInput('SDK tool request');
           if (
@@ -368,6 +433,20 @@ export class ClaudeAdapter implements AgentAdapter {
           const answer = await hooks.ask(
             {
               kind: 'approval',
+              approvalEvidence: approvalEvidence(
+                'claude',
+                options.toolUseID,
+                tool === 'Bash'
+                  ? 'command'
+                  : tool === 'Read'
+                    ? 'read'
+                    : ['Edit', 'Write', 'MultiEdit'].includes(tool)
+                      ? 'edit'
+                      : 'unknown',
+                input,
+                options.toolUseID,
+                tool,
+              ),
               title: `Claude Code 请求使用 ${tool}`,
               ...presentation,
               approvalOptions: approvalChoices(updates.length > 0, true),
@@ -379,6 +458,7 @@ export class ClaudeAdapter implements AgentAdapter {
           if (action === 'session' && !updates.length)
             throw Error('此请求没有可用于本会话授权的原生规则');
           if (action === 'session') this.grants.add(session, proposal);
+          hooks.approvalResult?.(options.toolUseID, 'native_unconfirmed');
           return action === 'allow' || action === 'session'
             ? {
                 behavior: 'allow',
@@ -399,10 +479,29 @@ export class ClaudeAdapter implements AgentAdapter {
       for await (const message of conversation) {
         signal.throwIfAborted();
         if (
+          message.session_id === session.nativeId &&
+          (message.type === 'assistant' || message.type === 'stream_event')
+        )
+          hooks.outputActivity?.();
+        if (
           !capturedNativeId &&
           ((message.type === 'system' && message.subtype === 'init') || message.type === 'result')
         ) {
           hooks.nativeId(message.session_id);
+          if (message.type === 'system' && message.subtype === 'init') {
+            if (
+              session.executionPolicy &&
+              session.executionPolicy.preset !== 'inherit' &&
+              message.permissionMode !== executionNativePolicy(session)
+            )
+              throw Error('Claude 未确认所选权限模式；本轮已停止，请检查原生版本和组织策略。');
+            hooks.approvalState?.({
+              agent: 'claude',
+              nativeId: message.session_id,
+              policy: message.permissionMode,
+              ...(session.executionPolicy ? { verification: 'native-reported' as const } : {}),
+            });
+          }
           capturedNativeId = true;
         }
         if (
