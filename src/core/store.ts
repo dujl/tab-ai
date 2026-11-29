@@ -1,3 +1,4 @@
+import { ApprovalStore } from './approval-store.js';
 import { ReportStore } from './report-store.js';
 import { AgentStageStore } from './agent-stages.js';
 import { UsageLedger } from './usage-ledger.js';
@@ -52,6 +53,7 @@ export class InboxCapacityError extends Error {}
 export class Store {
   private db: DatabaseSync;
   private receiptCleanup?: NodeJS.Timeout;
+  readonly approvals: ApprovalStore;
   readonly reports: ReportStore;
   readonly stages: AgentStageStore;
   readonly usage: UsageLedger;
@@ -173,6 +175,17 @@ export class Store {
       }
     });
     this.stages.recover();
+    if (
+      !this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='approval_requests'").get() &&
+      this.list().length
+    ) {
+      const backups = join(directory, 'backups');
+      mkdirSync(backups, { recursive: true, mode: 0o700 });
+      const file = join(backups, `before-risk-approvals-${Date.now()}-${randomUUID()}.sqlite`);
+      this.db.prepare('VACUUM INTO ?').run(file);
+      chmodSync(file, 0o600);
+    }
+    this.approvals = new ApprovalStore(this.db);
     this.reports = new ReportStore(this.db);
     this.usage = new UsageLedger(this.db);
     this.unifiedTasks = hasUnifiedTaskModel(this.db);

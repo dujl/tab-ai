@@ -1,3 +1,4 @@
+import { executionSandbox, verifyAppServerExecution } from '../core/execution-policy.js';
 import { appServerUsage } from './token-usage.js';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
@@ -81,11 +82,13 @@ export class AppServerMaintenance {
           thread: z.object({ id: z.string(), cwd: z.string().optional() }),
           approvalPolicy: z.unknown().optional(),
           approvalsReviewer: z.string().optional(),
+          sandbox: z.object({ type: z.string() }).passthrough().optional(),
         })
         .parse(
           await rpc.request('thread/resume', {
             threadId: session.nativeId,
             cwd: session.workspace,
+            ...(executionSandbox(session) ? { sandbox: executionSandbox(session) } : {}),
             ...(nativeApprovalPolicy(session)
               ? { approvalPolicy: nativeApprovalPolicy(session) }
               : {}),
@@ -101,6 +104,7 @@ export class AppServerMaintenance {
               : {}),
           }),
         );
+      verifyAppServerExecution(session, result);
       if (
         nativeApprovalReviewer(session) === 'auto_review' &&
         (result.approvalsReviewer !== 'auto_review' || result.approvalPolicy !== 'on-request')

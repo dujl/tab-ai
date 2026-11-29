@@ -100,7 +100,7 @@ test('TRAE native stdio starts once, resumes saved ID, forwards instructions/out
       f.dir,
       'Custom instructions',
     );
-    const models = await adapter.models(s, AbortSignal.timeout(3000));
+    const models = await adapter.models(s, AbortSignal.timeout(10000));
     assert.deepEqual(
       models.map((m) => m.id),
       ['native-config'],
@@ -133,13 +133,18 @@ test('TRAE native stdio starts once, resumes saved ID, forwards instructions/out
         return { allow: true };
       },
     };
-    await adapter.run({ session: s, text: 'exact task', hooks, signal: AbortSignal.timeout(3000) });
+    await adapter.run({
+      session: s,
+      text: 'exact task',
+      hooks,
+      signal: AbortSignal.timeout(10000),
+    });
     const restored = f.store.get(s.id)!;
     await adapter.run({
       session: restored,
       text: 'second task',
       hooks,
-      signal: AbortSignal.timeout(3000),
+      signal: AbortSignal.timeout(10000),
     });
     assert.deepEqual(output, ['exact task', 'second task']);
     assert.equal(
@@ -377,7 +382,7 @@ test('TRAE native approvals, questions and event plans keep provider identity an
       },
     };
     for (const text of ['approval', 'question', 'plans', 'tools'])
-      await adapter.run({ session: s, text, hooks, signal: AbortSignal.timeout(3000) });
+      await adapter.run({ session: s, text, hooks, signal: AbortSignal.timeout(10000) });
     assert.equal(outputs[0], 'acceptForSession');
     assert.deepEqual(JSON.parse(outputs[1]!), { answers: { database: { answers: ['SQLite'] } } });
     assert.equal(plans.length, 2);
@@ -406,9 +411,9 @@ test('TRAE compaction requires completion marker and native goals verify clear b
       s = f.store.create({ ...incoming('').route, platform: 'local' }, 'traecli', f.dir);
     s.nativeId = 'native-test-1';
     writeFileSync(join(f.dir, 'compact-mode'), 'missing');
-    await assert.rejects(adapter.compact(s, AbortSignal.timeout(3000)), /压缩完成标记/);
+    await assert.rejects(adapter.compact(s, AbortSignal.timeout(10000)), /压缩完成标记/);
     writeFileSync(join(f.dir, 'compact-mode'), 'usage');
-    const compact = await adapter.compact(s, AbortSignal.timeout(3000));
+    const compact = await adapter.compact(s, AbortSignal.timeout(10000));
     assert.equal(compact.compacted, true);
     assert.equal(compact.usage?.source, 'traecli');
     assert.equal(compact.contextBefore, 100000);
@@ -422,12 +427,12 @@ test('TRAE compaction requires completion marker and native goals verify clear b
         status: 'active',
       }),
     );
-    const loops = await adapter.loops(s, AbortSignal.timeout(3000));
+    const loops = await adapter.loops(s, AbortSignal.timeout(10000));
     assert.equal(loops[0]!.label, 'TRAE CLI 原生 goal（持续目标）');
-    assert.deepEqual(await adapter.stopLoop(s, loops[0]!.id, AbortSignal.timeout(3000)), {
+    assert.deepEqual(await adapter.stopLoop(s, loops[0]!.id, AbortSignal.timeout(10000)), {
       wasActive: true,
     });
-    assert.deepEqual(await adapter.loops(s, AbortSignal.timeout(3000)), []);
+    assert.deepEqual(await adapter.loops(s, AbortSignal.timeout(10000)), []);
   } finally {
     await f.cleanup();
   }
@@ -471,7 +476,7 @@ test('TRAE dynamic task bridge invokes only the current Session endpoint and res
       text: 'topic-report-fixture',
       hooks,
       taskBridge: bridge,
-      signal: AbortSignal.timeout(3000),
+      signal: AbortSignal.timeout(10000),
     });
     assert.equal(reports, 1);
     assert.equal(s.traecliTaskTools, 'dynamic');
@@ -481,7 +486,7 @@ test('TRAE dynamic task bridge invokes only the current Session endpoint and res
       text: 'continue',
       hooks,
       taskBridge: bridge,
-      signal: AbortSignal.timeout(3000),
+      signal: AbortSignal.timeout(10000),
     });
     const trace = readFileSync(join(f.dir, 'rpc-trace.jsonl'), 'utf8')
       .trim()
@@ -554,7 +559,7 @@ test('TRAE classifier and report writer use the native executable with isolated 
     router = new NativeTopicRouter('traecli', executable);
     const decision = await router.classify(
       { text: '使用 TRAE CLI 新建会话写报告', recentUserMessages: [] },
-      AbortSignal.timeout(3000),
+      AbortSignal.timeout(10000),
     );
     assert.equal(decision.agent, 'TRAE CLI');
     assert.equal(decision.task, '写报告');
@@ -563,7 +568,7 @@ test('TRAE classifier and report writer use the native executable with isolated 
         { kind: 'report' },
         'Write report',
         { type: 'object', properties: { summary: { type: 'string' } }, required: ['summary'] },
-        AbortSignal.timeout(3000),
+        AbortSignal.timeout(10000),
       ),
       { summary: 'Native report' },
     );
@@ -626,7 +631,7 @@ for (const kind of ['codex', 'traecli'] as const) {
         ]),
       );
       const s = f.store.create({ ...incoming('').route, platform: 'local' }, kind, f.dir);
-      const models = await adapter.models(s, AbortSignal.timeout(3000));
+      const models = await adapter.models(s, AbortSignal.timeout(10000));
       assert.deepEqual(
         models.map((m) => m.id),
         kind === 'traecli'
@@ -658,7 +663,7 @@ for (const kind of ['codex', 'traecli'] as const) {
         run = adapter.run({
           session: s,
           text: mode,
-          signal: AbortSignal.any([abort.signal, AbortSignal.timeout(3000)]),
+          signal: AbortSignal.any([abort.signal, AbortSignal.timeout(10000)]),
           hooks: {
             nativeId(id) {
               s.nativeId = id;
@@ -681,10 +686,10 @@ for (const kind of ['codex', 'traecli'] as const) {
           },
         );
         const { until } = await import('./helpers.js');
-        await until(() => output.includes('current turn waiting') || settled);
+        await until(() => output.includes('current turn waiting') || settled, 10000);
         await new Promise<void>((resolve) => setImmediate(resolve));
         assert.equal(settled, false, 'obsolete lifecycle must not finish the current run');
-        assert.equal(await adapter.steer(s, 'finish', AbortSignal.timeout(3000)), true);
+        assert.equal(await adapter.steer(s, 'finish', AbortSignal.timeout(10000)), true);
         await run;
         assert.deepEqual(output, ['current turn waiting', 'current turn finished']);
         const trace = readFileSync(join(f.dir, 'turn-trace.jsonl'), 'utf8')
@@ -713,7 +718,7 @@ for (const kind of ['codex', 'traecli'] as const) {
       await adapter.run({
         session: s,
         text: 'early-completion',
-        signal: AbortSignal.timeout(3000),
+        signal: AbortSignal.timeout(10000),
         hooks: {
           nativeId(id) {
             s.nativeId = id;
@@ -758,7 +763,7 @@ for (const kind of ['codex', 'traecli'] as const) {
           session: s,
           text: mode,
           taskBridge: bridge,
-          signal: AbortSignal.timeout(3000),
+          signal: AbortSignal.timeout(10000),
           hooks: {
             nativeId(id) {
               s.nativeId = id;

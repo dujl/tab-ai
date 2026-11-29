@@ -1,3 +1,6 @@
+import { executionSandbox, verifyAppServerExecution } from '../core/execution-policy.js';
+import { appServerApprovalModes, appServerExecutionCapabilities } from './approval-capabilities.js';
+import { approvalEvidence } from './approval-evidence.js';
 import { AppServerUsageHistory } from './app-server-usage-history.js';
 import { appServerUsage } from './token-usage.js';
 import { TASK_MCP_SERVER } from '../brand.js';
@@ -33,6 +36,7 @@ const threadResult = z.object({
   thread: z.object({ id: z.string(), cwd: z.string().optional() }),
   approvalPolicy: z.unknown().optional(),
   approvalsReviewer: z.string().optional(),
+  sandbox: z.object({ type: z.string() }).passthrough().optional(),
 });
 const itemEvent = z.object({
   item: z.object({ type: z.string(), text: z.string().optional() }).passthrough(),
@@ -104,6 +108,11 @@ export class AppServerAdapter implements AgentAdapter {
       threadId: string;
       fingerprint: string;
       approvalContext?: Interaction['approvalContext'];
+      nativePolicy?: {
+        approvalPolicy?: unknown;
+        approvalsReviewer?: string;
+        sandbox?: { type: string };
+      };
       discard: (reason: string) => void;
     }
   >();
@@ -114,6 +123,8 @@ export class AppServerAdapter implements AgentAdapter {
       session.workspace,
       session.settings,
       session.approvalPolicy,
+      session.approvalControl,
+      session.executionPolicy,
       appServerInstructions(session, this.provider),
     ]);
   }
@@ -141,6 +152,12 @@ export class AppServerAdapter implements AgentAdapter {
   ) {
     this.maintenance = new AppServerMaintenance(command, secretKeys, provider);
     this.usageHistory = new AppServerUsageHistory(provider);
+  }
+  executionCapabilities(_session: Session, signal: AbortSignal) {
+    return appServerExecutionCapabilities(this.command, signal, this.secretKeys);
+  }
+  approvalModes(_session: Session, signal: AbortSignal) {
+    return appServerApprovalModes(this.command, signal, this.secretKeys);
   }
   async compact(session: Session, signal: AbortSignal) {
     await this.release(session.id);
@@ -179,6 +196,7 @@ export class AppServerAdapter implements AgentAdapter {
       '--cd',
       session.workspace,
       ...(policy ? ['-c', `approval_policy=${JSON.stringify(policy)}`] : []),
+      ...(executionSandbox(session) ? ['--sandbox', executionSandbox(session)!] : []),
       ...(nativeApprovalReviewer(session)
         ? ['-c', `approvals_reviewer=${JSON.stringify(nativeApprovalReviewer(session))}`]
         : []),
@@ -288,6 +306,7 @@ export class AppServerAdapter implements AgentAdapter {
         session.workspace,
         agentEnvironment(this.secretKeys),
       );
+    let nativePolicy = prior?.nativePolicy;
     let keep = !!prior,
       completed = false;
     let taskClient: Client | undefined;
@@ -297,6 +316,7 @@ export class AppServerAdapter implements AgentAdapter {
       turnEnded = false;
     const earlyMessages: RpcMessage[] = [];
     const seenQuestions = new Set<string>();
+    const proposedChanges = new Map<string, unknown>();
     const pendingElicitations = new Map<string | number, AbortController>();
     const cancelElicitations = () => {
       for (const controller of pendingElicitations.values())
@@ -347,6 +367,17 @@ export class AppServerAdapter implements AgentAdapter {
             keep = true;
           },
           approvalContext,
+          (() => {
+            const p = message.params as
+              { threadId?: string; turnId?: string; itemId?: string } | undefined;
+            return message.method === 'item/fileChange/requestApproval' &&
+              p &&
+              p?.threadId === session.nativeId &&
+              p.turnId === turnId &&
+              p.itemId
+              ? proposedChanges.get(p.itemId)
+              : undefined;
+          })(),
         )
           .catch((error) => {
             if (!controller?.signal.aborted || signal.aborted) rejectDone(error);
@@ -361,8 +392,17 @@ export class AppServerAdapter implements AgentAdapter {
         const context = message.params as { threadId?: string; turnId?: string } | undefined;
         if (context?.threadId && session.nativeId && context.threadId !== session.nativeId) return;
         if (context?.turnId && turnId && context.turnId !== turnId) return;
+        if (
+          message.method?.startsWith('item/') &&
+          (message.method.endsWith('/delta') || message.method.endsWith('Delta')) &&
+          typeof (message.params as { delta?: unknown })?.delta === 'string' &&
+          (message.params as { delta: string }).delta.length > 0
+        )
+          hooks.outputActivity?.();
         if (message.method === 'serverRequest/resolved') {
           const p = message.params as { threadId?: string; requestId?: string | number };
+          if (p?.threadId === session.nativeId && p.requestId !== undefined)
+            hooks.approvalResult?.(String(p.requestId), 'native_accepted');
           if (p?.threadId === session.nativeId && p.requestId !== undefined)
             pendingElicitations.get(p.requestId)?.abort(new Error('原生请求已结束'));
         } else if (message.method === 'thread/tokenUsage/updated') {
@@ -411,6 +451,15 @@ export class AppServerAdapter implements AgentAdapter {
         } else if (message.method === 'item/started') {
           const parsed = itemEvent.safeParse(message.params);
           if (parsed.success) {
+            const context = message.params as { threadId?: string; turnId?: string };
+            if (
+              parsed.data.item.type === 'fileChange' &&
+              typeof parsed.data.item.id === 'string' &&
+              context.threadId === session.nativeId &&
+              context.turnId === turnId &&
+              proposedChanges.size < 500
+            )
+              proposedChanges.set(parsed.data.item.id, parsed.data.item.changes);
             const tool = codexTool(parsed.data.item, false);
             if (tool && hooks.tool) hooks.tool(tool);
             else if (!['reasoning', 'userMessage', 'agentMessage'].includes(parsed.data.item.type))
@@ -469,11 +518,12 @@ export class AppServerAdapter implements AgentAdapter {
       // Only explicit per-session choices override native model defaults.
       if (!prior) await prepareAppServerInstructions(session, rpc, this.provider);
       const result = prior
-        ? { thread: { id: prior.threadId, cwd: session.workspace }, approvalPolicy: undefined }
+        ? { thread: { id: prior.threadId, cwd: session.workspace }, ...prior.nativePolicy }
         : threadResult.parse(
             await rpc.request(session.nativeId ? 'thread/resume' : 'thread/start', {
               ...(session.nativeId ? { threadId: session.nativeId } : {}),
               cwd: session.workspace,
+              ...(executionSandbox(session) ? { sandbox: executionSandbox(session) } : {}),
               ...(!session.nativeId && dynamicTools ? { dynamicTools } : {}),
               ...(session.nativeId && taskBridge && session[this.taskToolsKey] !== 'dynamic'
                 ? {
@@ -501,6 +551,20 @@ export class AppServerAdapter implements AgentAdapter {
                 : {}),
             }),
           );
+      verifyAppServerExecution(session, result);
+      nativePolicy = {
+        approvalPolicy: result.approvalPolicy,
+        approvalsReviewer: result.approvalsReviewer,
+        sandbox: result.sandbox,
+      };
+      hooks.approvalState?.({
+        ...(session.executionPolicy ? { verification: 'native-reported' as const } : {}),
+        agent: this.provider,
+        nativeId: result.thread.id,
+        policy: typeof result.approvalPolicy === 'string' ? result.approvalPolicy : undefined,
+        reviewer: result.approvalsReviewer,
+        sandbox: result.sandbox?.type,
+      });
       if (!prior && nativeApprovalReviewer(session) === 'auto_review') {
         if (result.approvalsReviewer !== 'auto_review' || result.approvalPolicy !== 'on-request')
           throw new Error(
@@ -589,6 +653,7 @@ export class AppServerAdapter implements AgentAdapter {
           threadId: session.nativeId!,
           fingerprint: this.fingerprint(session),
           approvalContext,
+          nativePolicy,
           discard: (reason) => hooks.activity(reason),
         });
         this.maintenance.attach(session.id, rpc);
@@ -614,6 +679,7 @@ export class AppServerAdapter implements AgentAdapter {
     threadId?: string,
     onSessionApproval?: () => void,
     approvalContext?: Interaction['approvalContext'],
+    proposedChanges?: unknown,
   ): Promise<void> {
     const method = message.method!;
     let result: unknown;
@@ -678,6 +744,7 @@ export class AppServerAdapter implements AgentAdapter {
       const choices = approvalChoices(true, true).filter(
         (c) =>
           c.id !== 'auto' &&
+          c.id !== 'class' &&
           (!params.availableDecisions || params.availableDecisions.includes(nativeActions[c.id])),
       );
       const active = [...this.live.values()].find((v) => v.rpc === rpc);
@@ -685,6 +752,18 @@ export class AppServerAdapter implements AgentAdapter {
         throw Error('审批请求不属于当前原生轮次');
       const request = {
         kind: 'approval' as const,
+        approvalEvidence: approvalEvidence(
+          this.provider,
+          String(message.id),
+          method.includes('commandExecution') ? 'command' : 'edit',
+          {
+            ...params,
+            ...(params.changes === undefined && proposedChanges !== undefined
+              ? { changes: proposedChanges }
+              : {}),
+          },
+          typeof params.itemId === 'string' ? params.itemId : undefined,
+        ),
         approvalAutomation:
           this.provider === 'traecli'
             ? ('traecli-command-file' as const)
@@ -703,9 +782,10 @@ export class AppServerAdapter implements AgentAdapter {
       };
       const answer = await hooks.ask(request, signal),
         action = approvalAction(answer);
-      if (action === 'auto' || !choices.some((c) => c.id === action))
+      if (action === 'auto' || action === 'class' || !choices.some((c) => c.id === action))
         throw Error('原生请求不支持此审批范围');
       if (action === 'session') onSessionApproval?.();
+      hooks.approvalResult?.(String(message.id), 'native_unconfirmed');
       result = {
         decision: {
           allow: 'accept',

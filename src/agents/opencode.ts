@@ -1,3 +1,6 @@
+import { nativeHelp } from './approval-capabilities.js';
+import type { ExecutionCapabilities } from '../core/execution-policy.js';
+import { approvalEvidence } from './approval-evidence.js';
 import { openCodeUsage } from './token-usage.js';
 import { addUsage } from '../core/usage-ledger.js';
 import { TASK_MCP_SERVER } from '../brand.js';
@@ -14,7 +17,7 @@ import { openCodeTool } from './tool-events.js';
 import { sameWorkspace } from '../core/session-workspace.js';
 
 type Server = Pick<OpenCodeServer, 'request' | 'fetch' | 'close'>;
-type ServerFactory = (cwd: string, signal: AbortSignal) => Promise<Server>;
+type ServerFactory = (cwd: string, signal: AbortSignal, env: NodeJS.ProcessEnv) => Promise<Server>;
 const nativeSession = z.object({
   id: z.string().startsWith('ses'),
   directory: z.string(),
@@ -96,6 +99,21 @@ export class OpenCodeAdapter implements AgentAdapter {
     private secretKeys: string[] = [],
     private serverFactory?: ServerFactory,
   ) {}
+  async executionCapabilities(
+    _session: Session,
+    signal: AbortSignal,
+  ): Promise<ExecutionCapabilities> {
+    const version = await nativeHelp(this.command, ['--version'], signal, this.secretKeys);
+    const v1 = /(?:^|\s)v?1\.\d+\.\d+/.test(version);
+    return {
+      presets: v1 ? ['inherit', 'ask', 'risk', 'quiet'] : ['inherit'],
+      boundaries: ['inherit'],
+      source: 'OpenCode version probe',
+      detail: v1
+        ? 'V1 原生权限规则通过本次进程配置设置；不提供操作系统沙箱开关，显式禁止与原生规则仍可能生效。'
+        : '当前适配器使用 V1 Server 协议；检测到其他版本，执行策略仅可沿用。升级适配器前不套用其他版本的权限格式。',
+    };
+  }
   async compact(session: Session, signal: AbortSignal): Promise<{ compacted: boolean }> {
     signal.throwIfAborted();
     if (!session.nativeId) throw new Error('此会话尚无原生历史。');
@@ -186,8 +204,14 @@ export class OpenCodeAdapter implements AgentAdapter {
     cwd: string,
     signal: AbortSignal,
     bridge?: AgentRun['taskBridge'],
+    session?: Session,
   ): Promise<Server> {
     const env = agentEnvironment(this.secretKeys);
+    if (session?.executionPolicy && session.executionPolicy.preset !== 'inherit') {
+      const caps = nativePermissionEffect(session);
+      const configured = env.OPENCODE_CONFIG_CONTENT ? JSON.parse(env.OPENCODE_CONFIG_CONTENT) : {};
+      env.OPENCODE_CONFIG_CONTENT = JSON.stringify({ ...configured, permission: caps });
+    }
     if (bridge) {
       const configured = env.OPENCODE_CONFIG_CONTENT ? JSON.parse(env.OPENCODE_CONFIG_CONTENT) : {};
       env.OPENCODE_CONFIG_CONTENT = JSON.stringify({
@@ -213,11 +237,17 @@ export class OpenCodeAdapter implements AgentAdapter {
       });
     }
     return this.serverFactory
-      ? this.serverFactory(cwd, signal)
+      ? this.serverFactory(cwd, signal, env)
       : OpenCodeServer.start(this.command, cwd, env, signal);
   }
   resumeCommand(session: Session): string[] {
     return [
+      ...(session.executionPolicy && session.executionPolicy.preset !== 'inherit'
+        ? [
+            'env',
+            `OPENCODE_CONFIG_CONTENT=${JSON.stringify({ permission: nativePermissionEffect(session) })}`,
+          ]
+        : []),
       this.command,
       ...(session.nativeId ? ['--session', session.nativeId] : []),
       ...(session.settings ? ['--model', session.settings.model] : []),
@@ -245,7 +275,7 @@ export class OpenCodeAdapter implements AgentAdapter {
   async run({ session, text, signal, hooks, taskBridge }: AgentRun): Promise<void> {
     const controller = new AbortController(),
       combined = AbortSignal.any([signal, controller.signal]);
-    const server = await this.server(session.workspace, combined, taskBridge);
+    const server = await this.server(session.workspace, combined, taskBridge, session);
     let nativeId: string | undefined, stream: Promise<void> | undefined;
     const jobs = new Set<Promise<void>>(),
       seen = new Set<string>(),
@@ -276,39 +306,53 @@ export class OpenCodeAdapter implements AgentAdapter {
         // the exact requested range only in this tab-ai session instead.
         const range = { permission: request.permission, patterns: [...request.patterns].sort() };
         let action: 'allow' | 'session' | 'deny' | 'cancel';
-        if (this.grants.has(session, range)) {
-          action = 'allow';
-          hooks.activity('复用本会话内授权：' + request.permission + '（相同请求范围）');
-        } else {
-          const answer = await hooks.ask(
-            {
-              kind: 'approval',
-              title: `OpenCode：${request.permission}`,
-              ...approvalPresentation(
-                {
-                  ...(request.metadata ?? {}),
-                  permission: request.permission,
-                  patterns: request.patterns,
-                },
-                session.workspace,
-                false,
-                false,
+        const answer = await hooks.ask(
+          {
+            kind: 'approval',
+            approvalEvidence: {
+              ...approvalEvidence(
+                'opencode',
+                request.id,
+                request.permission === 'read'
+                  ? 'read'
+                  : ['edit', 'write'].includes(request.permission)
+                    ? 'edit'
+                    : request.permission === 'bash'
+                      ? 'command'
+                      : 'unknown',
+                request.metadata,
+                request.id,
                 request.permission,
               ),
-              approvalOptions: approvalChoices(true),
+              nativeGrantMatched: this.grants.has(session, range),
             },
-            combined,
-          );
-          const selected = approvalAction(answer);
-          if (selected === 'auto') throw Error('此原生适配器不支持自动允许');
-          action = selected;
-          if (action === 'cancel') throw Error('此原生请求不支持取消选项');
-          if (action === 'session') this.grants.add(session, range);
-        }
+            title: `OpenCode：${request.permission}`,
+            ...approvalPresentation(
+              {
+                ...(request.metadata ?? {}),
+                permission: request.permission,
+                patterns: request.patterns,
+              },
+              session.workspace,
+              false,
+              false,
+              request.permission,
+            ),
+            approvalOptions: approvalChoices(true),
+          },
+          combined,
+        );
+        const selected = approvalAction(answer);
+        if (selected === 'auto' || selected === 'class') throw Error('此原生适配器不支持自动允许');
+        action = selected;
+        if (action === 'cancel') throw Error('此原生请求不支持取消选项');
+        if (action === 'session') this.grants.add(session, range);
         combined.throwIfAborted();
+        hooks.approvalResult?.(request.id, 'native_unconfirmed');
         await server.request(`/permission/${encodeURIComponent(request.id)}/reply`, combined, {
           reply: action === 'allow' || action === 'session' ? 'once' : 'reject',
         });
+        hooks.approvalResult?.(request.id, 'native_accepted');
       } else {
         const request = question.parse(properties);
         if (!(await owns(request.sessionID))) return;
@@ -397,6 +441,15 @@ export class OpenCodeAdapter implements AgentAdapter {
           return;
         }
         if (event.type === 'message.part.updated') {
+          const part = event.properties.part as Record<string, unknown> | undefined;
+          if (
+            part &&
+            part.sessionID === nativeId &&
+            (part.type === 'text' || part.type === 'reasoning') &&
+            typeof part.text === 'string' &&
+            part.text.length > 0
+          )
+            hooks.outputActivity?.();
           const tool = openCodeTool(event.properties.part);
           if (tool) {
             if (
@@ -450,6 +503,24 @@ export class OpenCodeAdapter implements AgentAdapter {
       const slash = settings?.model.indexOf('/') ?? -1;
       if (settings && (slash < 1 || slash === settings.model.length - 1))
         throw new Error('OpenCode 模型应使用 provider/model 格式。');
+      if (session.executionPolicy && session.executionPolicy.preset !== 'inherit') {
+        const configured = (await server.request('/config', combined)) as { permission?: unknown };
+        const expected = nativePermissionEffect(session);
+        const actual = configured.permission;
+        if (
+          actual !== expected &&
+          (!actual ||
+            typeof actual !== 'object' ||
+            (actual as Record<string, unknown>)['*'] !== expected)
+        )
+          throw Error('OpenCode 未确认本次进程权限规则；未提交任务。');
+        hooks.approvalState?.({
+          agent: 'opencode',
+          nativeId,
+          policy: expected,
+          verification: 'launch-configured',
+        });
+      }
       hooks.input?.({
         text,
         nativeId,
@@ -548,4 +619,8 @@ export class OpenCodeAdapter implements AgentAdapter {
       await Promise.allSettled(jobs);
     }
   }
+}
+
+function nativePermissionEffect(session: Session): 'allow' | 'ask' {
+  return session.executionPolicy?.preset === 'quiet' ? 'allow' : 'ask';
 }

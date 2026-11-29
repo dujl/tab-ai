@@ -74,6 +74,8 @@ function interactionRecord(
   return {
     eventId: event.id,
     automatic: decision ? JSON.parse(decision.text).automatic === true : false,
+    decisionSource: decision ? JSON.parse(decision.text).source : undefined,
+    risk: request.approvalRisk,
     kind: 'approval' as const,
     at: event.at,
     request,
@@ -115,7 +117,21 @@ export function interactionDetailsText(record: ReturnType<typeof interactionReco
   };
   const scope =
     request.kind === 'approval' && status === 'allowed'
-      ? `\n授权范围：${answer?.scope === 'auto' ? '本会话自动允许命令及文件审批' : answer?.scope === 'session' ? '本会话内（以原生 Agent 实际授权范围为准）' : '仅本次'}`
+      ? `\n授权范围：${answer?.scope === 'auto' ? '已开启风险分级自动（高风险和未知仍确认）' : answer?.scope === 'class' ? '本会话当前阶段内这一类受限操作' : answer?.scope === 'session' ? '本会话内（以原生 Agent 实际授权范围为准）' : '仅本次'}`
       : '';
-  return `${request.title}\n请求 ID：${request.id}\n所属会话：${request.sessionId}\n状态：${labels[status] ?? '状态未确认'}${scope}\n创建时间：${new Date(record.at).toISOString()}${record.settledAt !== undefined ? `\n处理时间：${new Date(record.settledAt).toISOString()}` : ''}\n\n完整请求\n${request.detail}\n\n仅查看详情，不提交或重新执行审批。${status === 'allowed' ? '审批通过不代表工具已经执行成功，历史范围也不代表临时授权仍有效。' : ''}`;
+  const risk = record.risk;
+  const audit = [
+    record.decisionSource
+      ? `决定来源：${({ human: '用户', rule: '风险规则自动', grant: '本会话类别授权', 'native-grant': '原生精确授权' } as Record<string, string>)[record.decisionSource] ?? record.decisionSource}`
+      : '',
+    risk
+      ? `风险：${{ low: '低', medium: '中', high: '高', unknown: '待判断' }[risk.level]} · ${risk.reason}\n依据：${risk.rule} · v${risk.version}`
+      : '',
+    risk?.profile
+      ? `执行授权：${risk.profile.id === 'trusted-project-test' ? '可信项目测试' : '限定本机检查'}${risk.profile.project ? ` · ${risk.profile.project}` : ''}；原生本次权限，非操作系统隔离保证`
+      : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+  return `${request.approvalSummary?.operation ?? request.title}\n请求 ID：${request.id}\n所属会话：${request.sessionId}\n状态：${labels[status] ?? '状态未确认'}${scope}\n创建时间：${new Date(record.at).toISOString()}${record.settledAt !== undefined ? `\n处理时间：${new Date(record.settledAt).toISOString()}` : ''}${audit ? `\n${audit}` : ''}\n\n完整请求\n${request.detail}\n\n仅查看详情，不提交或重新执行审批。${status === 'allowed' ? '审批通过不代表工具已经执行成功，历史范围也不代表临时授权仍有效。' : ''}`;
 }

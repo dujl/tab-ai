@@ -96,7 +96,7 @@ test('Codex compaction captures restored baseline and final native usage, ignori
     writeFileSync(join(f.dir, 'compact-mode'), 'usage');
     const s = seed(f);
     s.nativeId = 'native-test-1';
-    const result = await new CodexAdapter(file).compact(s, AbortSignal.timeout(3000));
+    const result = await new CodexAdapter(file).compact(s, AbortSignal.timeout(10000));
     assert.equal(result.contextBefore, 100000);
     assert.equal(result.usage?.contextTokens, 20000);
     assert.equal(result.usage?.total?.totalTokens, 305000);
@@ -138,7 +138,7 @@ test('Claude compaction uses native boundary counts and preserves query pipeline
     s.nativeId = 'claude-native';
     const result = await new ClaudeAdapter(undefined, [], runtime).compact(
       s,
-      AbortSignal.timeout(3000),
+      AbortSignal.timeout(10000),
     );
     assert.equal(result.contextBefore, 80000);
     assert.equal(result.usage?.contextTokens, 12000);

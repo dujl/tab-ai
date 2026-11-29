@@ -6,6 +6,12 @@ import { fileURLToPath } from 'node:url';
 
 const fixtureDir = dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
+if (args.includes('--help')) {
+  process.stdout.write('--dangerously-skip-permissions --sandbox\n');
+  process.exit(0);
+}
+if (args[0] === 'acp')
+  appendFileSync(join(fixtureDir, 'acp-args.jsonl'), JSON.stringify(args) + '\n');
 
 if (args.includes('--version')) {
   process.stdout.write('1.0.0\n');
@@ -313,6 +319,27 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
   }
 
   if (message.method === 'session/prompt') {
+    if (message.params.prompt?.some((p) => p.text === 'output-activity-fixture')) {
+      for (const [sessionId, kind, text] of [
+        ['foreign-session', 'agent_thought_chunk', 'foreign private thought'],
+        [activeSessionId, 'agent_thought_chunk', 'private thought'],
+        [activeSessionId, 'agent_message_chunk', 'Visible result'],
+        [activeSessionId, 'agent_message_chunk', ''],
+      ]) {
+        send({
+          method: 'session/update',
+          params: {
+            sessionId,
+            update: {
+              sessionUpdate: kind,
+              content: { type: 'text', text },
+            },
+          },
+        });
+      }
+      send({ id: message.id, result: { stopReason: 'end_turn' } });
+      return;
+    }
     if (modeFlag('prompt-error-as-success') || modeFlag('prompt-error-after-acceptance')) {
       if (modeFlag('prompt-error-after-acceptance')) {
         send({

@@ -5,7 +5,13 @@ import {
   type ApprovalAction,
 } from '../core/approval-decisions.js';
 import { randomUUID } from 'node:crypto';
-import { type Answer, type Incoming, type Interaction, type Question } from '../core/types.js';
+import {
+  type Answer,
+  type Incoming,
+  type Interaction,
+  type InteractionNavigation,
+  type Question,
+} from '../core/types.js';
 import { validateValues } from '../core/interactions.js';
 import { approvalSummaryText } from '../core/approvals.js';
 import { splitText } from './common.js';
@@ -18,6 +24,7 @@ export interface CardPrompt {
   count: number;
   status?: string;
   messageId?: string;
+  canOpenExecutionPolicy?: boolean;
 }
 export interface CardActor {
   sender: string;
@@ -25,7 +32,7 @@ export interface CardActor {
   messageId?: string;
 }
 export interface CardInput {
-  action: ApprovalAction | 'submit' | 'details';
+  action: ApprovalAction | 'submit' | 'details' | 'execution-policy';
   selection?: string[];
   text?: string;
 }
@@ -34,29 +41,46 @@ interface Batch {
   cards: CardPrompt[];
   values: Record<string, string[]>;
   answer: (sender: string, answer: Answer) => void;
+  navigation?: InteractionNavigation;
 }
 export interface CardResult {
   ok: boolean;
   message: string;
   prompt?: CardPrompt;
   details?: { message: Incoming; prompt: CardPrompt };
+  navigation?: { run: () => Promise<void> };
 }
 
 // Only platform-authenticated callbacks reach this registry. Card values carry opaque
 // IDs / option indices, never executable commands or an arbitrary answer supplied by a button.
 export class CardRegistry {
   private entries = new Map<string, { batch: Batch; prompt: CardPrompt }>();
-  open(message: Incoming, request: Interaction, answer: Batch['answer']) {
+  open(
+    message: Incoming,
+    request: Interaction,
+    answer: Batch['answer'],
+    navigation?: InteractionNavigation,
+  ) {
     const questions = request.kind === 'approval' ? [undefined] : (request.questions ?? []);
     const cards = questions.map(
       (question, index) =>
-        ({ id: randomUUID(), request, question, index, count: questions.length }) as CardPrompt,
+        ({
+          id: randomUUID(),
+          request,
+          question,
+          index,
+          count: questions.length,
+          ...(request.kind === 'approval' && !request.elicitation && navigation
+            ? { canOpenExecutionPolicy: true }
+            : {}),
+        }) as CardPrompt,
     );
     const batch: Batch = {
       message,
       cards,
       values: Object.create(null) as Record<string, string[]>,
       answer,
+      navigation,
     };
     for (const prompt of cards) this.entries.set(prompt.id, { batch, prompt });
     return {
@@ -86,6 +110,25 @@ export class CardRegistry {
     )
       return { ok: false, message: '此卡片已提交或已过期。' };
     try {
+      if (input.action === 'execution-policy') {
+        if (!prompt.canOpenExecutionPolicy || !batch.navigation)
+          throw new Error('此卡片不支持修改执行策略，请使用 /tab approval execution-menu。');
+        return {
+          ok: true,
+          message: '正在打开本会话执行与审批设置；未批准当前请求。',
+          navigation: {
+            run: async () => {
+              if (
+                this.entries.get(id) !== entry ||
+                prompt.status ||
+                (prompt.request.expiresAt !== undefined && Date.now() >= prompt.request.expiresAt)
+              )
+                return;
+              await batch.navigation!.openExecutionPolicy(actor.sender);
+            },
+          },
+        };
+      }
       if (input.action === 'details') {
         if (prompt.request.kind !== 'approval') throw new Error('此卡片不是工具审批。');
         return {

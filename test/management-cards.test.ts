@@ -95,7 +95,13 @@ test('management commands, natural queries and virtual child menus never call th
     assert.equal(f.views.length, 8);
     assert.deepEqual(
       f.views[0]!.view.buttons.filter((b) => !b.group).map((b) => b.command),
-      ['/tab compact', '/tab reset', '/tab settings', '/tab workspace'],
+      [
+        '/tab compact',
+        '/tab reset',
+        '/tab settings',
+        '/tab approval execution-menu',
+        '/tab workspace',
+      ],
     );
     assert.ok(f.views.some((v) => v.view.title.includes('会话概览')));
     assert.equal(f.agent.inputs.length, 0);

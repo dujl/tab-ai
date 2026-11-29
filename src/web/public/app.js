@@ -541,6 +541,14 @@ function renderInteractions() {
               `审批策略：${request.approvalContext.label}。${request.approvalContext.description}`,
             ),
           );
+        if (request.approvalRisk)
+          card.append(
+            node(
+              'p',
+              'footnote',
+              `风险：${{ low: '低', medium: '中', high: '高', unknown: '待判断' }[request.approvalRisk.level]} · ${request.approvalRisk.reason}`,
+            ),
+          );
         const options = request.approvalOptions || [
           { id: 'allow', label: '允许本次' },
           { id: 'deny', label: '拒绝' },
@@ -550,7 +558,7 @@ function renderInteractions() {
             card.append(node('p', 'footnote', `${option.label}：${option.description}`));
           const b = node(
             'button',
-            ['allow', 'session', 'auto'].includes(option.id) ? 'primary' : '',
+            ['allow', 'session', 'auto', 'class'].includes(option.id) ? 'primary' : '',
             option.label,
           );
           b.title = option.description || '';
@@ -559,11 +567,13 @@ function renderInteractions() {
             return decide(
               option.id === 'auto'
                 ? { allow: true, scope: 'auto' }
-                : option.id === 'session'
-                  ? { allow: true, scope: 'session' }
-                  : option.id === 'cancel'
-                    ? { allow: false, cancel: true }
-                    : { allow: option.id === 'allow' },
+                : option.id === 'class'
+                  ? { allow: true, scope: 'class' }
+                  : option.id === 'session'
+                    ? { allow: true, scope: 'session' }
+                    : option.id === 'cancel'
+                      ? { allow: false, cancel: true }
+                      : { allow: option.id === 'allow' },
             );
           };
           actions.append(b);
@@ -637,24 +647,113 @@ function renderInteractions() {
 }
 let approvalPolicyTarget, approvalPolicyData;
 function showApprovalPolicyDescription() {
-  const mode = approvalPolicyData?.modes.find((m) => m.id === $('approval-policy-mode').value);
+  const preset = $('execution-preset').value;
+  $('approval-advanced').hidden = preset !== 'legacy';
+  $('execution-boundary-label').hidden = preset === 'legacy';
+  $('execution-description').textContent =
+    approvalPolicyData?.executionPresets?.find((p) => p.id === preset)?.description ||
+    '保留并可调整现有审批设置；选择新执行策略前请读取 Agent 能力。';
+  const framework = $('approval-framework-mode').value;
   $('approval-policy-description').textContent =
-    mode?.description || '由原生 Agent 的权限规则决定。';
+    approvalPolicyData?.frameworkModes.find((m) => m.id === framework)?.description || '';
+  $('approval-native-settings').hidden = framework !== 'native';
+  const custom = $('approval-native-source').value === 'session';
+  $('approval-native-custom').hidden = !custom;
+  $('approval-native-inherit').hidden = custom;
+  $('approval-native-description').textContent =
+    approvalPolicyData?.nativeModes.find((m) => m.id === $('approval-policy-mode').value)
+      ?.description || '先读取当前 Agent 实际支持的选项；未核验的模式不展示。';
 }
+function renderApprovalPolicyData() {
+  const data = approvalPolicyData;
+  const caps = data.executionCapabilities;
+  $('execution-preset').replaceChildren(
+    new Option('现有审批设置', 'legacy'),
+    ...(data.executionPresets || [])
+      .filter((p) => caps?.presets.includes(p.id) || p.id === data.executionPolicy?.preset)
+      .map((p) => new Option(p.label, p.id)),
+  );
+  $('execution-preset').value = data.executionPolicy?.preset || 'legacy';
+  $('execution-boundary').replaceChildren(
+    ...(data.executionBoundaries || [])
+      .filter((b) => caps?.boundaries.includes(b.id) || b.id === data.executionPolicy?.boundary)
+      .map((b) => new Option(b.label, b.id)),
+  );
+  $('execution-boundary').value = data.executionPolicy?.boundary || 'inherit';
+  $('execution-capabilities').textContent = caps
+    ? `能力来源：${caps.source}。${caps.detail}`
+    : '尚未读取当前 Agent 的执行能力；已有策略保持不变。';
+  $('execution-current').textContent =
+    `当前配置：${data.executionLabel}。${data.executionPolicy && !data.nativeState ? '待下一轮原生启动核验。' : ''}`;
+  $('approval-policy-coverage').textContent =
+    data.coverage +
+    (data.legacyAuto ? ' 旧版全部自动允许已停止自动放行；请选择新的审批方式。' : '');
+  $('approval-policy-mode').replaceChildren(
+    ...data.nativeModes.filter((m) => m.id !== 'native').map((m) => new Option(m.label, m.id)),
+  );
+  $('approval-policy-mode').value = data.mode;
+  const live = data.nativeState;
+  $('approval-native-effective').textContent = live
+    ? `最近原生回执：审批 ${live.policy || '未上报'} · 审查者 ${live.reviewer || '未上报'} · 沙箱 ${live.sandbox || '未上报'}。${live.verification === 'launch-configured' ? '仅确认启动参数；完整原生权限未上报。' : ''}采样 ${new Date(live.at).toLocaleString()}；保存新设置后需下一轮回执确认。`
+    : '原生实际生效设置：尚未确认。首次运行收到原生回执后更新，不从默认值推测。';
+  showApprovalPolicyDescription();
+}
+$('execution-preset').onchange = () => {
+  if ($('execution-preset').value === 'inherit') $('execution-boundary').value = 'inherit';
+  showApprovalPolicyDescription();
+};
+$('execution-load').onclick = safe(async () => {
+  const target = approvalPolicyTarget;
+  $('execution-load').disabled = true;
+  try {
+    const data = await api(`/sessions/${target}/approval-policy?refresh=1`);
+    if (target === approvalPolicyTarget) {
+      approvalPolicyData = data;
+      renderApprovalPolicyData();
+    }
+  } catch (error) {
+    $('approval-policy-error').textContent = error.message;
+  } finally {
+    $('execution-load').disabled = false;
+  }
+});
 $('approval-policy-mode').onchange = showApprovalPolicyDescription;
+$('approval-framework-mode').onchange = () => {
+  if ($('approval-framework-mode').value === 'native')
+    $('approval-native-source').value = 'inherit';
+  showApprovalPolicyDescription();
+};
+$('approval-native-source').onchange = showApprovalPolicyDescription;
 const openApprovalPolicy = safe(async () => {
   approvalPolicyTarget = selected;
   const target = approvalPolicyTarget;
   approvalPolicyData = await api(`/sessions/${target}/approval-policy`);
+  if (target !== selected) return;
   $('approval-policy-target').textContent =
-    `目标：${state.sessions.find((s) => s.id === target)?.title || target}${approvalPolicyData.defaulted && approvalPolicyData.mode === 'on-request' ? ' · 框架默认：按需审批' : ''}`;
-  $('approval-policy-mode').replaceChildren(
-    ...approvalPolicyData.modes.map((m) => new Option(m.label, m.id)),
+    `目标：${state.sessions.find((s) => s.id === target)?.title || target}`;
+  $('approval-framework-mode').replaceChildren(
+    ...approvalPolicyData.frameworkModes.map((m) => new Option(m.label, m.id)),
   );
-  $('approval-policy-mode').value = approvalPolicyData.mode;
-  showApprovalPolicyDescription();
+  $('approval-framework-mode').value = approvalPolicyData.frameworkMode;
+  $('approval-native-source').value = approvalPolicyData.nativeSource;
+  renderApprovalPolicyData();
   $('approval-policy-error').textContent = '';
   $('approval-policy-dialog').showModal();
+});
+$('approval-native-load').onclick = safe(async () => {
+  const target = approvalPolicyTarget,
+    button = $('approval-native-load');
+  button.disabled = true;
+  try {
+    const data = await api(`/sessions/${target}/approval-policy?refresh=1`);
+    if (target !== approvalPolicyTarget) return;
+    approvalPolicyData = data;
+    renderApprovalPolicyData();
+  } catch {
+    $('approval-policy-error').textContent = '原生选项读取失败；原设置未改变，可直接沿用原生配置。';
+  } finally {
+    button.disabled = false;
+  }
 });
 $('approval-policy-open').onclick = openApprovalPolicy;
 $('approval-policy-quick').onclick = openApprovalPolicy;
@@ -666,8 +765,31 @@ async function saveApprovalPolicy(revoke = false) {
   const buttons = [...$('approval-policy-dialog').querySelectorAll('button')];
   buttons.forEach((b) => (b.disabled = true));
   try {
+    if (!revoke && $('execution-preset').value !== 'legacy') {
+      await api(`/sessions/${target}/approval-policy`, {
+        executionPolicy: {
+          version: 1,
+          preset: $('execution-preset').value,
+          boundary: $('execution-boundary').value,
+        },
+        revision: data.revision,
+      });
+      $('approval-policy-dialog').close();
+      await refresh();
+      return;
+    }
+    const frameworkMode = $('approval-framework-mode').value;
+    const mode =
+      frameworkMode === 'native'
+        ? $('approval-native-source').value === 'inherit'
+          ? 'native'
+          : $('approval-policy-mode').value
+        : data.manualNativeMode;
+    if (!revoke && !mode)
+      throw Error('请先读取并选择当前 Agent 支持的原生策略，或使用沿用原生配置。');
     await api(`/sessions/${target}/approval-policy`, {
-      mode: revoke ? data.mode : $('approval-policy-mode').value,
+      mode: revoke ? data.mode : mode,
+      frameworkMode: revoke ? undefined : frameworkMode,
       revision: data.revision,
       revoke,
     });

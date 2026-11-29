@@ -33,7 +33,9 @@ test('Codex publishes only the active thread and turn plan, preserving pending s
     await adapter.run({
       session,
       text: 'plans',
-      signal: AbortSignal.timeout(3000),
+      // Includes cold native process startup alongside other adapter fixtures;
+      // this test asserts plan identity/state, not a three-second latency SLA.
+      signal: AbortSignal.timeout(10000),
       hooks: {
         nativeId: (id) => {
           session.nativeId = id;

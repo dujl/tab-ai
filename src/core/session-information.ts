@@ -1,3 +1,5 @@
+import { executionLabel } from './execution-policy.js';
+import { approvalControlMode, approvalControlModes } from './approval-control.js';
 import { usageInformation } from './token-usage.js';
 import { sessionIdentity } from './session-identity.js';
 import { agentNames, type Session, type SessionInformation } from './types.js';
@@ -122,10 +124,18 @@ export function sessionInformation(
       { label: '工作目录', value: session.workspace },
       {
         label: '审批策略',
-        shortValue: shortPolicies[mode] ?? mode,
-        value:
-          (approvalModes(session.agent).find((m) => m.id === mode)?.label ?? mode) +
-          (session.approvalPolicy === undefined ? '（默认）' : '（显式设置）'),
+        shortValue: session.executionPolicy
+          ? executionLabel(session.executionPolicy)
+          : (approvalControlModes.find((m) => m.id === approvalControlMode(session))?.label ??
+            mode),
+        value: session.executionPolicy
+          ? executionLabel(session.executionPolicy)
+          : (approvalControlModes.find((m) => m.id === approvalControlMode(session))?.label ?? '') +
+            ' · 原生配置：' +
+            (shortPolicies[mode] ??
+              approvalModes(session.agent).find((m) => m.id === mode)?.label ??
+              mode) +
+            (session.approvalPolicy === undefined ? '（默认）' : '（显式设置）'),
       },
     ],
     details: [

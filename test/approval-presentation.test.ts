@@ -97,12 +97,12 @@ test('nested shell Python script gets deterministic interpreter and URL facts, n
     { command: 'curl https://safe.example; rm -rf /data' },
     '/work',
   );
-  assert.equal(deceptive.approvalSummary!.operation, '执行复合命令或脚本');
+  assert.match(deceptive.approvalSummary!.operation, /^删除文件或目录/);
   assert.doesNotMatch(JSON.stringify(deceptive.approvalSummary), /只读|安全|仅访问/);
-  assert.equal(
+  assert.match(
     approvalPresentation({ command: "python3 -c 'print(1)' && rm -rf /data" }, '/work')
       .approvalSummary!.operation,
-    '执行复合命令或脚本',
+    /^删除文件或目录/,
   );
 });
 
@@ -126,8 +126,11 @@ test('test command labels skip environment assignments without changing the requ
     'UV_CACHE_DIR=$(touch /tmp/marker) uv run --no-sync pytest',
   ]) {
     const summary = approvalPresentation({ command }, '/work').approvalSummary!;
-    assert.equal(summary.operation, '执行复合命令或脚本');
-    assert.match(summary.caution!, /包含 shell 语法/);
+    assert.match(
+      summary.operation,
+      command.includes('rm -rf') ? /^删除文件或目录/ : /执行复合命令或脚本/,
+    );
+    assert.match(summary.caution!, /完整请求/);
   }
   assert.notEqual(
     approvalPresentation({ command: 'uv run --unknown pytest' }, '/work').approvalSummary!
@@ -135,6 +138,42 @@ test('test command labels skip environment assignments without changing the requ
     '运行 pytest 测试',
   );
   assert.doesNotMatch(JSON.stringify(result.approvalSummary), /安全|自动批准|只读/);
+});
+
+test('service restart summaries show literal services and actions without rewriting native proposals', () => {
+  const script = `UV_CACHE_DIR=.uv-cache uv run --no-sync python - <<'PY'
+import subprocess
+label='com.example.worker'
+domain=f'gui/{os.getuid()}'
+subprocess.run(['launchctl','kill','SIGINT',domain+'/'+label],check=True)
+subprocess.run(['launchctl','kickstart',domain+'/'+label],check=True)
+subprocess.run(['launchctl','kickstart','-k',domain+'/com.example.dashboard'],check=True)
+PY`;
+  const command = `/bin/zsh -lc "${script.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+  const r = request(command),
+    summary = r.approvalSummary!;
+  assert.equal(summary.operation, '系统服务重启');
+  const facts = JSON.stringify(summary.facts);
+  assert.match(facts, /com\.example\.worker/);
+  assert.match(facts, /com\.example\.dashboard/);
+  assert.match(facts, /SIGINT/);
+  assert.match(facts, /终止现有进程后重启/);
+  assert.equal(r.approvalSections![0]!.value, command);
+  assert.match(JSON.stringify(larkCard(prompt(r))), /com\.example\.dashboard/);
+  assert.match(interactionText(r), /系统服务重启/);
+  const direct = request('/bin/launchctl kickstart -k gui/501/com.example.worker');
+  assert.equal(direct.approvalSummary!.operation, '系统服务重启');
+  const dynamic = request(
+    `python3 -c "import subprocess; subprocess.run(['launchctl','kickstart','-k',target])"`,
+  );
+  assert.match(JSON.stringify(dynamic.approvalSummary), /动态目标/);
+  for (const text of [
+    `echo 'launchctl kickstart -k gui/501/com.example.worker'`,
+    `python3 -c 'print("subprocess.run([launchctl, kickstart])")'`,
+    `python3 -c "import subprocess; subprocess.run(['launchctl','print','gui/501/com.example.worker'])"`,
+    `cat <<'PY'\nsubprocess.run(['launchctl','kickstart','-k','gui/501/com.example.worker'])\nPY`,
+  ])
+    assert.doesNotMatch(request(text).approvalSummary!.operation, /系统服务/);
 });
 
 test('Claude file and OpenCode native permission details retain scopes without guessing commands from glob patterns', () => {
@@ -155,7 +194,8 @@ test('Claude file and OpenCode native permission details retain scopes without g
     false,
     'bash',
   );
-  assert.equal(permission.approvalSummary!.operation, '调用 bash');
+  assert.equal(permission.approvalSummary!.operation, '申请 bash 工具权限');
+  assert.match(permission.approvalSummary!.caution!, /不能据此确认本次具体操作/);
   assert.match(permission.detail, /python \*/);
   assert.ok(!permission.approvalSummary!.facts.some((f) => f.label === '命令预览'));
 });

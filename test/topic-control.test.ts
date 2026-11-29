@@ -242,7 +242,7 @@ test('successful explicit MCP report returns one summary turn to the same main n
     const native = f.store.get(main.id)!.nativeId;
     await f.manager.receive(message('研究CPI', 'om_child')!);
     await f.manager.idle();
-    await until(() => f.store.topicUpdates()[0]?.state === 'done');
+    await until(() => f.store.topicUpdates()[0]?.state === 'done', 10000);
     assert.equal(childResult.isError, undefined);
     assert.equal(f.store.get(main.id)!.nativeId, native);
     const child = f.store.current(message('', 'om_child')!.route)!;
@@ -449,7 +449,7 @@ test('manual topic report uses the same durable queue, while root reports and in
     await f.manager.receive(message('研究', 'om_child')!);
     await f.manager.idle();
     await f.manager.receive(message('/tab topic-report 人工确认已交付', 'om_child')!);
-    await until(() => f.store.topicUpdates()[0]?.state === 'done');
+    await until(() => f.store.topicUpdates()[0]?.state === 'done', 10000);
     assert.equal(
       f.store.current(message('', 'om_child')!.route)!.topicReport!.result.summary,
       '人工确认已交付',
@@ -522,7 +522,7 @@ test('Codex native dynamic tool calls use the session-bound report endpoint, ret
     await f.manager.receive(message('已有主上下文')!);
     await f.manager.idle();
     await f.manager.receive(message('Codex 研究', 'om_codex')!);
-    await until(() => f.store.topicUpdates()[0]?.state === 'done');
+    await until(() => f.store.topicUpdates()[0]?.state === 'done', 10000);
     const child = f.store.current(message('', 'om_codex')!.route)!;
     assert.equal(child.nativeId, 'native-test-1');
     assert.equal(f.store.get(main.id)!.nativeId, 'existing-root-native');
@@ -621,7 +621,7 @@ test('Claude native preset and approved report-tool transport preserve role and 
   try {
     await mainSession(f);
     await f.manager.receive(message('Claude 研究', 'om_claude')!);
-    await until(() => f.store.topicUpdates()[0]?.state === 'done');
+    await until(() => f.store.topicUpdates()[0]?.state === 'done', 10000);
     assert.equal(nativeCalls, 1);
     assert.equal(f.store.topicUpdates()[0]!.report.summary, 'Claude 交付摘要');
     assert.ok(

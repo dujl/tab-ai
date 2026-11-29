@@ -10,7 +10,7 @@ export const managementRevision = (session: Session, task?: unknown): string =>
 
 const titles: Record<string, string> = {
   'menu:delivery': '任务与交付',
-  'menu:tools': '审批与执行',
+  'menu:tools': '工具与待办',
   'menu:advanced': '更多操作',
   'menu:records': '记录与附件',
   'menu:more': '更多本会话',
@@ -19,7 +19,7 @@ const titles: Record<string, string> = {
   report: '交付与经验报告',
   experience: '可复用经验',
   todos: 'Agent 待办',
-  approval: '审批策略',
+  approval: '执行与审批',
   topics: '关联话题与成果',
   'topic-report': '话题进度与汇报',
   reset: '重置会话',
@@ -115,6 +115,7 @@ export function sessionHomeButtons(
   const buttons = commonSessionButtons(session);
   if (!session) return buttons;
   if (rich) {
+    buttons.splice(3, 0, { label: '执行与审批', command: '/tab approval execution-menu' });
     const urgent: ManagementButton | undefined =
       session.status === 'closed'
         ? { label: '恢复会话', command: '/tab open', mutation: true }
@@ -131,7 +132,7 @@ export function sessionHomeButtons(
               : undefined;
     if (urgent) buttons.unshift({ ...urgent, group: 'urgent' });
     buttons.push(
-      { label: '审批与执行', command: '/tab menu tools', group: 'secondary' },
+      { label: '工具与待办', command: '/tab menu tools', group: 'secondary' },
       { label: '任务与交付', command: '/tab menu delivery', group: 'secondary' },
       { label: '更多操作', command: '/tab menu advanced', group: 'secondary' },
     );
@@ -141,7 +142,7 @@ export function sessionHomeButtons(
 // Session pages contain only current-session commands. Navigation has its own slot.
 export const managementMenuPages: Record<string, ManagementButton[]> = {
   more: [
-    { label: '审批与执行', command: '/tab menu tools' },
+    { label: '工具与待办', command: '/tab menu tools' },
     { label: '任务与交付', command: '/tab menu delivery' },
     { label: '更多操作', command: '/tab menu advanced' },
   ],
@@ -154,7 +155,7 @@ export const managementMenuPages: Record<string, ManagementButton[]> = {
   ],
   tools: [
     { label: 'Agent 待办', command: '/tab todos' },
-    { label: '审批策略', command: '/tab approval' },
+    { label: '执行与审批', command: '/tab approval execution-menu' },
     { label: '工具记录', command: '/tab tools' },
     { label: '待处理请求', command: '/tab pending' },
   ],

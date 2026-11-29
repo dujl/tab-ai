@@ -111,7 +111,10 @@ export interface Session {
   traecliTaskTools?: 'dynamic' | 'mcp';
   taskToolsEnabled?: boolean;
   imEntry?: { state: 'pending' | 'unknown'; detail: string };
+  executionPolicy?: import('./execution-policy.js').ExecutionPolicy;
   approvalPolicy?: string;
+  approvalControl?: import('./approval-control.js').ApprovalControl;
+  nativeApprovalState?: import('./approval-control.js').NativeApprovalState;
   settings?: AgentSettings;
   settingsRevision?: number;
   status: 'idle' | 'running' | 'waiting' | 'interrupted' | 'error' | 'detached' | 'closed';
@@ -139,6 +142,10 @@ export interface Interaction {
   sessionId: string;
   kind: 'approval' | 'question';
   // Set only by the trusted adapter for native command/file approval callbacks.
+  approvalRunId?: string;
+  approvalEvidence?: import('./approval-risk.js').ApprovalEvidence;
+  approvalRisk?: import('./approval-risk.js').ApprovalRisk;
+  approvalBoundary?: string;
   approvalAutomation?: 'codex-command-file' | 'traecli-command-file' | 'agy-command-file';
   title: string;
   detail: string;
@@ -164,7 +171,7 @@ export interface InteractionDelivery {
   close(status: string): Promise<void>;
 }
 export type Answer =
-  | { allow: boolean; scope?: 'once' | 'session' | 'auto'; cancel?: boolean }
+  | { allow: boolean; scope?: 'once' | 'session' | 'auto' | 'class'; cancel?: boolean }
   | { answers: Record<string, string[]>; action?: 'accept' | 'decline' | 'cancel' };
 export interface ToolActivity {
   id: string;
@@ -194,6 +201,16 @@ export interface AgentHooks {
   nativeId(id: string): void;
   text(text: string): void;
   activity(text: string): void;
+  // Content-bearing native output, including buffered text/thought deltas.
+  // Does not persist private reasoning or count transport keepalives as work.
+  outputActivity?(): void;
+  approvalState?(
+    state: Omit<import('./approval-control.js').NativeApprovalState, 'at' | 'stageId'>,
+  ): void;
+  approvalResult?(
+    nativeRequestId: string,
+    state: 'native_submitted' | 'native_accepted' | 'native_unconfirmed',
+  ): void;
   usage?(value: AgentUsage): void;
   tool?(event: ToolActivity): void;
   plan?(value: AgentPlan): void;
@@ -231,6 +248,11 @@ export interface AgentAdapter {
   supportsWorkspaceSwitch?: boolean;
   run(input: AgentRun): Promise<void>;
   resumeCommand(session: Session): string[];
+  approvalModes?(session: Session, signal: AbortSignal): Promise<string[]>;
+  executionCapabilities?(
+    session: Session,
+    signal: AbortSignal,
+  ): Promise<import('./execution-policy.js').ExecutionCapabilities>;
   models?(session: Session, signal: AbortSignal): Promise<AgentModel[]>;
   steer?(session: Session, text: string, signal: AbortSignal): Promise<boolean>;
   compact?(session: Session, signal: AbortSignal): Promise<CompactionResult>;
@@ -420,6 +442,7 @@ export interface Channel {
     message: Incoming,
     request: Interaction,
     answer: (sender: string, answer: Answer) => void,
+    navigation?: InteractionNavigation,
   ): Promise<InteractionDelivery | undefined>;
   sendToolProgress?(message: Incoming, view: ToolRunView): Promise<string>;
   updateToolProgress?(messageId: string, view: ToolRunView): Promise<void>;
@@ -427,6 +450,9 @@ export interface Channel {
   onSessionAction?(handler: (click: SessionCardClick) => SessionCardView): void;
   sendSessionCard?(view: SessionCardView): Promise<string>;
   updateSessionCard?(view: SessionCardView): Promise<void>;
+}
+export interface InteractionNavigation {
+  openExecutionPolicy(sender: string): Promise<void>;
 }
 export function routeKey(route: Route): string {
   return JSON.stringify([
