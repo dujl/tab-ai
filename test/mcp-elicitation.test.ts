@@ -50,6 +50,7 @@ async function setup(request: unknown) {
   const f = fixture();
   f.config.interactionTimeoutMs = 10000;
   f.config.turnTimeoutMs = 10000;
+  f.config.turnIdleTimeoutMs = 10000;
   const executable = join(f.dir, 'fake-codex.mjs');
   copyFileSync(new URL('./fixtures/fake-codex-elicitation.mjs', import.meta.url), executable);
   chmodSync(executable, 0o755);
@@ -160,7 +161,7 @@ for (const [action, native, color] of [
     const f = await setup(form);
     try {
       await f.manager.receive(incoming('normal'));
-      await until(() => f.cards.length === 1);
+      await until(() => f.cards.length === 1, 10000);
       assert.equal(f.manager.interactions()[0]!.kind, 'approval');
       const result = click(f, action);
       assert.equal(result.toast.type, 'success');
@@ -188,7 +189,7 @@ test('Dashboard typed form validates before settling and returns accepted conten
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
   try {
     await f.manager.receive(incoming('duplicate'));
-    await until(() => f.cards.length === 5);
+    await until(() => f.cards.length === 5, 10000);
     const p = f.manager.interactions()[0]!,
       url = `http://127.0.0.1:${(server.address() as any).port}/api/sessions/${p.sessionId}/answer`,
       answer = {
@@ -233,7 +234,7 @@ for (const action of ['deny', 'cancel'])
     const f = await setup(fields);
     try {
       await f.manager.receive(incoming('normal'));
-      await until(() => f.cards.length === 5);
+      await until(() => f.cards.length === 5, 10000);
       assert.equal(click(f, action).toast.type, 'success');
       await f.manager.idle();
       assert.deepEqual(f.trace().find((m) => m.id === 'mcp-request-1').result, {
@@ -256,7 +257,7 @@ test('MCP URL flow requires explicit confirmation and exposes a link without ope
   });
   try {
     await f.manager.receive(incoming('normal'));
-    await until(() => f.cards.length === 1);
+    await until(() => f.cards.length === 1, 10000);
     const c = JSON.parse(f.cards[0].data.content);
     assert.ok(
       c.elements.some((e: any) =>
@@ -346,7 +347,7 @@ for (const mode of ['resolved', 'completed-with-pending'])
     const f = await setup(form);
     try {
       await f.manager.receive(incoming(mode));
-      await until(() => f.cards.length === 1);
+      await until(() => f.cards.length === 1, 10000);
       await f.manager.idle();
       await until(() => f.manager.interactions().length === 0);
       assert.equal(f.store.list()[0]!.status, 'idle');
@@ -361,7 +362,7 @@ test('foreign serverRequest/resolved does not cancel a legitimate MCP prompt', a
   const f = await setup(form);
   try {
     await f.manager.receive(incoming('foreign-resolved'));
-    await until(() => f.cards.length === 1);
+    await until(() => f.cards.length === 1, 10000);
     await new Promise((r) => setTimeout(r, 70));
     assert.equal(f.manager.interactions().length, 1);
     click(f, 'deny');
@@ -376,7 +377,7 @@ test('Feishu typed form cards collect all fields once, retain valid answers and 
   const f = await setup(fields);
   try {
     await f.manager.receive(incoming('normal'));
-    await until(() => f.cards.length === 5);
+    await until(() => f.cards.length === 5, 10000);
     const submit = (i: number, value: unknown) => {
       const card = JSON.parse(f.cards[i].data.content),
         form = card.elements.find((e: any) => e.tag === 'form'),
@@ -411,7 +412,7 @@ test('explicit stop invalidates a pending MCP form and does not send an accepted
   const f = await setup(fields);
   try {
     await f.manager.receive(incoming('normal'));
-    await until(() => f.cards.length === 5);
+    await until(() => f.cards.length === 5, 10000);
     const id = f.store.list()[0]!.id;
     f.manager.stop(id);
     await f.manager.idle();

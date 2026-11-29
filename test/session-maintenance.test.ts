@@ -10,7 +10,8 @@ import { OpenCodeAdapter } from '../src/agents/opencode.js';
 import { createDashboard } from '../src/web/server.js';
 import { Store } from '../src/core/store.js';
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
-const signal = () => AbortSignal.timeout(3000);
+// Native startup budget; the hung-compaction assertion retains its 250ms deadline.
+const signal = () => AbortSignal.timeout(10000);
 function codex(f: ReturnType<typeof fixture>) {
   const executable = join(f.dir, 'codex.mjs');
   copyFileSync(new URL('./fixtures/fake-codex.mjs', import.meta.url), executable);
@@ -51,7 +52,7 @@ test('Codex compaction rejects missing/failed completion and aborts a hung reque
       s.nativeId = 'native-test-1';
       writeFileSync(join(f.dir, 'compact-mode'), mode);
       await assert.rejects(
-        adapter.compact(s, AbortSignal.timeout(mode === 'hang' ? 250 : 3000)),
+        adapter.compact(s, AbortSignal.timeout(mode === 'hang' ? 250 : 10000)),
         mode === 'hang' ? /中断|closed|退出/ : /压缩|compact/,
       );
     } finally {

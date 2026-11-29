@@ -423,14 +423,50 @@ test('Feishu transport sends reply cards and its SDK dispatcher round-trips real
   await channel.start(async () => {});
   const message = incoming('');
   message.replyTo = 'om-original';
-  const delivery = await channel.sendInteraction(message, approval(), (_sender, value) =>
-    answers.push(value),
+  let finishNavigation!: () => void;
+  let navigationStarted = false;
+  const navigationGate = new Promise<void>((resolve) => {
+    finishNavigation = resolve;
+  });
+  const delivery = await channel.sendInteraction(
+    message,
+    approval(),
+    (_sender, value) => answers.push(value),
+    {
+      async openExecutionPolicy() {
+        navigationStarted = true;
+        await navigationGate;
+      },
+    },
   );
   assert.ok(delivery);
   assert.equal(sent[0].path.message_id, 'om-original');
   assert.equal(sent[0].data.reply_in_thread, true);
   const card = JSON.parse(sent[0].data.content),
     value = card.elements.find((e: any) => e.tag === 'action').actions[0].value;
+  const shortcut = card.elements
+    .flatMap((e: any) => e.actions ?? [])
+    .find((b: any) => b.value?.action === 'execution-policy');
+  assert.ok(shortcut);
+  const navigationResult = await dispatcher.invoke(
+    {
+      schema: '2.0',
+      header: { event_type: 'card.action.trigger', event_id: 'policy-event' },
+      event: {
+        operator: { open_id: 'alice' },
+        context: { open_chat_id: 'chat-1', open_message_id: 'om-card' },
+        action: { value: shortcut.value },
+      },
+    },
+    { needCheck: false },
+  );
+  assert.equal(navigationResult.toast.type, 'success');
+  assert.equal(navigationResult.navigation, undefined);
+  assert.equal(navigationResult.card, undefined);
+  assert.equal(navigationStarted, true);
+  assert.equal(answers.length, 0);
+  assert.equal(patched.length, 0);
+  finishNavigation();
   const result = await dispatcher.invoke(
     {
       schema: '2.0',

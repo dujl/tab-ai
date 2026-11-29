@@ -13,11 +13,18 @@ import { wecomCard } from '../src/channels/wecom-cards.js';
 import { CodexAdapter } from '../src/agents/codex.js';
 import type { Interaction, Answer } from '../src/core/types.js';
 
-const request = () => ({
+const request = (cwd = process.cwd()) => ({
   kind: 'approval' as const,
   approvalAutomation: 'codex-command-file' as const,
   title: 'Command',
-  detail: 'echo example',
+  detail: '/bin/pwd',
+  approvalEvidence: {
+    agent: 'codex' as const,
+    nativeRequestId: randomUUID(),
+    kind: 'command' as const,
+    command: '/bin/pwd',
+    cwd,
+  },
   approvalOptions: approvalChoices(false, true).filter((o) => o.id !== 'deny'),
 });
 
@@ -26,13 +33,13 @@ test('one explicit auto choice handles current, already pending and later reques
     answers: Answer[] = [];
   f.agent.handler = async (run) => {
     if (run.text === 'other') {
-      answers.push(await run.hooks.ask(request(), run.signal));
+      answers.push(await run.hooks.ask(request(run.session.workspace), run.signal));
       return;
     }
-    const first = run.hooks.ask(request(), run.signal),
-      second = run.hooks.ask(request(), run.signal);
+    const first = run.hooks.ask(request(run.session.workspace), run.signal),
+      second = run.hooks.ask(request(run.session.workspace), run.signal);
     answers.push(...(await Promise.all([first, second])));
-    answers.push(await run.hooks.ask(request(), run.signal));
+    answers.push(await run.hooks.ask(request(run.session.workspace), run.signal));
     answers.push(
       await run.hooks.ask(
         {
@@ -52,7 +59,7 @@ test('one explicit auto choice handles current, already pending and later reques
     const first = f.manager.interactions()[0]!;
     assert.deepEqual(
       first.approvalOptions?.map((o) => o.id),
-      ['allow', 'auto', 'cancel'],
+      ['allow', 'auto', 'cancel', 'class'],
     );
     assert.ok(
       first.approvalOptions
@@ -68,7 +75,7 @@ test('one explicit auto choice handles current, already pending and later reques
       () => answers.length === 3 && f.manager.interactions().some((r) => r.kind === 'question'),
     );
     assert.deepEqual(answers, [{ allow: true }, { allow: true }, { allow: true }]);
-    assert.equal(f.store.get(first.sessionId)?.approvalPolicy, 'auto-allow');
+    assert.equal(f.store.get(first.sessionId)?.approvalControl?.mode, 'risk-based');
     const question = f.manager.interactions().find((r) => r.kind === 'question')!;
     assert.equal(question.approvalOptions, undefined);
     await f.manager.receive(incoming('other', 'alice', 'other-topic'));
@@ -85,7 +92,7 @@ test('one explicit auto choice handles current, already pending and later reques
     const approved = records.items.filter((r: any) => r.status === 'allowed');
     assert.equal(approved.length, 3);
     assert.equal(approved.filter((r: any) => r.automatic).length, 2);
-    assert.ok(approved.every((r: any) => r.answer.scope === 'auto'));
+    assert.equal(approved.filter((r: any) => r.answer.scope === 'auto').length, 1);
     f.manager.answer(other.sessionId, other.id, { allow: true });
     f.manager.answer(question.sessionId, question.id, { answers: { q: ['one'] } });
     await f.manager.idle();
@@ -98,9 +105,9 @@ test('automatic mode can be revoked while a turn is running, then the next reque
   const f = fixture();
   let resume!: () => void;
   f.agent.handler = async (run) => {
-    await run.hooks.ask(request(), run.signal);
+    await run.hooks.ask(request(run.session.workspace), run.signal);
     await new Promise<void>((r) => (resume = r));
-    await run.hooks.ask(request(), run.signal);
+    await run.hooks.ask(request(run.session.workspace), run.signal);
   };
   try {
     await f.manager.receive(incoming('work'));
@@ -142,19 +149,22 @@ test('auto scope cannot be forged on an unsupported or expired request; close cl
       /不支持/,
     );
     assert.equal(f.store.get(r.sessionId)?.approvalPolicy, undefined);
-    const expires = r.expiresAt;
-    r.expiresAt = Date.now() - 1;
+    const internal = (f.manager as any).pending.get(r.id).request;
+    const expires = internal.expiresAt;
+    internal.expiresAt = Date.now() - 1;
     assert.throws(
       () => f.manager.answer(r.sessionId, r.id, { allow: true, scope: 'auto' }),
       /过期/,
     );
-    r.expiresAt = expires;
+    internal.expiresAt = expires;
     f.manager.answer(r.sessionId, r.id, { allow: true });
     await f.manager.idle();
     await f.manager.setApprovalPolicy(
       r.sessionId,
-      'auto-allow',
+      'on-request',
       f.manager.approvalPolicyInfo(r.sessionId).revision,
+      false,
+      'risk-based',
     );
     assert.equal(nativeApprovalPolicy(f.store.get(r.sessionId)!), 'on-request');
     assert.equal(nativeApprovalReviewer(f.store.get(r.sessionId)!), 'user');
@@ -181,8 +191,8 @@ test('Feishu and WeCom offer explicit auto action; foreign/stale callbacks canno
   assert.ok(
     card.elements.filter((e: any) => e.tag === 'action').every((e: any) => e.actions.length <= 3),
   );
-  assert.match(JSON.stringify(card), /开启本会话自动允许/);
-  assert.match(JSON.stringify(wecomCard(p)), /本会话自动允许/);
+  assert.match(JSON.stringify(card), /开启风险分级自动/);
+  assert.match(JSON.stringify(wecomCard(p)), /风险分级自动/);
   const raw = {
     operator: { open_id: 'alice' },
     context: { open_chat_id: 'chat-1', open_message_id: 'om_card' },
@@ -201,13 +211,18 @@ test('Feishu and WeCom offer explicit auto action; foreign/stale callbacks canno
 test('a native Codex approval carries the server-issued automation capability and receives only native accept', async () => {
   const f = fixture(),
     command = join(f.dir, 'codex-scopes.mjs');
+  // This integration case starts a fresh executable and connects its MCP bridge.
+  // Keep startup/answer timing separate from the short in-memory fixture defaults.
+  f.config.turnTimeoutMs = 15000;
+  f.config.turnIdleTimeoutMs = 15000;
+  f.config.interactionTimeoutMs = 10000;
   copyFileSync(new URL('./fixtures/fake-codex-scopes.mjs', import.meta.url), command);
   chmodSync(command, 0o755);
   const adapter = new CodexAdapter(command);
   (f.manager as any).agents.codex = adapter;
   try {
     await f.manager.receive(incoming('once-only'));
-    await until(() => f.manager.interactions().length === 1);
+    await until(() => f.manager.interactions().length === 1, 10000);
     const r = f.manager.interactions()[0]!;
     assert.equal(r.approvalAutomation, 'codex-command-file');
     assert.ok(r.approvalOptions?.some((o) => o.id === 'auto'));
@@ -219,7 +234,7 @@ test('a native Codex approval carries the server-issued automation capability an
       .map((s) => JSON.parse(s));
     assert.ok(trace.some((m) => m.result?.decision === 'accept'));
     assert.ok(!trace.some((m) => m.result?.decision === 'auto'));
-    assert.equal(f.store.get(r.sessionId)?.approvalPolicy, 'auto-allow');
+    assert.equal(f.store.get(r.sessionId)?.approvalControl?.mode, 'risk-based');
   } finally {
     await adapter.close();
     await f.cleanup();
@@ -234,6 +249,13 @@ test('AGY auto-allow applies to this session command/file requests, excludes oth
       kind: 'approval' as const,
       title: 'Execute',
       detail,
+      approvalEvidence: {
+        agent: 'agy' as const,
+        nativeRequestId: randomUUID(),
+        kind: 'command' as const,
+        command: '/bin/pwd',
+        cwd: f.dir,
+      },
       approvalAutomation: 'agy-command-file' as const,
       approvalOptions: approvalChoices(true, true),
     });
@@ -265,7 +287,7 @@ test('AGY auto-allow applies to this session command/file requests, excludes oth
     f.manager.answer(s.id, first.id, { allow: true, scope: 'auto' });
     await until(() => !!resume);
     assert.deepEqual(answers, [{ allow: true }, { allow: true }, { allow: true }]);
-    assert.equal(f.store.get(s.id)!.approvalPolicy, 'auto-allow');
+    assert.equal(f.store.get(s.id)!.approvalControl?.mode, 'risk-based');
     const other = f.store.create(incoming('', 'alice', 'other').route, 'agy', f.dir);
     assert.equal(other.approvalPolicy, undefined);
     await f.manager.setApprovalPolicy(

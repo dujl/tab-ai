@@ -6,6 +6,7 @@ import {
   cardBody,
   cardHint,
   approvalCardText,
+  approvalPreview,
 } from './cards.js';
 
 // Contract for a tenant-owned DingTalk Card Platform template. No public demo
@@ -13,7 +14,7 @@ import {
 export function dingCardData(prompt: CardPrompt): Record<string, string> {
   const q = prompt.question;
   return {
-    title: prompt.request.title,
+    title: q ? prompt.request.title : approvalPreview(prompt, 55),
     body: q ? cardBody(prompt) : approvalCardText(prompt),
     kind: q ? 'question' : 'approval',
     options: JSON.stringify(

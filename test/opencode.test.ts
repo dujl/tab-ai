@@ -331,9 +331,11 @@ test(
 test('OpenCode remembers only exact ranges inside one framework session and never writes native project-wide always grants', async () => {
   const f = fixture('interact');
   let approvals = 0;
+  const matches: boolean[] = [];
   f.run.hooks.ask = async (q) => {
     if (q.kind === 'approval') {
       approvals++;
+      matches.push(!!q.approvalEvidence?.nativeGrantMatched);
       return { allow: true, scope: 'session' };
     }
     return { answers: { '1': ['B', 'A'] } };
@@ -341,13 +343,15 @@ test('OpenCode remembers only exact ranges inside one framework session and neve
   try {
     await f.adapter.run(f.run);
     await f.adapter.run(f.run);
-    assert.equal(approvals, 1);
+    assert.equal(approvals, 2);
+    assert.deepEqual(matches, [false, true]);
     const other = { ...f.session, id: 'another-framework-session' };
     await f.adapter.run({ ...f.run, session: other });
-    assert.equal(approvals, 2);
+    assert.equal(approvals, 3);
     await f.adapter.release(f.session.id);
     await f.adapter.run(f.run);
-    assert.equal(approvals, 3);
+    assert.equal(approvals, 4);
+    assert.deepEqual(matches, [false, true, false, false]);
     assert.ok(
       f
         .requests()

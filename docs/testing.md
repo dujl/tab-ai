@@ -20,6 +20,8 @@ npm run verify
 | npm run docs:check:package | 基于包清单检查完整文档及本地链接目标             |
 | npm pack --dry-run         | 核对待发布包中实际包含的文件                     |
 
+原生协议替身的启动与首次输出使用独立等待预算，容纳不同负载下原生子进程的冷启动；审批到期、挂起取消等行为仍由各用例的短截止时间及状态断言验证，不以启动耗时冒充功能超时。
+
 并行上限用于限制子进程、HTTP 服务和临时 SQLite 的资源竞争；不改变产品的 Agent 并发配置，也不放宽功能超时断言。不要在正在运行服务所依赖的 node_modules 中重新安装依赖。
 
 ## 运行相关回归
@@ -34,16 +36,16 @@ npx tsx --test --test-concurrency=4 test/tasks.test.ts test/dual-entry.test.ts
 
 ## 测试领域
 
-| 领域               | 代表文件                                                                              |
-| ------------------ | ------------------------------------------------------------------------------------- |
-| 任务树、依赖及接续 | tasks、task-workspace、task-migration、session-hierarchy、session-reports             |
-| Web/IM 与 API      | dual-entry、server、management-api、dashboard-tree                                    |
-| 模型、目录与上下文 | agents、traecli、opencode、session-settings、workspace-switch、session-maintenance    |
-| 审批与问答         | scoped-approvals、mcp-elicitation、interaction-timeout-feedback、lark-async-questions |
-| 管理卡片           | session-menu、session-controls、management-cards、lark-card-update                    |
-| Token 统计         | token-usage、native-usage-history；包括旧会话、压缩、身份及采样时效                   |
-| 通道与附件         | channels、wechat、wecom-*、attachments、recent-attachment-context                     |
-| 存储与安全边界     | store、setup、group-permission、bot-roles、admin-dm-scope                             |
+| 领域               | 代表文件                                                                                                                                                   |
+| ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 任务树、依赖及接续 | tasks、task-workspace、task-migration、session-hierarchy、session-reports                                                                                  |
+| Web/IM 与 API      | dual-entry、server、management-api、dashboard-tree                                                                                                         |
+| 模型、目录与上下文 | agents、traecli、opencode、session-settings、workspace-switch、session-maintenance                                                                         |
+| 审批与问答         | project-test-approvals、risk-based-approvals、approval-capabilities、scoped-approvals、mcp-elicitation、interaction-timeout-feedback、lark-async-questions |
+| 管理卡片           | session-menu、session-controls、management-cards、lark-card-update                                                                                         |
+| Token 统计         | token-usage、native-usage-history；包括旧会话、压缩、身份及采样时效                                                                                        |
+| 通道与附件         | channels、wechat、wecom-*、attachments、recent-attachment-context                                                                                          |
+| 存储与安全边界     | store、setup、group-permission、bot-roles、admin-dm-scope                                                                                                  |
 
 表中文件名均位于 test，后缀为 .test.ts；完整测试清单以实际目录为准。覆盖率仅统计本轮被加载且匹配 src/** 的文件，未加载的网页脚本不会进入分母；报告中的总比例不等于整个工程所有源文件的覆盖率。它也不表示真实 Provider 或 IM 租户全部验收，不以追求比例代替协议和状态断言。
 
@@ -62,3 +64,13 @@ npx tsx --test --test-concurrency=4 test/tasks.test.ts test/dual-entry.test.ts
 ## Agent 接力
 
 `test/agent-relay.test.ts` 使用隔离数据与模拟后端验证报告屏障、Codex → Claude → Codex 新原生上下文、固定逻辑身份、事实版确认、过期预览、幂等与范围校验、关闭复用报告、激活期间消息排队、输入未知处理、旧数据备份和 Web API。实际原生模型与登录仍需各 Provider 分别联调；模拟后端通过不代表所有平台凭证或实际推理均已验收。
+
+## 执行时限
+
+`turn-deadline` 使用模拟时钟验证有活动时续期、无活动中断、固定总时长、并发等待用户输入和清理计时器。`turn-timeout` 验证管理器收到原生活动后的续期、审批暂停无活动计时、超时原因及执行轮审计、保留原生上下文且不自动重跑，以及显式配置总时长的行为。测试使用隔离数据库，不运行真实行情采集或模型任务。
+
+## 执行策略适配
+
+`execution-policy` 验证审批与沙箱独立、Web/IM 同源保存、认证与版本冲突、会话隔离、原生 ID 保留、Codex 回执不符时不提交任务、Claude bypass 显式启用与 Hook 隔离、AGY ACP 启动参数、OpenCode V1/V2 区分与进程配置范围，以及接力时目标能力核验。真实原生协议探测可使用临时上下文只读取启动回执，不提交模型任务；它不替代真实推理和平台审批验收。
+
+`execution-policy-navigation` 与 `cards` 验证执行策略卡片首次读取能力、读取失败保留配置、原会话发起人及消息来源校验、过期失效、异步回调先应答、重复导航合并及会话绑定变化时放弃投递。打开设置不批准工具、不运行 Agent；执行中保存按钮禁用。`management-menu-reset` 保证企微保留四个常用按钮及完整菜单路径。

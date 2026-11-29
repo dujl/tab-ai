@@ -14,6 +14,7 @@ import {
   type Incoming,
   type Interaction,
   type InteractionDelivery,
+  type InteractionNavigation,
   type Session,
   type SessionCardClick,
   type SessionCardView,
@@ -503,7 +504,8 @@ export class LarkChannel implements Channel {
               return { toast: { type: result.ok ? 'success' : 'error', content: result.message } };
             }
             if (kind === 'session') return larkSessionAction(raw, this.sessionAction);
-            const { details, ...response } = larkCardAction(this.cards, raw);
+            const { details, navigation, ...response } = larkCardAction(this.cards, raw);
+            if (navigation) void navigation.run().catch(() => channelError(this.id));
             if (details && !this.approvalDetails.enqueue(details))
               return {
                 toast: {
@@ -535,8 +537,9 @@ export class LarkChannel implements Channel {
     message: Incoming,
     request: Interaction,
     answer: (sender: string, answer: Answer) => void,
+    navigation?: InteractionNavigation,
   ): Promise<InteractionDelivery | undefined> {
-    const batch = this.cards.open(message, request, answer);
+    const batch = this.cards.open(message, request, answer, navigation);
     if (
       !batch.cards.length ||
       batch.cards.length > 10 ||

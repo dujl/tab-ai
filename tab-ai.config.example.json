@@ -14,7 +14,8 @@
     "agy": { "command": "agy" }
   },
   "maxConcurrentRuns": 4,
-  "turnTimeoutMs": 1800000,
+  "turnTimeoutMs": 14400000,
+  "turnIdleTimeoutMs": 1800000,
   "interactionTimeoutMs": 600000,
   "channels": [
     {

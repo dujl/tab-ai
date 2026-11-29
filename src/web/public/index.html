@@ -226,18 +226,42 @@
     </div>
     <dialog id="approval-policy-dialog">
       <form id="approval-policy-form">
-        <h2>本会话审批策略</h2>
+        <h2>本会话执行与审批</h2>
         <p id="approval-policy-target"></p>
-        <label
-          >原生审批策略<select
-            id="approval-policy-mode"
-            aria-describedby="approval-policy-description"
-          ></select
+        <label>执行策略<select id="execution-preset"></select></label>
+        <p id="execution-description" role="status"></p>
+        <label id="execution-boundary-label"
+          >执行范围<select id="execution-boundary"></select
         ></label>
-        <p id="approval-policy-description" role="status"></p>
+        <p id="execution-capabilities" class="footnote"></p>
+        <button id="execution-load" type="button">读取 / 刷新 Agent 能力</button>
+        <p id="execution-current" class="footnote"></p>
+        <details id="approval-advanced">
+          <summary>原生细项与现有审批设置</summary>
+          <label>审批方式<select id="approval-framework-mode"></select></label>
+          <p id="approval-policy-description" role="status"></p>
+          <p id="approval-policy-coverage" class="footnote"></p>
+          <section id="approval-native-settings">
+            <label
+              >配置来源<select id="approval-native-source">
+                <option value="inherit">沿用原生配置</option>
+                <option value="session">本会话指定</option>
+              </select></label
+            >
+            <p id="approval-native-inherit" class="footnote">
+              直接沿用，不需要再次选择；不会修改全局或项目设置。
+            </p>
+            <section id="approval-native-custom" hidden>
+              <button id="approval-native-load" type="button">读取支持的原生选项</button>
+              <label>本会话原生策略<select id="approval-policy-mode"></select></label>
+              <p id="approval-native-description" class="footnote"></p>
+            </section>
+          </section>
+        </details>
+        <p id="approval-native-effective" class="footnote"></p>
         <p class="footnote">
-          策略决定何时询问；单次审批卡片决定本次或本会话内的原生授权范围。没有通用的“允许所有工具”决定。仅此
-          session 生效，策略与沙箱权限分开。临时授权不写入共享配置，关闭、重置或重启后失效。
+          仅影响本
+          Session。原生已放行的动作可能不经过框架；批准与执行成功分别记录。临时授权绑定执行阶段及工作区，可随时撤销，不写入共享配置。
         </p>
         <p id="approval-policy-error" class="form-error" role="alert"></p>
         <div class="dialog-actions">

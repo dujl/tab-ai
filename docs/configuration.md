@@ -53,7 +53,8 @@ tab-ai -c /path/to/config.json serve
   "defaultWorkspace": "default",
   "workspaces": { "default": "/Users/me/workspace/project" },
   "maxConcurrentRuns": 4,
-  "turnTimeoutMs": 1800000,
+  "turnTimeoutMs": 14400000,
+  "turnIdleTimeoutMs": 1800000,
   "interactionTimeoutMs": 600000,
   "agents": {
     "codex": { "command": "codex" },
@@ -66,24 +67,35 @@ tab-ai -c /path/to/config.json serve
 }
 ```
 
-| 字段                                  | 含义与影响                                                                                            |
-| ------------------------------------- | ----------------------------------------------------------------------------------------------------- |
-| `dataDir`                             | SQLite、访问令牌、渠道凭证、附件和向导草稿所在地                                                      |
-| `port`                                | 本机 HTTP 端口；默认监听 `127.0.0.1`，局域网需显式配置                                                |
-| `defaultAgent`                        | 新会话未指定时使用 codex、traecli、agy、claude 或 opencode；不替换旧会话后端                          |
-| `topicRouterAgent`                    | 独立意图识别及报告生成后端，可选 codex/traecli/agy/claude；不复用工作 session                         |
-| `topicRouterModel`                    | 可选；指定分类与报告生成后端使用的模型名称，留空则沿用原生默认模型                                    |
-| `defaultWorkspace`                    | `workspaces` 中的默认别名                                                                             |
-| `workspaces`                          | 目录别名映射；会话也可显式使用本机存在的绝对目录                                                      |
-| `defaultInstructions`                 | 可选的默认附加指令；普通会话未配置时沿用原生指令                                                      |
-| `handoffInlineLimit`                  | 子任务摘要直接显示的字数上限，默认 50；1～1000，按 Unicode 字符计数；超过时显示精简摘要与交接文档入口 |
-| `maxConcurrentRuns`                   | 1～32；普通会话和任务调度共用并发容量，默认 4                                                         |
-| `turnTimeoutMs`                       | 单轮最长时间，默认 30 分钟                                                                            |
-| `agents.agy.inputAcceptanceTimeoutMs` | AGY 首次受理等待上限，默认 90000 毫秒；范围 1000–1800000。没有本轮处理证据时报告未确认，不自动重试    |
-| `interactionTimeoutMs`                | 原生问题/审批等待时间，默认 10 分钟；超时不自动批准                                                   |
-| `agents.*.command`                    | 原生可执行文件路径；Claude 未指定时可使用 SDK 自带运行时                                              |
+| 字段                                  | 含义与影响                                                                                               |
+| ------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `dataDir`                             | SQLite、访问令牌、渠道凭证、附件和向导草稿所在地                                                         |
+| `port`                                | 本机 HTTP 端口；默认监听 `127.0.0.1`，局域网需显式配置                                                   |
+| `defaultAgent`                        | 新会话未指定时使用 codex、traecli、agy、claude 或 opencode；不替换旧会话后端                             |
+| `topicRouterAgent`                    | 独立意图识别及报告生成后端，可选 codex/traecli/agy/claude；不复用工作 session                            |
+| `topicRouterModel`                    | 可选；指定分类与报告生成后端使用的模型名称，留空则沿用原生默认模型                                       |
+| `defaultWorkspace`                    | `workspaces` 中的默认别名                                                                                |
+| `workspaces`                          | 目录别名映射；会话也可显式使用本机存在的绝对目录                                                         |
+| `defaultInstructions`                 | 可选的默认附加指令；普通会话未配置时沿用原生指令                                                         |
+| `handoffInlineLimit`                  | 子任务摘要直接显示的字数上限，默认 50；1～1000，按 Unicode 字符计数；超过时显示精简摘要与交接文档入口    |
+| `maxConcurrentRuns`                   | 1～32；普通会话和任务调度共用并发容量，默认 4                                                            |
+| `turnTimeoutMs`                       | 单轮总时长上限，默认 4 小时；有活动也不会延长，包含工具执行和等待用户输入                                |
+| `turnIdleTimeoutMs`                   | 单轮连续无原生活动的上限，默认 30 分钟；工具、回复、进度、用量及输出片段刷新计时；同步等待用户输入时暂停 |
+| `agents.agy.inputAcceptanceTimeoutMs` | AGY 首次受理等待上限，默认 90000 毫秒；范围 1000–1800000。没有本轮处理证据时报告未确认，不自动重试       |
+| `interactionTimeoutMs`                | 原生问题/审批等待时间，默认 10 分钟；超时不自动批准                                                      |
+| `agents.*.command`                    | 原生可执行文件路径；Claude 未指定时可使用 SDK 自带运行时                                                 |
 
 渠道字段参见[配置示例](../tab-ai.config.example.json)。向导生成的配置通常无需手写。企微 channel 可选 `contextGroups` 指定允许用官方 CLI 补读近期群消息的白名单；省略时关闭，需要同一机器人独立授权，详见[企微群聊补读](wechat-wecom.md#企微群聊近期消息补读可选)。
+
+### 执行超时
+
+普通执行轮同时受总时长和无活动两个上限约束，先达到哪一个就中断该轮。查看网页、刷新状态或更新聊天卡片不会延长无活动计时；原生输出片段只刷新计时，不额外保存思考内容。原生工具长时间没有输出时仍可能触发无活动超时，应按任务需要配置 `turnIdleTimeoutMs`，框架不能仅凭工具尚未结束就判断它仍有进展。
+
+同步等待审批或问题答复时，暂停无活动计时，改由 `interactionTimeoutMs` 控制等待；答复后重新给予完整的无活动窗口。总时长上限不暂停。AGY 首次受理等待还受 `agents.agy.inputAcceptanceTimeoutMs` 控制。原生压缩继续使用 `turnTimeoutMs` 作为固定最长等待时间，不使用普通执行轮的无活动判断。
+
+已有配置中显式设置的 `turnTimeoutMs` 原值继续生效。例如写有 `1800000` 时，仍会在单轮总计 30 分钟后中断；长任务可将它改为 `14400000`（4 小时），同时保留 `turnIdleTimeoutMs: 1800000`（30 分钟）。两个字段均以毫秒为单位，最小 1000；修改配置后在适当的空闲时机重启服务生效。
+
+超时会保留已保存的对话、原生 ID 和成果，工具及执行轮标记为中断，并在 `turn_timeout` 事件记录执行轮 ID、类型（`idle` / `total`）、阈值、已运行时间及最后活动时间。用户收到具体原因；未确认的工具结果需先核对，不自动重跑原请求。详情恢复见[故障排查](troubleshooting.md#执行超时)。
 
 ## 4. 模型与登录
 

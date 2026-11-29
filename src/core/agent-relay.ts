@@ -1,3 +1,9 @@
+import {
+  executionPolicySchema,
+  executionControl,
+  validateExecutionPolicy,
+  executionLabel,
+} from './execution-policy.js';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { agentKindSchema } from './agent-kind.js';
@@ -24,6 +30,7 @@ export const relayInput = z
     continueTask: z.boolean().default(false),
     instructions: z.string().trim().max(8000).default(''),
     approvalPolicy: z.string().min(1).max(80).optional(),
+    executionPolicy: executionPolicySchema.optional(),
   })
   .strict();
 
@@ -62,6 +69,7 @@ export class AgentRelay {
       return {
         ...stage,
         report,
+        executionLabel: executionLabel(stage.executionPolicy),
         approval: approvalPolicyContext(
           stage.agent,
           stage.approvalPolicy ?? selectedApprovalPolicy({ agent: stage.agent }),
@@ -131,12 +139,17 @@ export class AgentRelay {
     const input = relayInput.parse(raw),
       session = this.store.get(id);
     if (!session) throw Error('会话不存在');
+    if (input.executionPolicy && input.approvalPolicy)
+      throw Error('执行策略不能与原生审批字符串同时指定');
+    const transferredPolicy =
+      input.executionPolicy ?? (input.approvalPolicy ? undefined : session.executionPolicy);
     const existing = this.store.stages.byKey(id, input.key);
     if (existing) {
       if (
         existing.agent !== input.agent ||
         JSON.stringify(existing.settings) !== JSON.stringify(input.settings) ||
         existing.approvalPolicy !== input.approvalPolicy ||
+        JSON.stringify(existing.executionPolicy) !== JSON.stringify(transferredPolicy) ||
         existing.transition?.instructions !== input.instructions ||
         existing.transition?.continueTask !== input.continueTask
       )
@@ -170,6 +183,7 @@ export class AgentRelay {
         agent: input.agent,
         settings: input.settings,
         approvalPolicy: input.approvalPolicy,
+        executionPolicy: transferredPolicy,
         workspace: session.workspace,
         state: 'preparing',
         reason: 'relay',
@@ -188,6 +202,16 @@ export class AgentRelay {
     try {
       const adapter = this.agents[input.agent];
       if (!adapter) throw Error('目标 Agent 未配置');
+      if (transferredPolicy) {
+        if (!adapter.executionCapabilities) throw Error('目标 Agent 无法核验接续的执行策略');
+        validateExecutionPolicy(
+          transferredPolicy,
+          await adapter.executionCapabilities(
+            { ...session, agent: input.agent, nativeId: undefined },
+            AbortSignal.timeout(15_000),
+          ),
+        );
+      }
       if (adapter.models) {
         const probe = {
           ...session,
@@ -195,6 +219,7 @@ export class AgentRelay {
           nativeId: undefined,
           settings: input.settings,
           approvalPolicy: input.approvalPolicy,
+          executionPolicy: transferredPolicy,
           codexDeveloperInstructions: undefined,
           traecliDeveloperInstructions: undefined,
         };
@@ -266,6 +291,18 @@ export class AgentRelay {
     stage.transition.phase = 'activating';
     this.store.stages.save(stage);
     try {
+      if (stage.executionPolicy) {
+        const adapter = this.agents[stage.agent];
+        if (!adapter.executionCapabilities) throw Error('目标 Agent 无法核验执行策略');
+        validateExecutionPolicy(
+          stage.executionPolicy,
+          await adapter.executionCapabilities(
+            { ...session, agent: stage.agent, nativeId: undefined },
+            AbortSignal.timeout(15_000),
+          ),
+        );
+      }
+      this.host.assertIdle(id);
       await this.host.release(id, session.agent);
       this.host.assertIdle(id);
       session = this.store.get(id)!;
@@ -302,8 +339,21 @@ export class AgentRelay {
           delete session![key];
         // Native policy names belong to the target backend. Pin the app-server
         // default so legacy preference recovery cannot restore a source policy.
-        session!.approvalPolicy =
-          stage!.approvalPolicy ?? nativeApprovalPolicy({ agent: stage!.agent });
+        this.store.approvals.revoke(id);
+        session!.executionPolicy = stage!.executionPolicy;
+        if (session!.approvalControl)
+          session!.approvalControl = {
+            mode: stage!.executionPolicy
+              ? executionControl(stage!.executionPolicy)
+              : stage!.approvalPolicy
+                ? 'native'
+                : session!.approvalControl.mode,
+            revision: session!.approvalControl.revision + 1,
+          };
+        delete session!.nativeApprovalState;
+        session!.approvalPolicy = stage!.executionPolicy
+          ? undefined
+          : (stage!.approvalPolicy ?? nativeApprovalPolicy({ agent: stage!.agent }));
         session!.status = 'idle';
         this.store.save(session!);
         if (session!.taskId) {

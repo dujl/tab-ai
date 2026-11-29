@@ -13,7 +13,33 @@ export class InteractionTimeoutError extends Error {
 }
 export function interactionTimeoutText(request: Interaction): string {
   const approval = request.kind === 'approval';
-  return `【tab-ai · ${approval ? '审批' : '提问'}已超时】\n${approval ? '审批' : '提问'}编号：${request.id.slice(0, 8)}\n${request.title}\n${approval ? '本次待审批操作未获批准，不会因超时自动执行。' : request.mode === 'async' ? '未提交回答，也没有自动代答；Agent 可继续当前分析。' : '未提交回答，本次等待已结束。'}\n旧卡片已失效，请勿继续点击。${request.mode === 'async' ? '可在本轮结束后重新补充要求。' : '如需继续，请重新说明要继续的任务。'}`;
+  const clip = (text: string, length: number) => {
+    const chars = Array.from(text);
+    return chars.slice(0, length).join('') + (chars.length > length ? '…（详见完整请求）' : '');
+  };
+  const operation = approval
+    ? (request.approvalSummary?.operation ?? request.title)
+    : request.title;
+  const facts = approval
+    ? (request.approvalSummary?.facts
+        .filter((f) => ['涉及服务', '服务操作', '操作明细', '影响文件'].includes(f.label))
+        .slice(0, 2) ?? [])
+    : [];
+  const context = approval
+    ? [
+        ...facts.map((f) => `${f.label}：${clip(f.value, 180)}`),
+        ...(request.approvalContext
+          ? [`审批策略：${clip(request.approvalContext.label, 80)}`]
+          : []),
+        ...(request.approvalRisk
+          ? [
+              `风险判定：${{ low: '低', medium: '中', high: '高', unknown: '未知' }[request.approvalRisk.level]} · ${clip(request.approvalRisk.reason, 160)}`,
+            ]
+          : []),
+        `完整请求：/tab inspect ${request.id}`,
+      ].join('\n')
+    : '';
+  return `【tab-ai · ${approval ? '审批' : '提问'}已超时】\n${approval ? '审批' : '提问'}编号：${request.id.slice(0, 8)}\n${clip(operation, 120)}${context ? '\n' + context : ''}\n${approval ? '本次待审批操作未获批准，不会因超时自动执行。' : request.mode === 'async' ? '未提交回答，也没有自动代答；Agent 可继续当前分析。' : '未提交回答，本次等待已结束。'}\n旧卡片已失效，请勿继续点击。${request.mode === 'async' ? '可在本轮结束后重新补充要求。' : '如需继续，请重新说明要继续的任务。'}`;
 }
 
 export function validateValues(question: Question, values: string[]): void {
@@ -38,7 +64,7 @@ export function validateAnswer(request: Interaction, answer: Answer): void {
   if (request.kind === 'approval') {
     if (!('allow' in answer) || typeof answer.allow !== 'boolean')
       throw new Error('此请求需要允许或拒绝。');
-    if (answer.scope !== undefined && !['once', 'session', 'auto'].includes(answer.scope))
+    if (answer.scope !== undefined && !['once', 'session', 'auto', 'class'].includes(answer.scope))
       throw Error('无效的审批范围');
     if (
       (!answer.allow && answer.scope !== undefined) ||
