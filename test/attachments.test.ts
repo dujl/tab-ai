@@ -392,6 +392,42 @@ test('uploads only persist metadata; ordinary turns do not download and explicit
   }
 });
 
+test('a question timeout does not attach the previous turn’s files to new work', async () => {
+  const f = fixture();
+  f.config.interactionTimeoutMs = 35;
+  downloads(f);
+  f.agent.handler = async (run) => {
+    if (!run.text.startsWith('处理附件')) return;
+    await run.hooks.ask(
+      {
+        kind: 'question',
+        title: '确认处理范围',
+        detail: '',
+        questions: [{ id: 'scope', question: '处理哪部分？' }],
+      },
+      run.signal,
+    );
+  };
+  try {
+    const m = upload();
+    await f.manager.receive(m);
+    await f.manager.receive(incoming('/tab files download 1'));
+    const session = f.store.current(m.route)!;
+    const file = session.pendingAttachments![0]!;
+    await f.manager.receive(incoming('处理附件'));
+    await f.manager.idle();
+    assert.ok(f.agent.inputs[0]!.text.includes(file.path));
+
+    await f.manager.receive(incoming('换个话题'));
+    await f.manager.idle();
+    assert.equal(f.agent.inputs[1]?.text, '换个话题');
+    assert.equal(sessionAttachments(f.store, session.id)[0]?.file?.path, file.path);
+    assert.equal(readFileSync(file.path, 'utf8'), '真实附件内容');
+  } finally {
+    await f.cleanup();
+  }
+});
+
 test('attachments are scoped by sender and topic; unauthorized or unknown group topics do not download', async () => {
   const f = fixture();
   let fetched = 0;

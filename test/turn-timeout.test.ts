@@ -73,7 +73,7 @@ for (const kind of ['idle', 'total'] as const) {
       await f.manager.receive(incoming('work'));
       await f.manager.idle();
       const session = f.store.list()[0]!;
-      assert.equal(session.status, 'interrupted');
+      assert.equal(session.status, 'idle');
       assert.equal(session.nativeId, 'keep-native');
       assert.equal(f.agent.inputs.length, 1);
       const events = f.store.events(session.id);
@@ -89,6 +89,14 @@ for (const kind of ['idle', 'total'] as const) {
         f.channel.sent.at(-1)!.text,
         kind === 'idle' ? /未收到 Agent 活动/ : /总时长上限/,
       );
+      f.agent.handler = async (run) => {
+        assert.equal(run.session.nativeId, 'keep-native');
+      };
+      await f.manager.receive(incoming('继续'));
+      await f.manager.idle();
+      assert.equal(f.agent.inputs.length, 2);
+      assert.equal(f.agent.inputs[1]!.text, '继续');
+      assert.equal(f.store.get(session.id)?.status, 'idle');
     } finally {
       await f.cleanup();
     }
