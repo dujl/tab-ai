@@ -25,6 +25,7 @@ import {
 } from '../core/types.js';
 import { agentEnvironment } from './environment.js';
 import { agentInstructions } from '../core/channel-instructions.js';
+import { InteractionTimeoutError } from '../core/interactions.js';
 
 const questionInput = z.object({
   questions: z.array(
@@ -258,6 +259,20 @@ export class ClaudeAdapter implements AgentAdapter {
     const controller = new AbortController();
     const abort = () => controller.abort();
     signal.addEventListener('abort', abort, { once: true });
+    let interactionTimeout: InteractionTimeoutError | undefined;
+    const ask: AgentRun['hooks']['ask'] = async (request, requestSignal) => {
+      try {
+        return await hooks.ask(request, requestSignal);
+      } catch (error) {
+        if (error instanceof InteractionTimeoutError) {
+          // The SDK serializes callback failures into control responses. Keep
+          // the original error locally and stop the turn before it can continue.
+          interactionTimeout ??= error;
+          controller.abort(error);
+        }
+        throw error;
+      }
+    };
     const grantedRules = (
       approvalControlMode(session) === 'risk-based' ? [] : this.grants.values(session)
     ).flatMap((value) =>
@@ -374,7 +389,7 @@ export class ClaudeAdapter implements AgentAdapter {
             return { behavior: 'allow', updatedInput: input };
           if (tool === 'AskUserQuestion') {
             const parsed = questionInput.parse(input);
-            const answer = await hooks.ask(
+            const answer = await ask(
               {
                 kind: 'question',
                 title: 'Claude Code 需要你的回答',
@@ -430,7 +445,7 @@ export class ClaudeAdapter implements AgentAdapter {
             tool === 'Bash',
             tool,
           );
-          const answer = await hooks.ask(
+          const answer = await ask(
             {
               kind: 'approval',
               approvalEvidence: approvalEvidence(
@@ -478,6 +493,7 @@ export class ClaudeAdapter implements AgentAdapter {
     try {
       for await (const message of conversation) {
         signal.throwIfAborted();
+        controller.signal.throwIfAborted();
         if (
           message.session_id === session.nativeId &&
           (message.type === 'assistant' || message.type === 'stream_event')
@@ -582,7 +598,10 @@ export class ClaudeAdapter implements AgentAdapter {
           completed = true;
         }
       }
+      controller.signal.throwIfAborted();
       if (!completed) throw new Error('Claude Code 连接关闭，未收到本轮完成事件。');
+    } catch (error) {
+      throw interactionTimeout ?? error;
     } finally {
       signal.removeEventListener('abort', abort);
       conversation.close();

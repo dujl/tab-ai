@@ -199,6 +199,156 @@ test('native questions stay in the child topic and answers settle original child
   }
 });
 
+for (const kind of ['question', 'approval', 'idle', 'total'] as const)
+  test(`a ${kind} timeout leaves the task tree ready to continue without replay`, async () => {
+    const f = fixture();
+    f.config.interactionTimeoutMs = 35;
+    f.config.turnIdleTimeoutMs = kind === 'idle' ? 400 : 5000;
+    f.config.turnTimeoutMs = kind === 'total' ? 400 : 5000;
+    let answered = false;
+    f.agent.handler = async (run) => {
+      const task = f.manager.tasks.forSession(run.session.id)!;
+      if (task.parentId) {
+        f.manager.tasks.report(run.session.id, result('子任务成果'));
+      } else if (run.text.startsWith('任务：主任务\n')) {
+        await f.manager.tasks.createChild(run.session.id, {
+          ...child('development'),
+          start: false,
+        });
+        if (kind === 'idle' || kind === 'total') {
+          run.hooks.tool?.({ id: 'work', name: 'work', status: 'running' });
+          await new Promise<void>((resolve) =>
+            run.signal.addEventListener('abort', () => resolve(), { once: true }),
+          );
+        } else {
+          await run.hooks.ask(
+            {
+              kind,
+              title: '选择验收范围',
+              detail: '',
+              questions: [{ id: 'scope', question: '验收范围？', options: ['A', 'B'] }],
+            },
+            run.signal,
+          );
+          answered = true;
+        }
+      }
+    };
+    try {
+      const t = await root(f);
+      await until(() =>
+        f.store
+          .events(t.sessionId!)
+          .some(
+            (e) =>
+              e.type ===
+              (kind === 'idle' || kind === 'total' ? 'turn_timeout' : 'interaction_timeout'),
+          ),
+      );
+      await f.manager.idle();
+      assert.equal(f.store.taskRecord(t.id)?.state, 'waiting');
+      assert.equal(f.store.get(t.sessionId!)?.status, 'idle');
+      assert.equal(f.store.taskJobs().find((j) => j.taskId === t.id)?.state, 'done');
+      assert.equal(f.manager.interactions().length, 0);
+      assert.equal(answered, false);
+      const run = f.store
+        .events(t.sessionId!)
+        .filter((e) => e.type === 'agent_run')
+        .at(-1);
+      assert.ok(run);
+      assert.equal(
+        JSON.parse(run.text).status,
+        kind === 'idle' || kind === 'total' ? 'interrupted' : 'failed',
+      );
+
+      const c = f.manager.tasks.tree(t).find((task) => task.parentId === t.id)!;
+      await f.manager.receive({ ...incoming('启动子任务开发'), route: c.route });
+      await until(() =>
+        f.agent.inputs.some(
+          (run) => run.session.id === t.sessionId && run.text.includes('子任务成果'),
+        ),
+      );
+      await f.manager.idle();
+      await f.manager.receive({ ...incoming('继续整理父任务'), route: t.route });
+      await until(() => f.agent.inputs.some((run) => run.text.startsWith('继续整理父任务')));
+      await f.manager.idle();
+      assert.equal(f.store.taskRecord(c.id)?.state, 'review');
+      assert.equal(f.store.taskRecord(t.id)?.state, 'waiting');
+      const parentInputs = f.agent.inputs.filter((run) => run.session.id === t.sessionId);
+      assert.equal(parentInputs.length, 3);
+      assert.match(parentInputs[2]!.text, /^继续整理父任务/);
+    } finally {
+      await f.cleanup();
+    }
+  });
+
+for (const kind of ['approval', 'idle', 'total'] as const)
+  test(`a child ${kind} timeout dispatches queued new input and reports to its parent`, async () => {
+    const f = fixture();
+    f.config.interactionTimeoutMs = 150;
+    f.config.turnIdleTimeoutMs = kind === 'idle' ? 400 : 5000;
+    f.config.turnTimeoutMs = kind === 'total' ? 400 : 5000;
+    let childRuns = 0;
+    let approved = false;
+    f.agent.handler = async (run) => {
+      const task = f.manager.tasks.forSession(run.session.id)!;
+      if (!task.parentId) {
+        if (run.text.startsWith('任务：主任务\n'))
+          await f.manager.tasks.createChild(run.session.id, {
+            ...child('development'),
+            start: false,
+          });
+        return;
+      }
+      if (++childRuns > 1) {
+        f.manager.tasks.report(run.session.id, result('超时后的子任务成果'));
+        return;
+      }
+      if (kind === 'approval') {
+        await run.hooks.ask({ kind: 'approval', title: '确认执行', detail: 'work' }, run.signal);
+        approved = true;
+      } else {
+        run.hooks.tool?.({ id: 'work', name: 'work', status: 'running' });
+        await new Promise<void>((resolve) =>
+          run.signal.addEventListener('abort', () => resolve(), { once: true }),
+        );
+      }
+    };
+    try {
+      const t = await root(f);
+      await until(() => f.store.taskRecord(t.id)?.state === 'waiting');
+      const c = f.manager.tasks.tree(t).find((task) => task.parentId === t.id)!;
+      await f.manager.receive({ ...incoming('启动子任务'), route: c.route });
+      await until(() => childRuns === 1);
+      await f.manager.receive({ ...incoming('继续，先核对已有结果'), route: c.route });
+      await until(() =>
+        f.agent.inputs.some(
+          (run) => run.session.id === t.sessionId && run.text.includes('超时后的子任务成果'),
+        ),
+      );
+      await f.manager.idle();
+      assert.equal(approved, false);
+      assert.equal(childRuns, 2);
+      assert.equal(f.store.taskRecord(t.id)?.state, 'waiting');
+      assert.equal(f.store.taskRecord(c.id)?.state, 'review');
+      assert.equal(f.store.get(c.sessionId!)?.status, 'idle');
+      assert.equal(f.manager.interactions().length, 0);
+      assert.ok(
+        f.store
+          .taskJobs()
+          .filter((job) => job.taskId === c.id)
+          .every((job) => job.state === 'done'),
+      );
+      assert.ok(!f.store.taskJobs().some((job) => job.key.includes(':failure:')));
+      assert.match(
+        f.agent.inputs.filter((run) => run.session.id === c.sessionId)[1]!.text,
+        /^继续，先核对已有结果/,
+      );
+    } finally {
+      await f.cleanup();
+    }
+  });
+
 test('user task inputs queue during a turn and target exact task; unrelated user cannot redirect', async () => {
   const f = fixture();
   let release!: () => void,
@@ -228,6 +378,102 @@ test('user task inputs queue during a turn and target exact task; unrelated user
     await f.cleanup();
   }
 });
+
+test('closing a task during final delivery keeps the active job interrupted', async () => {
+  const f = fixture();
+  let release: (() => void) | undefined;
+  const send = f.channel.send.bind(f.channel);
+  f.channel.send = async (message, text) => {
+    if (text.includes('agent 没有返回文本'))
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+    await send(message, text);
+  };
+  f.agent.handler = async () => {};
+  try {
+    const t = await root(f);
+    await until(() => !!release);
+    f.manager.closeSession(t.sessionId!);
+    release!();
+    await f.manager.idle();
+    assert.equal(f.store.get(t.sessionId!)?.status, 'closed');
+    assert.equal(f.store.taskRecord(t.id)?.state, 'paused');
+    assert.equal(f.store.taskJobs().find((j) => j.taskId === t.id)?.state, 'interrupted');
+  } finally {
+    release?.();
+    await f.cleanup();
+  }
+});
+
+for (const kind of ['question', 'approval', 'idle', 'total'] as const)
+  test(`stopping during ${kind} timeout finalization interrupts the task instead of dispatching queued input`, async () => {
+    const f = fixture();
+    f.config.interactionTimeoutMs = 35;
+    f.config.turnIdleTimeoutMs = kind === 'idle' ? 400 : 5000;
+    f.config.turnTimeoutMs = kind === 'total' ? 400 : 5000;
+    let release: (() => void) | undefined;
+    const send = f.channel.send.bind(f.channel);
+    f.channel.send = async (message, text) => {
+      if (text === '准备提问')
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+      await send(message, text);
+    };
+    f.agent.handler = async (run) => {
+      if (!run.text.startsWith('任务：主任务\n')) return;
+      // TurnDeadline has already captured the short execution budget. Keep
+      // message delivery on the normal budget so its timeout cannot release
+      // the finalization gate before this test explicitly stops the turn.
+      f.config.turnTimeoutMs = 5000;
+      run.hooks.text('准备提问');
+      if (kind === 'idle' || kind === 'total') {
+        await new Promise<void>((resolve) =>
+          run.signal.addEventListener('abort', () => resolve(), { once: true }),
+        );
+        return;
+      }
+      await run.hooks.ask(
+        {
+          kind,
+          title: '确认范围',
+          detail: '',
+          questions: [{ id: 'scope', question: '范围？' }],
+        },
+        run.signal,
+      );
+    };
+    try {
+      const t = await root(f);
+      await until(() => !!release && f.store.events(t.sessionId!).some((e) => e.type === 'error'));
+      await f.manager.receive({ ...incoming('后续补充'), route: t.route });
+      assert.equal(f.agent.inputs.length, 1);
+      assert.deepEqual(
+        f.store
+          .taskJobs()
+          .filter((job) => job.taskId === t.id)
+          .map((job) => job.state),
+        ['running', 'pending'],
+      );
+      f.manager.stop(t.sessionId!);
+      release!();
+      await f.manager.idle();
+      assert.equal(f.store.get(t.sessionId!)?.status, 'interrupted');
+      assert.equal(f.store.taskRecord(t.id)?.state, 'blocked');
+      assert.deepEqual(
+        f.store
+          .taskJobs()
+          .filter((j) => j.taskId === t.id)
+          .map((j) => j.state),
+        ['interrupted', 'pending'],
+      );
+      assert.equal(f.agent.inputs.length, 1);
+    } finally {
+      release?.();
+      await f.cleanup();
+    }
+  });
 
 test('pause/cancel prevent dispatch; restart never replays in-flight side effects', async () => {
   const f = fixture();

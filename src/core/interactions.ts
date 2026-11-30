@@ -6,7 +6,7 @@ import { type Answer, type Interaction, type Question } from './types.js';
 export class InteractionTimeoutError extends Error {
   constructor(
     readonly notificationSessionId: string,
-    kind: Interaction['kind'],
+    readonly kind: Interaction['kind'],
   ) {
     super(kind === 'approval' ? '等待确认超时；未自动批准。' : '等待回答超时；未自动代答。');
   }

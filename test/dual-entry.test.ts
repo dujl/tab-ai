@@ -35,6 +35,10 @@ test('IM and Web drive the same native sessions through nested mixed-Agent tasks
   const f = fixture(),
     cards: any[] = [],
     closed: string[] = [];
+  // Completion spans report generation, scheduler ticks, MCP calls and a
+  // separate parent acceptance turn; it is not a single local state update.
+  const waitForCompletion = (taskId: string) =>
+    until(() => f.store.taskRecord(taskId)?.state === 'completed', 10_000);
   let approved = 0;
   Object.assign(f.channel, {
     async sendInteraction(message: any, request: any, answer: any) {
@@ -143,10 +147,10 @@ test('IM and Web drive the same native sessions through nested mixed-Agent tasks
     assert.notEqual(f.store.taskRecord(grand.taskId)!.state, 'completed');
     assert.equal(f.store.taskRecord(grand.taskId)!.revision, 0);
     await post(`/sessions/${grand.sessionId}/messages`, { text: 'REPORT-FINAL' });
-    await until(() => f.store.taskRecord(grand.taskId)?.state === 'completed');
+    await waitForCompletion(grand.taskId);
     await f.manager.idle();
     await post(`/sessions/${child.sessionId}/messages`, { text: 'REPORT-FINAL' });
-    await until(() => f.store.taskRecord(child.taskId)?.state === 'completed');
+    await waitForCompletion(child.taskId);
     await f.manager.idle();
     await f.manager.receive({
       ...mainMessage,
@@ -156,7 +160,7 @@ test('IM and Web drive the same native sessions through nested mixed-Agent tasks
     assert.match(f.channel.sent.at(-1)!.text, /合计 3 个 session/);
     assert.ok(!f.channel.sent.at(-1)!.text.includes('只有 Manager'));
     await f.manager.receive({ ...mainMessage, id: crypto.randomUUID(), text: 'REPORT-FINAL' });
-    await until(() => f.store.taskRecord(main.id)?.state === 'completed');
+    await waitForCompletion(main.id);
     await f.manager.idle();
     assert.equal(f.store.get(main.id)!.nativeId, native);
     assert.equal(f.store.get(child.sessionId)!.agent, 'claude');

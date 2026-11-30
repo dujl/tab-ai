@@ -4,10 +4,12 @@ import { EventEmitter } from 'node:events';
 import { copyFileSync, chmodSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { CodexAdapter } from '../src/agents/codex.js';
+import { TraecliAdapter } from '../src/agents/traecli.js';
+import { ClaudeAdapter } from '../src/agents/claude.js';
 import { LarkChannel } from '../src/channels/lark.js';
 import { WecomChannel } from '../src/channels/wecom.js';
 import { fixture, incoming, until } from './helpers.js';
-import type { InteractionDelivery } from '../src/core/types.js';
+import type { Channel, InteractionDelivery } from '../src/core/types.js';
 
 const approval = {
   kind: 'approval' as const,
@@ -18,6 +20,41 @@ const approval = {
     facts: [{ label: '涉及服务', value: 'com.example.worker' }],
   },
 };
+
+for (const kind of ['question', 'approval'] as const)
+  test(`Claude SDK preserves ${kind} timeout semantics across native control messages`, async () => {
+    const f = fixture();
+    f.config.interactionTimeoutMs = 50;
+    const executable = join(f.dir, 'fake-claude-interaction.mjs');
+    copyFileSync(new URL('./fixtures/fake-claude-interaction.mjs', import.meta.url), executable);
+    chmodSync(executable, 0o755);
+    const adapter = new ClaudeAdapter(executable);
+    f.agent.handler = (run) => adapter.run(run);
+    try {
+      const source = f.store.create(incoming('', 'alice', '').route, 'claude', f.dir);
+      const task = await f.manager.createTask({
+        sourceSessionId: source.id,
+        key: kind,
+        title: kind,
+        objective: kind,
+        workspace: 'default',
+        agent: 'claude',
+      });
+      await until(() => f.agent.inputs.length > 0);
+      await f.manager.idle();
+      const events = f.store.events(task.sessionId!);
+      assert.equal(events.filter((e) => e.type === 'interaction_timeout').length, 1);
+      assert.equal(events.filter((e) => e.type === 'decision').length, 0);
+      assert.equal(f.manager.interactions().length, 0);
+      assert.equal(f.store.get(task.sessionId!)?.status, 'idle');
+      assert.equal(f.store.taskRecord(task.id)?.state, 'waiting');
+      assert.equal(f.store.taskJobs().find((job) => job.taskId === task.id)?.state, 'done');
+      assert.equal(f.agent.inputs.length, 1);
+    } finally {
+      await f.cleanup();
+      await adapter.close();
+    }
+  });
 
 class Socket extends EventEmitter {
   sent: any[] = [];
@@ -207,6 +244,50 @@ test('async question expiry notifies without stopping the background analysis or
   }
 });
 
+test('question timeout closes the card and releases other waits without reviving the turn', async () => {
+  const f = fixture();
+  f.config.interactionTimeoutMs = 100;
+  const question = {
+    kind: 'question' as const,
+    title: '选择对象',
+    detail: '',
+    questions: [{ id: '1', question: '选择对象', options: ['A', 'B'] }],
+  };
+  const closed = new Map<string, string>();
+  let lateAnswer: (() => void) | undefined;
+  const sendInteraction: NonNullable<Channel['sendInteraction']> = async (
+    _msg,
+    request,
+    submit,
+  ) => {
+    if (request.title === question.title)
+      lateAnswer = () => submit('alice', { answers: { '1': ['A'] } });
+    return {
+      close: async (status) => {
+        closed.set(request.title, status);
+      },
+    };
+  };
+  Object.assign(f.channel, { sendInteraction });
+  f.agent.handler = async (run) => {
+    const first = run.hooks.ask(question, run.signal);
+    f.config.interactionTimeoutMs = 1000;
+    void run.hooks.ask({ ...question, title: '另一个问题' }, run.signal).catch(() => {});
+    await first;
+  };
+  try {
+    await f.manager.receive(incoming('original'));
+    await f.manager.idle();
+    await until(() => closed.size === 2);
+    assert.match(closed.get(question.title)!, /提问已超时/);
+    assert.throws(lateAnswer!, /已结束/);
+    assert.equal(f.manager.interactions().length, 0);
+    assert.equal(f.store.list()[0]!.status, 'idle');
+  } finally {
+    await f.cleanup();
+  }
+});
+
 test('child approval timeout notice stays in the originating child topic', async () => {
   const f = fixture();
   f.config.interactionTimeoutMs = 35;
@@ -241,8 +322,35 @@ test('child approval timeout notice stays in the originating child topic', async
     assert.equal(notices[0]!.message.route.thread, f.store.get(child.sessionId!)!.route.thread);
     const event = f.store.events(child.sessionId!).find((e) => e.type === 'interaction_timeout')!;
     assert.equal(JSON.parse(event.text).notificationSessionId, child.sessionId);
+    assert.equal(f.store.taskRecord(child.id)?.state, 'waiting');
+    assert.equal(f.store.get(child.sessionId!)?.status, 'idle');
   } finally {
     await f.cleanup();
+  }
+});
+
+test('native TRAE question timeout leaves the session idle without sending an answer', async () => {
+  const f = fixture();
+  f.config.defaultAgent = 'traecli';
+  f.config.interactionTimeoutMs = 50;
+  const executable = join(f.dir, 'fake-traecli.mjs');
+  copyFileSync(new URL('./fixtures/fake-traecli.mjs', import.meta.url), executable);
+  chmodSync(executable, 0o755);
+  const adapter = new TraecliAdapter(executable);
+  f.agent.handler = (run) => adapter.run(run);
+  try {
+    await f.manager.receive(incoming('question'));
+    await f.manager.idle();
+    assert.equal(f.channel.sent.filter((m) => m.text.includes('提问已超时')).length, 1);
+    const trace = readFileSync(join(f.dir, 'rpc-trace.jsonl'), 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l));
+    assert.ok(!trace.some((m) => m.id === 'question-1' && m.result));
+    assert.equal(f.store.list()[0]!.status, 'idle');
+  } finally {
+    await f.cleanup();
+    await adapter.close();
   }
 });
 
@@ -269,7 +377,7 @@ test('native Codex approval timeout preserves the timeout result and sends no du
       .split('\n')
       .map((l) => JSON.parse(l));
     assert.ok(!trace.some((m) => m.id === 'approval-1' && m.result));
-    assert.equal(f.store.list()[0]!.status, 'error');
+    assert.equal(f.store.list()[0]!.status, 'idle');
   } finally {
     await f.cleanup();
   }

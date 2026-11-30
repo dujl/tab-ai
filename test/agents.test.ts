@@ -7,6 +7,69 @@ import { ClaudeAdapter, nativeClaudeOptions, type ClaudeQuery } from '../src/age
 import type { SDKMessage, Options } from '@anthropic-ai/claude-agent-sdk';
 import { agentEnvironment } from '../src/agents/environment.js';
 import { fixture, incoming } from './helpers.js';
+import { InteractionTimeoutError } from '../src/core/interactions.js';
+
+for (const completion of ['error', 'success', 'closed'] as const)
+  test(`Claude retains the original timeout even when the SDK reports ${completion}`, async () => {
+    const f = fixture();
+    const timeout = new InteractionTimeoutError('session-owner', 'question');
+    timeout.message = 'arbitrary localized text';
+    let closed = false;
+    const output: string[] = [];
+    const runtime: ClaudeQuery = ({ options }) => ({
+      close() {
+        closed = true;
+      },
+      async *[Symbol.asyncIterator]() {
+        await assert.rejects(
+          options!.canUseTool!(
+            'AskUserQuestion',
+            { questions: [{ question: 'Scope?' }] },
+            {
+              signal: new AbortController().signal,
+              toolUseID: 'question',
+            },
+          ),
+          (error) => error === timeout,
+        );
+        assert.equal(options!.abortController!.signal.aborted, true);
+        if (completion === 'error') throw new Error('SDK replaced the error');
+        if (completion === 'closed') return;
+        yield {
+          type: 'result',
+          subtype: 'success',
+          session_id: 'native',
+          is_error: false,
+          result: 'must not deliver this result',
+        } as SDKMessage;
+      },
+    });
+    const adapter = new ClaudeAdapter(undefined, [], runtime);
+    try {
+      const session = f.store.create(incoming('').route, 'claude', f.dir);
+      await assert.rejects(
+        adapter.run({
+          session,
+          text: 'original',
+          signal: new AbortController().signal,
+          hooks: {
+            nativeId() {},
+            activity() {},
+            text: (text) => output.push(text),
+            ask: async () => {
+              throw timeout;
+            },
+          },
+        }),
+        (error) => error === timeout,
+      );
+      assert.equal(closed, true);
+      assert.deepEqual(output, []);
+    } finally {
+      await adapter.close();
+      await f.cleanup();
+    }
+  });
 
 test('Codex local sessions use on-request without prompt overrides and handle completion-before-response', async () => {
   const f = fixture();

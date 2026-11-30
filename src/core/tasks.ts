@@ -17,6 +17,8 @@ import {
   type TaskRecord,
   type TaskBoard,
 } from './task-model.js';
+export type TaskTurnOutcome = 'completed' | 'failed' | 'timed-out';
+
 interface Host {
   provision(task: TaskRecord, message: Incoming): Promise<Session>;
   authorized(message: Incoming): boolean;
@@ -756,18 +758,20 @@ export class Tasks {
       this.ticking = false;
     }
   }
-  turnFinished(sessionId: string, ok: boolean): void {
+  turnFinished(sessionId: string, outcome: TaskTurnOutcome): void {
     const task = this.forSession(sessionId);
     if (!task) return;
+    const failed = outcome === 'failed';
     for (const job of this.store
       .taskJobs()
       .filter((j) => j.taskId === task.id && j.state === 'running')) {
-      job.state = ok ? 'done' : 'interrupted';
+      // A timeout consumes this input without blocking the tree or scheduling a replay.
+      job.state = failed ? 'interrupted' : 'done';
       this.store.saveTaskJob(job);
     }
     if (task.state === 'running') {
-      task.state = ok ? 'waiting' : 'blocked';
-      if (!ok) {
+      task.state = failed ? 'blocked' : 'waiting';
+      if (failed) {
         task.error = '本轮未完成；使用 /tab task-resume 继续，不会自动重跑。';
         if (task.parentId)
           this.store.enqueueTask(

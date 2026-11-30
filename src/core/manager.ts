@@ -43,7 +43,7 @@ import {
 import { agentPlanSchema, agentPlansText, priorAgentPlan } from './agent-plans.js';
 import { setMaxListeners } from 'node:events';
 import { deliveryDeadline } from './delivery-deadline.js';
-import { TurnDeadline } from './turn-deadline.js';
+import { TurnDeadline, TurnTimeoutError } from './turn-deadline.js';
 import type { ChannelState } from '../channels/lifecycle.js';
 import { ManagementDeliveryError } from '../channels/lark-management-delivery.js';
 import {
@@ -60,7 +60,7 @@ import {
   type ApprovalAction,
 } from './approval-decisions.js';
 import QRCode from 'qrcode';
-import { Tasks } from './tasks.js';
+import { Tasks, type TaskTurnOutcome } from './tasks.js';
 import { taskBridge } from './task-bridge.js';
 import { Topics } from './topics.js';
 import {
@@ -216,7 +216,12 @@ const HELP = `tab-ai 管理命令（不会发送给 agent）：
 export class Manager {
   private active = new Map<
     string,
-    { controller: AbortController; promise: Promise<void>; kind?: 'compact' }
+    {
+      controller: AbortController;
+      promise: Promise<void>;
+      kind?: 'compact';
+      interruptRequested?: boolean;
+    }
   >();
   private pending = new Map<string, Pending>();
   private interactionJobs = new Set<Promise<void>>();
@@ -282,7 +287,7 @@ export class Manager {
         this.active.has(id) || this.publishingTaskEntries.has(id) || !!this.relay?.locked(id),
       capacity: () => !this.closing && this.active.size < this.config.maxConcurrentRuns,
       interrupt: (id) => {
-        this.active.get(id)?.controller.abort(new Error('任务已暂停或取消'));
+        this.interruptRun(id, new Error('任务已暂停或取消'));
       },
       refresh: (id) => this.controls.refresh(id),
       notify: (session, text) =>
@@ -2379,16 +2384,19 @@ export class Manager {
     const controller = new AbortController();
     const entry = { controller, promise: Promise.resolve() };
     this.active.set(session.id, entry);
-    entry.promise = this.execute(session, message, controller).finally(() => {
-      this.active.delete(session.id);
-      void this.resumeInbox();
-      this.controls.refresh(session.id);
-      this.tasks.turnFinished(session.id, this.store.get(session.id)?.status === 'idle');
-      this.topics.turnFinished(
-        message.topicUpdateId,
-        this.store.get(session.id)?.status === 'idle',
-      );
-    });
+    entry.promise = (async () => {
+      let outcome: TaskTurnOutcome = 'failed';
+      try {
+        outcome = await this.execute(session, message, controller);
+      } finally {
+        this.active.delete(session.id);
+        void this.resumeInbox();
+        this.controls.refresh(session.id);
+        if (this.store.get(session.id)?.status !== 'idle') outcome = 'failed';
+        this.tasks.turnFinished(session.id, outcome);
+        this.topics.turnFinished(message.topicUpdateId, outcome === 'completed');
+      }
+    })();
   }
   startInitial(id: string): void {
     if (this.store.card(id)?.draftSettings) throw new Error('请先保存或取消待保存的模型设置。');
@@ -2413,7 +2421,7 @@ export class Manager {
     session: Session,
     message: Incoming,
     controller: AbortController,
-  ): Promise<void> {
+  ): Promise<TaskTurnOutcome> {
     message = this.sessionOrigin(session, message);
     if (!session.taskId && sessionParentId(session) && !message.topicReportRequested)
       this.topics.beginWork(session);
@@ -2422,6 +2430,7 @@ export class Manager {
       session.channelContext,
     );
     const chunks: string[] = [];
+    let outcome: TaskTurnOutcome = 'completed';
     let hasAsyncQuestion = false;
     // Adapters emit completed assistant messages, not individual token deltas.
     // Deliver these while the agent runs (e.g. a QR login followed by polling).
@@ -2881,10 +2890,15 @@ export class Manager {
     } catch (error) {
       deadline.close();
       this.cancelAsyncQuestions(session.id);
-      session.status = controller.signal.aborted ? 'interrupted' : 'error';
-      const detail = controller.signal.aborted
-        ? errorMessage(controller.signal.reason)
-        : errorMessage(error);
+      const interrupted = controller.signal.aborted;
+      const cause = interrupted ? controller.signal.reason : error;
+      outcome =
+        !this.active.get(session.id)?.interruptRequested &&
+        (cause instanceof InteractionTimeoutError || cause instanceof TurnTimeoutError)
+          ? 'timed-out'
+          : 'failed';
+      session.status = interrupted ? 'interrupted' : 'error';
+      const detail = interrupted ? errorMessage(controller.signal.reason) : errorMessage(error);
       const response = [chunks.join('\n\n'), `tab-ai：${detail}`].filter(Boolean).join('\n\n');
       this.store.event(session.id, 'error', detail);
       this.store.event(session.id, 'response', response);
@@ -2896,38 +2910,31 @@ export class Manager {
       this.relay.finish(session.id, session.currentStageId, run.runId);
       this.topicDraftHandlers.delete(session.id);
       this.reportReadHandlers.delete(session.id);
-      this.finishUsage(
-        session.id,
-        run.runId,
-        controller.signal.aborted
-          ? 'interrupted'
-          : session.status === 'error'
-            ? 'failed'
-            : 'completed',
-      );
-      this.store.event(
-        session.id,
-        'agent_run',
-        JSON.stringify({
-          ...run,
-          status: controller.signal.aborted
-            ? 'interrupted'
-            : session.status === 'error'
-              ? 'failed'
-              : 'completed',
-        }),
-      );
-      await progress.finish(
-        controller.signal.aborted
-          ? 'interrupted'
-          : session.status === 'error'
-            ? 'failed'
-            : 'completed',
-      );
+      const status = controller.signal.aborted
+        ? 'interrupted'
+        : outcome === 'completed'
+          ? 'completed'
+          : 'failed';
+      this.finishUsage(session.id, run.runId, status);
+      this.store.event(session.id, 'agent_run', JSON.stringify({ ...run, status }));
+      await progress.finish(status);
+      if (outcome === 'timed-out') {
+        if (
+          this.active.get(session.id)?.interruptRequested ||
+          (controller.signal.aborted && !(controller.signal.reason instanceof TurnTimeoutError))
+        ) {
+          outcome = 'failed';
+          session.status = 'interrupted';
+        } else {
+          session.status = 'idle';
+          if (!message.topicUpdateId) delete session.pendingAttachments;
+        }
+      }
       // Clear unresolved interaction promises even if an adapter exited unexpectedly.
       controller.abort(new Error('本轮已结束'));
       this.save(session);
     }
+    return outcome;
   }
   private async send(message: Incoming, text: string, sessionId?: string): Promise<void> {
     if (message.route.platform === 'local') return;
@@ -3504,7 +3511,7 @@ export class Manager {
             this.send(interactionMessage, interactionTimeoutText(interaction), session.id),
           );
         }
-        if (request.mode !== 'async') {
+        if (request.mode !== 'async' && session.status === 'waiting') {
           session.status = 'running';
           this.save(session);
         }
@@ -3697,12 +3704,20 @@ export class Manager {
       }
   }
 
+  private interruptRun(sessionId: string, reason: Error): void {
+    const active = this.active.get(sessionId);
+    if (!active) return;
+    // AbortSignal keeps its first reason. A user stop after a deadline must
+    // still override timeout recovery and prevent queued work from starting.
+    active.interruptRequested = true;
+    active.controller.abort(reason);
+  }
   stop(sessionId: string): void {
     const active = this.active.get(sessionId);
     if (!active) throw new Error('当前会话没有运行中的任务。');
     this.topics.pause(sessionId);
     this.cancelAsyncQuestions(sessionId);
-    active.controller.abort(new Error('用户已中断任务'));
+    this.interruptRun(sessionId, new Error('用户已中断任务'));
   }
   resetInfo(id: string) {
     const session = this.store.get(id);
@@ -4084,7 +4099,7 @@ export class Manager {
       }
       const active = this.active.get(id);
       if (result.wasActive && active) {
-        active.controller.abort(new Error('原生目标已清除，停止当前轮。'));
+        this.interruptRun(id, new Error('原生目标已清除，停止当前轮。'));
         await active.promise;
       }
     }
@@ -4128,7 +4143,7 @@ export class Manager {
       this.reports.request(id, 'close', `close:${id}:${closeEvent.id}`, closeEvent.id, true);
     this.store.reports.use(report.id, 'close');
     if (report.state === 'ready') this.reports.queueNotifications(id, report.id);
-    this.active.get(id)?.controller.abort(new Error('会话已关闭'));
+    this.interruptRun(id, new Error('会话已关闭'));
     this.controls.refresh(id);
     const noticeId = randomUUID();
     this.closeNotices.set(id, noticeId);
@@ -5708,7 +5723,7 @@ export class Manager {
     this.topics.close();
     await this.tasks.close();
     this.routingAbort.abort(new Error('服务正在关闭'));
-    for (const active of this.active.values()) active.controller.abort(new Error('服务正在关闭'));
+    for (const id of this.active.keys()) this.interruptRun(id, new Error('服务正在关闭'));
     await this.settings.close();
     await Promise.allSettled([...this.receiving.values()]);
     await this.inboxRecovery;

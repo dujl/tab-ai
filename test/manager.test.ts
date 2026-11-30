@@ -158,20 +158,27 @@ test('busy sessions reject a second input, stop cancels the original without rep
     await f.cleanup();
   }
 });
-test('approval timeout fails closed and cleans up the waiting state', async () => {
+test('approval timeout grants no permission and leaves the session ready for new input', async () => {
   const f = fixture();
   f.config.interactionTimeoutMs = 20;
+  let approved = false;
   try {
     f.agent.handler = async (run) => {
       await run.hooks.ask({ kind: 'approval', title: 'Run', detail: 'command' }, run.signal);
-      throw new Error('unreachable');
+      approved = true;
     };
     await f.manager.receive(incoming('approval'));
     await f.manager.idle();
-    assert.equal(f.store.list()[0]!.status, 'error');
+    assert.equal(f.store.list()[0]!.status, 'idle');
+    assert.equal(approved, false);
     assert.equal(f.manager.interactions().length, 0);
     assert.match(f.channel.sent.at(-1)!.text, /审批已超时/);
     assert.match(f.channel.sent.at(-1)!.text, /未获批准/);
+    f.agent.handler = async () => {};
+    await f.manager.receive(incoming('继续'));
+    await f.manager.idle();
+    assert.equal(f.agent.inputs.length, 2);
+    assert.equal(f.agent.inputs[1]!.text, '继续');
   } finally {
     await f.cleanup();
   }
