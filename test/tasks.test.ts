@@ -423,6 +423,10 @@ for (const kind of ['question', 'approval', 'idle', 'total'] as const)
     };
     f.agent.handler = async (run) => {
       if (!run.text.startsWith('任务：主任务\n')) return;
+      // TurnDeadline has already captured the short execution budget. Keep
+      // message delivery on the normal budget so its timeout cannot release
+      // the finalization gate before this test explicitly stops the turn.
+      f.config.turnTimeoutMs = 5000;
       run.hooks.text('准备提问');
       if (kind === 'idle' || kind === 'total') {
         await new Promise<void>((resolve) =>
@@ -444,6 +448,14 @@ for (const kind of ['question', 'approval', 'idle', 'total'] as const)
       const t = await root(f);
       await until(() => !!release && f.store.events(t.sessionId!).some((e) => e.type === 'error'));
       await f.manager.receive({ ...incoming('后续补充'), route: t.route });
+      assert.equal(f.agent.inputs.length, 1);
+      assert.deepEqual(
+        f.store
+          .taskJobs()
+          .filter((job) => job.taskId === t.id)
+          .map((job) => job.state),
+        ['running', 'pending'],
+      );
       f.manager.stop(t.sessionId!);
       release!();
       await f.manager.idle();
