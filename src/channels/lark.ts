@@ -85,7 +85,17 @@ export class LarkChannel implements Channel {
     this.managementCards.authorize = authorize;
     this.managementCards.details = (message, text) => this.send(message, text);
   }
-  async sendManagement(message: Incoming, view: ManagementView): Promise<void> {
+  async sendManagement(
+    message: Incoming,
+    view: ManagementView,
+    signal?: AbortSignal,
+    assertCurrent?: () => void,
+  ): Promise<void> {
+    const assertDelivery = () => {
+      signal?.throwIfAborted();
+      assertCurrent?.();
+    };
+    assertDelivery();
     const previous = message.managementOrigin
       ? this.managementCards.get(message.managementOrigin)
       : undefined;
@@ -114,12 +124,13 @@ export class LarkChannel implements Channel {
     try {
       for (const [index, part] of parts.entries()) {
         if (index === 0 && reusable?.messageId) {
-          await updateLarkCard(() =>
-            this.client.im.message.patch({
+          await updateLarkCard(() => {
+            assertDelivery();
+            return this.client.im.message.patch({
               path: { message_id: reusable.messageId! },
               data: { content: JSON.stringify(larkManagementCard(card, part, true, qrKey)) },
-            }),
-          );
+            });
+          });
           card.messageId = reusable.messageId;
           this.managedSessionMessages.add(reusable.messageId);
           if (this.managedSessionMessages.size > 200)
@@ -135,8 +146,9 @@ export class LarkChannel implements Channel {
             uuid: randomUUID(),
           },
           root = this.replyTarget(message);
-        const result = await deliverManagement(() =>
-          root
+        const result = await deliverManagement(() => {
+          assertDelivery();
+          return root
             ? this.client.im.message.reply({
                 path: { message_id: root },
                 data: { ...data, reply_in_thread: true },
@@ -144,8 +156,8 @@ export class LarkChannel implements Channel {
             : this.client.im.message.create({
                 params: { receive_id_type: 'chat_id' },
                 data: { ...data, receive_id: message.route.conversation },
-              }),
-        );
+              });
+        });
         if (index === 0) card.messageId = result.data!.message_id;
       }
       // Long-running management operations reuse this server-side context for
@@ -610,8 +622,10 @@ export class LarkChannel implements Channel {
     message: Incoming,
     document: { filename: string; content: string },
     signal?: AbortSignal,
+    assertCurrent?: () => void,
   ): Promise<void> {
     signal?.throwIfAborted();
+    assertCurrent?.();
     const uploaded = await this.client.im.file.create({
       data: {
         file_type: 'stream',
@@ -621,6 +635,7 @@ export class LarkChannel implements Channel {
     });
     if (!uploaded?.file_key) throw Error('飞书交接文档上传未确认；完整报告仍保留。');
     signal?.throwIfAborted();
+    assertCurrent?.();
     const replyTo = this.replyTarget(message),
       data = { msg_type: 'file', content: JSON.stringify({ file_key: uploaded.file_key }) };
     const sent = replyTo

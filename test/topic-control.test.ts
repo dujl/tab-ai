@@ -77,6 +77,13 @@ async function report(run: AgentRun, summary = '已完成通胀研究') {
   }
 }
 const sleep = (ms = 60) => new Promise((r) => setTimeout(r, ms));
+async function sendChildReport(f: ReturnType<typeof setup>, thread: string) {
+  await until(() => {
+    const child = f.store.current(message('', thread)!.route);
+    return child?.status === 'idle' && child.topicReport !== undefined;
+  });
+  await f.manager.receive(message('/tab report send', thread)!);
+}
 
 test('group topics automatically create/register their main without any switch and keep full histories independent', async () => {
   const f = setup();
@@ -242,6 +249,8 @@ test('successful explicit MCP report returns one summary turn to the same main n
     const native = f.store.get(main.id)!.nativeId;
     await f.manager.receive(message('研究CPI', 'om_child')!);
     await f.manager.idle();
+    assert.equal(f.store.topicUpdates().length, 0);
+    await sendChildReport(f, 'om_child');
     await until(() => f.store.topicUpdates()[0]?.state === 'done', 10000);
     assert.equal(childResult.isError, undefined);
     assert.equal(f.store.get(main.id)!.nativeId, native);
@@ -287,6 +296,7 @@ test('main running work is never interrupted; a child delivery waits and duplica
     await f.manager.receive(message('主会话长任务')!);
     await until(() => !!release);
     await f.manager.receive(message('独立研究', 'om_child')!);
+    await sendChildReport(f, 'om_child');
     await until(() => f.store.topicUpdates().length === 1);
     await sleep();
     assert.equal(f.store.topicUpdates()[0]!.state, 'pending');
@@ -294,7 +304,7 @@ test('main running work is never interrupted; a child delivery waits and duplica
     release();
     await f.manager.idle();
     await until(() => f.store.topicUpdates()[0]!.state === 'done');
-    await f.manager.receive(message('重复提交相同成果', 'om_child')!);
+    await sendChildReport(f, 'om_child');
     await f.manager.idle();
     await sleep();
     assert.equal(f.store.topicUpdates().length, 1);
@@ -386,6 +396,7 @@ test('close holds reports and unsupported topic options cannot mutate coordinati
     f.manager.closeSession(main.id);
     await f.manager.receive(message('独立研究', 'om_child')!);
     await f.manager.idle();
+    await sendChildReport(f, 'om_child');
     await sleep();
     assert.equal(f.store.topicUpdates()[0]!.state, 'pending');
     const before = f.agent.inputs.length;
@@ -422,8 +433,10 @@ test('stopping a summary turn pauses later deliveries until explicit resume and 
   try {
     const main = await mainSession(f);
     await f.manager.receive(message('第一份成果', 'om_a')!);
+    await sendChildReport(f, 'om_a');
     await until(() => began);
     await f.manager.receive(message('第二份成果', 'om_b')!);
+    await sendChildReport(f, 'om_b');
     await until(() => f.store.topicUpdates().length === 2);
     f.manager.stop(main.id);
     await f.manager.idle();
@@ -448,16 +461,16 @@ test('manual topic report uses the same durable queue, while root reports and in
     await mainSession(f);
     await f.manager.receive(message('研究', 'om_child')!);
     await f.manager.idle();
-    await f.manager.receive(message('/tab topic-report 人工确认已交付', 'om_child')!);
+    await f.manager.receive(message('/tab report send 人工确认已交付', 'om_child')!);
     await until(() => f.store.topicUpdates()[0]?.state === 'done', 10000);
     assert.equal(
       f.store.current(message('', 'om_child')!.route)!.topicReport!.result.summary,
       '人工确认已交付',
     );
     const before = f.store.topicUpdates().length;
-    await f.manager.receive(message('/tab topic-report 不能从主会话伪造话题成果')!);
+    await f.manager.receive(message('/tab report send 不能从父会话伪造子会话报告')!);
     assert.equal(f.store.topicUpdates().length, before);
-    assert.match(f.channel.sent.at(-1)!.text, /子话题/);
+    assert.match(f.channel.sent.at(-1)!.text, /没有可回传的父会话/);
   } finally {
     await f.cleanup();
   }
@@ -478,6 +491,7 @@ test('pending reports survive restart; a previously running report is marked unc
       remainingWork: [],
       summary: '持久化成果',
     });
+    await sendChildReport(f, 'om_child');
     const job = f.store.topicUpdates()[0]!;
     job.state = 'running';
     f.store.saveTopicUpdate(job);
@@ -522,6 +536,7 @@ test('Codex native dynamic tool calls use the session-bound report endpoint, ret
     await f.manager.receive(message('已有主上下文')!);
     await f.manager.idle();
     await f.manager.receive(message('Codex 研究', 'om_codex')!);
+    await sendChildReport(f, 'om_codex');
     await until(() => f.store.topicUpdates()[0]?.state === 'done', 10000);
     const child = f.store.current(message('', 'om_codex')!.route)!;
     assert.equal(child.nativeId, 'native-test-1');
@@ -621,6 +636,7 @@ test('Claude native preset and approved report-tool transport preserve role and 
   try {
     await mainSession(f);
     await f.manager.receive(message('Claude 研究', 'om_claude')!);
+    await sendChildReport(f, 'om_claude');
     await until(() => f.store.topicUpdates()[0]?.state === 'done', 10000);
     assert.equal(nativeCalls, 1);
     assert.equal(f.store.topicUpdates()[0]!.report.summary, 'Claude 交付摘要');
@@ -651,6 +667,7 @@ test('resetting the main preserves topic associations and cancels old queued del
       remainingWork: [],
       summary: '重置前成果',
     });
+    await sendChildReport(f, 'om_child');
     const fresh = f.store.resetSession(f.store.get(main.id)!);
     assert.ok(isTopicMain(fresh));
     assert.equal(f.store.get(child.id)!.topicParentId, fresh.id);

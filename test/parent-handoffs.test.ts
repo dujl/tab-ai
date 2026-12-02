@@ -278,7 +278,7 @@ test('the configurable inline boundary counts Unicode characters and long summar
   }
 });
 
-test('stage summaries are durable parent history messages with authenticated full documents; IM gets the same digest and attachment once', async () => {
+test('stage summaries are indexed for authorized readers without automatically sending IM cards or files', async () => {
   const f = fixture(),
     server = createDashboard(f.manager, 'test-token');
   const files: { route: any; document: any }[] = [],
@@ -306,15 +306,9 @@ test('stage summaries are durable parent history messages with authenticated ful
       0,
     );
     assert.equal(f.manager.reports.recordSummary(source.id, { summary }, 'phase-1', 0).id, r.id);
-    await until(() => f.store.reports.get(r.id)?.notifications?.[0]?.state === 'delivered');
-    assert.equal(files.length, 1);
-    assert.equal(cards.length, 1);
-    assert.equal(cards[0].view.title, '子任务阶段总结');
-    assert.equal(files[0]!.route.thread, '');
-    assert.ok(files[0]!.document.content.includes(summary));
-    assert.ok(files[0]!.document.content.includes(lesson.practice));
-    assert.ok(!cards[0].view.text.includes(summary));
-    assert.match(cards[0].view.text, /更详细的信息在交接文档/);
+    assert.equal(f.store.reports.get(r.id)?.notifications, undefined);
+    assert.equal(files.length, 0);
+    assert.equal(cards.length, 0);
     // Unrelated tool volume cannot hide the durable handoff from Web history.
     for (let n = 0; n < 250; n++) f.store.event(parent.id, 'tool', '工具记录');
     const response = await fetch(`${base}/sessions/${parent.id}/events`, { headers });
@@ -328,8 +322,9 @@ test('stage summaries are durable parent history messages with authenticated ful
     const url = `${base}/sessions/${parent.id}/reports/${r.id}/document`;
     assert.equal((await fetch(url)).status, 401);
     const document = (await (await fetch(url, { headers })).json()) as any;
-    assert.deepEqual(document, files[0]!.document);
     assert.match(document.filename, /\.md$/);
+    assert.ok(document.content.includes(summary));
+    assert.ok(document.content.includes(lesson.practice));
     const foreign = f.store.create(
       { ...parent.route, sender: 'bob', thread: 'other' },
       'codex',
@@ -340,11 +335,12 @@ test('stage summaries are durable parent history messages with authenticated ful
       200,
     );
     await f.manager.receive(incoming(`/tab report ${r.id} document`, 'alice', ''));
-    assert.equal(files.length, 2);
+    assert.equal(files.length, 1);
+    assert.deepEqual(files[0]!.document, document);
     assert.equal(f.agent.inputs.length, 0);
     const short = f.manager.reports.recordSummary(source.id, { summary: '核验待做' }, 'phase-2', 0);
-    await until(() => f.store.reports.get(short.id)?.notifications?.[0]?.state === 'delivered');
-    assert.equal(files.length, 2);
+    assert.equal(f.store.reports.get(short.id)?.notifications, undefined);
+    assert.equal(files.length, 1);
     assert.ok(
       !f.manager.reports
         .history(parent.id)
@@ -398,6 +394,14 @@ test('Lark document delivery uploads UTF-8 Markdown and replies only in the orig
   await assert.rejects(channel.sendDocument(incoming('', 'alice', 'om_original'), doc));
   assert.equal(replies.length, 2);
   assert.equal(creates.length, 1);
+  let checks = 0;
+  await assert.rejects(
+    channel.sendDocument(incoming('', 'alice', 'om_original'), doc, undefined, () => {
+      if (++checks === 2) throw Error('binding changed after upload');
+    }),
+    /binding changed after upload/,
+  );
+  assert.equal(replies.length, 2);
 });
 
 test('the transcript records actual assembled native input, instructions, public replies and full tool results; an unread handoff is not a model message', async () => {

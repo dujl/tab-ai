@@ -219,6 +219,14 @@ test('coding, testing and deployment run in dependency order with exact accepted
       objective: '按阶段交付',
       workspace: 'default',
     });
+    for (const title of ['编码', '测试', '上线']) {
+      await wait(() =>
+        f.store.taskRecords().some((t) => t.title === title && t.state === 'review'),
+      );
+      await f.manager.idle();
+      const task = f.store.taskRecords().find((t) => t.title === title)!;
+      await f.manager.receive({ ...incoming('/tab report send'), route: task.route });
+    }
     await wait(() => stages.length === 3);
     await f.manager.idle();
     assert.deepEqual(stages, ['编码', '测试', '上线']);
@@ -560,45 +568,128 @@ test('unconfirmed child notification preserves a ready report, does not retry an
   }
 });
 
-test('report notification skips a rebound parent route rather than disclosing the old child report to its replacement', async () => {
-  const f = fixture();
-  let finish!: () => void;
-  const sent: any[] = [];
-  Object.assign(f.channel, {
-    async sendManagement(m: any) {
-      sent.push(m);
-    },
+for (const rebind of ['parent', 'source'] as const)
+  test(`close notification is skipped if the ${rebind} route has been rebound`, async () => {
+    const f = fixture();
+    let finish!: () => void;
+    const sent: any[] = [];
+    Object.assign(f.channel, {
+      async sendManagement(m: any) {
+        sent.push(m);
+      },
+    });
+    (f.manager.reports as any).writer = {
+      async generate() {
+        await new Promise<void>((r) => {
+          finish = r;
+        });
+        return { ...draft('子任务报告'), lessons: [] };
+      },
+    };
+    try {
+      const parent = f.store.create(incoming('', 'alice', 'parent').route, 'codex', f.dir),
+        child = f.store.create(incoming('', 'alice', 'child').route, 'codex', f.dir);
+      child.parentSessionId = parent.id;
+      f.store.save(child);
+      f.manager.closeSession(child.id);
+      await wait(() => !!finish);
+      f.store.create(rebind === 'parent' ? parent.route : child.route, 'codex', f.dir);
+      finish();
+      await wait(
+        () =>
+          f.store.reports
+            .list(child.id)[0]
+            ?.notifications?.some((n) => n.role === 'parent' && n.state === 'skipped') === true,
+      );
+      assert.deepEqual(
+        sent.map((m) => m.route.thread),
+        rebind === 'parent' ? ['child'] : [],
+      );
+      assert.equal(f.agent.inputs.length, 0);
+    } finally {
+      finish?.();
+      await f.cleanup();
+    }
   });
-  (f.manager.reports as any).writer = {
-    async generate() {
-      await new Promise<void>((r) => {
-        finish = r;
-      });
-      return { ...draft('子任务报告'), lessons: [] };
-    },
-  };
+
+test('closing a report with a suppressed legacy notice makes the new close notification eligible once', async () => {
+  const f = fixture();
   try {
-    const parent = f.store.create(incoming('', 'alice', 'parent').route, 'codex', f.dir),
-      child = f.store.create(incoming('', 'alice', 'child').route, 'codex', f.dir);
+    const parent = f.store.create(incoming('', 'alice', 'parent').route, 'codex', f.dir);
+    const child = f.store.create(incoming('', 'alice', 'child').route, 'codex', f.dir);
     child.parentSessionId = parent.id;
     f.store.save(child);
+    const report = f.manager.reports.recordSummary(
+      child.id,
+      { summary: '已保存的第一阶段' },
+      'old-progress',
+      0,
+    );
+    report.notifications = [
+      {
+        sessionId: parent.id,
+        routeKey: parent.routeKey,
+        role: 'parent',
+        state: 'skipped',
+        detail: '未关闭会话，不自动回传已有报告。',
+        updatedAt: Date.now(),
+      },
+    ];
+    f.store.reports.save(report);
     f.manager.closeSession(child.id);
-    await wait(() => !!finish);
-    f.store.create(parent.route, 'codex', f.dir);
-    finish();
+    await wait(
+      () =>
+        f.store.reports.get(report.id)?.notifications?.every((n) => n.state === 'delivered') ===
+        true,
+    );
+    assert.deepEqual(
+      f.store.reports.get(report.id)?.notifications?.map((n) => n.role),
+      ['source', 'parent'],
+    );
+    assert.equal(f.store.reports.list(child.id).length, 1);
+    assert.equal(f.agent.inputs.length, 0);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('a source rebound during a close document upload prevents the parent notification card', async () => {
+  const f = fixture();
+  let release: (() => void) | undefined;
+  const cards: string[] = [];
+  f.config.handoffInlineLimit = 4;
+  Object.assign(f.channel, {
+    async sendDocument(message: ReturnType<typeof incoming>) {
+      if (message.route.thread === 'parent')
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+    },
+    async sendManagement(message: ReturnType<typeof incoming>) {
+      cards.push(message.route.thread ?? '');
+    },
+  });
+  try {
+    const parent = f.store.create(incoming('', 'alice', 'parent').route, 'codex', f.dir);
+    const child = f.store.create(incoming('', 'alice', 'child').route, 'codex', f.dir);
+    child.parentSessionId = parent.id;
+    f.store.save(child);
+    f.store.event(child.id, 'response', '这是超过内联限制的公开结论，供交接。');
+    f.manager.closeSession(child.id);
+    await wait(() => !!release);
+    f.store.create(child.route, 'codex', f.dir);
+    release!();
     await wait(
       () =>
         f.store.reports
           .list(child.id)[0]
-          ?.notifications?.some((n) => n.role === 'parent' && n.state === 'skipped') === true,
+          ?.notifications?.some(
+            (n) => n.role === 'parent' && n.state !== 'sending' && n.state !== 'pending',
+          ) === true,
     );
-    assert.deepEqual(
-      sent.map((m) => m.route.thread),
-      ['child'],
-    );
-    assert.equal(f.agent.inputs.length, 0);
+    assert.deepEqual(cards, ['child']);
   } finally {
-    finish?.();
+    release?.();
     await f.cleanup();
   }
 });

@@ -126,6 +126,8 @@ test('nested group reporting wakes only the direct parent; root sees subtree met
       completionEvidence: '本分支目标验收',
       remainingWork: [],
     });
+    assert.equal(f.store.topicUpdates().length, 0);
+    await f.manager.receive({ ...incoming('/tab report send'), route: b.route });
     await until(() => f.store.topicUpdates()[0]?.state === 'done');
     await f.manager.idle();
     assert.equal(f.store.topicUpdates()[0]!.parentId, a.id);

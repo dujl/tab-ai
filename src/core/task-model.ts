@@ -79,6 +79,12 @@ export interface TaskJob {
   state: 'pending' | 'running' | 'done' | 'interrupted' | 'cancelled';
   at: number;
   inputReports?: { taskId: string; reportId: string; version: number; taskRevision: number }[];
+  parentReport?: {
+    sessionId: string;
+    kind: 'report' | 'progress';
+    version: number;
+    evidenceEventId: number;
+  };
 }
 export interface TaskBoard {
   current: TaskRecord;

@@ -175,7 +175,7 @@ const HELP = `tab-ai 管理命令（不会发送给 agent）：
 /tab workspace [目录] — 查看或切换当前主会话工作目录（保留旧历史）
 /tab instructions — 查看当前会话的附加指令
 /tab topics [status|resume] — 查看关联话题与交付摘要
-/tab topic-report [摘要|send|final 最终摘要] — 查看进度、明确汇报或确认话题整体完成
+/tab report send [摘要|final 最终摘要] — 明确向父会话回传当前报告或指定摘要
 /tab begin — 开始卡片中等待初始化的首个任务
 /tab status — 当前会话与等待项
 /tab main — 查询本聊天中你的主会话管理 ID 和原生 Agent ID
@@ -307,8 +307,8 @@ export class Manager {
         capacity: () => !this.closing && this.active.size < this.config.maxConcurrentRuns,
         refresh: (id) => this.controls?.refresh(id),
         inlineLimit: () => this.config.handoffInlineLimit ?? 50,
-        notify: (report, recipient, role, signal) =>
-          this.sendReportNotification(report, recipient, role, signal),
+        notify: (report, recipient, role, signal, assertCurrent) =>
+          this.sendReportNotification(report, recipient, role, signal, assertCurrent),
       },
       reportWriter,
     );
@@ -1899,12 +1899,14 @@ export class Manager {
           Date.now() - current.pendingAttachmentRequest.at < 86400_000
             ? current.pendingAttachmentRequest.text
             : undefined;
+        const canInspect = !!current && isTopicCoordinator(current);
+        const canReport = !!currentTask?.parentId || (canInspect && !!sessionParentId(current!));
         const input = {
-          ...(current && isTopicCoordinator(current)
+          ...(canInspect || canReport
             ? {
                 topicContext: {
-                  canInspect: true as const,
-                  ...(sessionParentId(current) ? { canReport: true as const } : {}),
+                  ...(canInspect ? { canInspect: true as const } : {}),
+                  ...(canReport ? { canReport: true as const } : {}),
                 },
               }
             : {}),
@@ -1992,13 +1994,17 @@ export class Manager {
             workspaceSwitch = decision.workspace!;
           }
           if (decision.action === 'report_to_main') {
-            if (
-              current?.id !== classifiedSessionId ||
-              !current ||
-              !sessionParentId(current) ||
-              !isTopicCoordinator(current)
-            )
-              throw new Error('汇报所属话题已变化，请在原子话题重新请求');
+            if (!current || current.id !== classifiedSessionId)
+              throw new Error('汇报所属会话已变化，请在原子会话重新请求');
+            if (this.tasks.forSession(current.id)?.parentId)
+              return this.sendManagement(
+                message,
+                this.sendParentReport(current),
+                current.id,
+                'report',
+              );
+            if (!sessionParentId(current) || !isTopicCoordinator(current))
+              throw new Error('当前会话没有可回传的父会话');
             message = { ...message, topicReportRequested: true };
           }
           if (decision.action === 'new_task')
@@ -2883,7 +2889,7 @@ export class Manager {
       )
         await this.send(
           message,
-          '本轮未提交话题报告，尚未回传主会话。可用 /tab topic-report 查看已有进度，或 /tab topic-report <摘要> 明确汇报。',
+          '本轮未提交报告，尚未回传父会话。可用 /tab report 查看已有报告，或 /tab report send <摘要> 明确汇报。',
           session.id,
         );
       if (!chunks.length && !hasAsyncQuestion) await this.send(message, response, session.id);
@@ -2979,6 +2985,7 @@ export class Manager {
     recipient: Session,
     role: ReportNotification['role'],
     signal: AbortSignal,
+    assertCurrent: () => void,
   ): Promise<boolean> {
     signal.throwIfAborted();
     const source = this.store.get(report.sessionId),
@@ -3001,26 +3008,33 @@ export class Manager {
         ],
         false,
       );
-    view.title =
-      report.trigger === 'progress'
-        ? '子任务阶段总结'
-        : role === 'parent'
-          ? '子任务交接摘要'
-          : '结束报告已生成';
+    view.title = role === 'parent' ? '子任务交接摘要' : '结束报告已生成';
     view.tone = report.outcome === 'completed' ? 'green' : 'orange';
     delete view.information;
     const presentation = reportPresentation(report, source, this.config.handoffInlineLimit ?? 50);
+    const assertDelivery = () => {
+      signal.throwIfAborted();
+      assertCurrent();
+      if (!this.authorized(message)) throw Error('报告投递期间授权已变化');
+    };
+    assertDelivery();
     if (presentation.document && channel.sendDocument) {
       await deliveryDeadline(
-        channel.sendDocument(message, this.reports.document(recipient.id, report.id), signal),
+        channel.sendDocument(
+          message,
+          this.reports.document(recipient.id, report.id),
+          signal,
+          assertDelivery,
+        ),
         Math.min(15_000, this.config.turnTimeoutMs),
         signal,
       );
+      assertDelivery();
     }
     await deliveryDeadline(
       channel.sendManagement
-        ? channel.sendManagement(message, view)
-        : channel.send(message, managementText(view)),
+        ? channel.sendManagement(message, view, signal, assertDelivery)
+        : channel.send(message, managementText(view), signal),
       Math.min(15_000, this.config.turnTimeoutMs),
       signal,
     );
@@ -4130,6 +4144,7 @@ export class Manager {
     }
     session.status = 'closed';
     this.save(session);
+    this.reports.cancelPendingParentReports(id);
     this.cancelAsyncQuestions(id);
     this.trackInteraction(
       (async () => {
@@ -4470,6 +4485,50 @@ export class Manager {
     }
     return this.store.get(created.id)!;
   }
+  private sendParentReport(session: Session, summary?: string): string {
+    if (this.active.has(session.id)) throw Error('请等待当前轮结束后回传报告。');
+    if (summary === 'final') throw Error('用法：/tab report send final <最终摘要>');
+    const final = summary?.startsWith('final ');
+    const task = this.tasks.forSession(session.id);
+    if (task) {
+      if (!task.parentId) throw Error('当前任务没有可回传的父任务');
+      if (final)
+        this.tasks.report(session.id, {
+          summary: summary!.slice(6).trim(),
+          artifacts: [],
+          checks: ['用户明确提交最终成果，待父任务验收'],
+          issues: [],
+        });
+      if (summary && !final) this.tasks.progress(session.id, summary, true);
+      else this.tasks.sendReport(session.id);
+      return '已登记回传，等待父任务处理。阶段汇报不结项，最终成果仍须验收。';
+    }
+    if (!sessionParentId(session) || !isTopicCoordinator(session))
+      throw Error('当前会话没有可回传的父会话');
+    const saved = [session.topicProgress, session.topicReport]
+      .filter((r) => r !== undefined)
+      .sort((a, b) => b.at - a.at)[0];
+    if (!summary && !saved) throw Error('尚无已保存的报告，可使用 /tab report send <摘要>');
+    const report = final
+      ? {
+          kind: 'final',
+          summary: summary!.slice(6).trim(),
+          completionEvidence: '用户明确确认整个目标已完成并提交最终摘要；未表示框架已独立验收。',
+          remainingWork: [],
+          artifacts: [],
+          issues: [],
+        }
+      : summary
+        ? { kind: 'progress', summary, artifacts: [], issues: [] }
+        : session.topicCompleted && saved!.result.kind === 'final'
+          ? saved!.result
+          : { ...saved!.result, kind: 'progress', completionEvidence: '' };
+    if (this.topics.publish(session, report, true) === 'duplicate')
+      return '这份报告已经登记回传，不重复发送。';
+    return report.kind === 'final'
+      ? '已登记最终交付，等待父会话空闲后回传。'
+      : '已登记阶段汇报，等待父会话空闲后回传。';
+  }
   private async command(message: Incoming, current?: Session): Promise<void> {
     const [, rawAction = 'help', ...args] = message.text.trim().split(/\s+/);
     const action =
@@ -4526,69 +4585,10 @@ export class Manager {
           : '没有未处理或中断的收件记录。',
       );
     }
-    if (action === 'topics' || action === 'topic-report') {
-      if (current?.taskId) {
-        if (action === 'topics') return reply(this.tasks.describeBranch(current.id));
-        if (this.active.has(current.id)) throw Error('请等待当前轮结束后提交报告。');
-        const summary = /^\/tab\s+topic-report\s+([\s\S]+)$/.exec(message.text)?.[1]?.trim();
-        if (!summary)
-          return reply(
-            '阶段进度默认保留本任务。/tab topic-report <阶段摘要> 可按本次要求汇报父任务；整个目标完成后使用 /tab topic-report final <最终摘要>，仍须父任务验收。',
-          );
-        if (summary.startsWith('final '))
-          this.tasks.report(current.id, {
-            summary: summary.slice(6).trim(),
-            artifacts: [],
-            checks: ['用户明确提交最终成果，待父任务验收'],
-            issues: [],
-          });
-        else this.tasks.progress(current.id, summary, true);
-        return reply('已保存报告；阶段汇报不会结项，最终成果仍需父任务验收。');
-      }
-      if (message.route.platform !== 'lark' || message.direct === true || current?.taskId)
+    if (action === 'topics') {
+      if (current?.taskId) return reply(this.tasks.describeBranch(current.id));
+      if (message.route.platform !== 'lark' || message.direct === true)
         throw new Error('话题总控用于飞书群的普通会话，不代替任务树');
-      if (action === 'topic-report') {
-        if (!current || !sessionParentId(current))
-          throw new Error('请在已关联总控的子话题提交摘要');
-        if (this.active.has(current.id))
-          throw new Error('请等待当前轮结束后提交，或由话题 Agent 调用 topic_report');
-        const summary = /^\/tab\s+topic-report\s+([\s\S]+)$/.exec(message.text)?.[1]?.trim();
-        const saved = [current.topicProgress, current.topicReport]
-          .filter((r): r is NonNullable<typeof r> => !!r)
-          .sort((a, b) => b.at - a.at)[0];
-        if (!summary)
-          return reply(
-            `本话题阶段进度不会自动回传。${saved ? `\n最近摘要：${saved.result.summary}\n${saved.result.remainingWork?.length ? `待完成：${saved.result.remainingWork.join('；')}` : ''}` : '\n尚无已保存的报告。'}\n可发送 /tab topic-report <摘要> 明确汇报，或直接说“向主会话汇报当前进度”。整个话题完成后也可用 /tab topic-report final <最终摘要> 明确确认最终交付。`,
-            saved
-              ? [{ label: '汇报当前进度', command: '/tab topic-report send', mutation: true }]
-              : [],
-          );
-        if (summary === 'send' && !saved) throw new Error('尚无已保存的报告，请先整理摘要');
-        if (summary === 'final')
-          throw new Error('用法：/tab topic-report final <最终摘要>；仅在整个话题已完成时使用');
-        const report = summary.startsWith('final ')
-          ? {
-              kind: 'final',
-              summary: summary.slice(6).trim(),
-              completionEvidence:
-                '用户明确确认整个话题已完成并提交最终摘要；未表示框架已独立验收。',
-              remainingWork: [],
-              artifacts: [],
-              issues: [],
-            }
-          : summary === 'send'
-            ? current.topicCompleted && saved!.result.kind === 'final'
-              ? saved!.result
-              : { ...saved!.result, kind: 'progress', completionEvidence: '' }
-            : { kind: 'progress', summary, artifacts: [], issues: [] };
-        this.topics.publish(current, report, true);
-        return reply(
-          report.kind === 'final'
-            ? '已按你的要求登记已有最终交付，等待主会话空闲后回传。'
-            : '已按你的要求登记阶段汇报，等待主会话空闲后回传；话题不会因此标记为完成。',
-          [],
-        );
-      }
       const option = args[0] ?? 'status';
       if (args.length > 1 || !['status', 'resume'].includes(option))
         throw new Error('用法：/tab topics [status|resume]；主会话与话题默认关联，无需开关');
@@ -5662,6 +5662,12 @@ export class Manager {
       return reply('已提交回答。');
     }
     if (action === 'report') {
+      if (args[0] === 'send') {
+        const summary = /^\/tab\s+report\s+send\s+([\s\S]+)$/
+          .exec(message.text.trim())?.[1]
+          ?.trim();
+        return reply(this.sendParentReport(current, summary));
+      }
       if (args.length === 2 && args[1] === 'document') {
         const document = this.reports.document(current.id, args[0]!),
           channel = this.channels.get(message.route.account);

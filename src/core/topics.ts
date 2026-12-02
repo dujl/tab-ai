@@ -165,7 +165,7 @@ export class Topics {
       ids = new Set([parent.id, ...children.map((c) => c.id)]),
       jobs = this.store.topicUpdates().filter((j) => ids.has(j.parentId));
     const header = isTopicMain(parent) ? '当前主会话' : '当前会话';
-    return `${header}及关联子会话合计 ${children.length + 1} 个 session（1 个${isTopicMain(parent) ? '主会话' : '当前会话'} + ${children.length} 个子会话）。\n本群关联子话题共 ${children.length} 个（未关闭 ${children.filter((c) => c.status !== 'closed').length}，已关闭 ${children.filter((c) => c.status === 'closed').length}）；直接子会话 ${this.children(parent).length} 个，其余为更深层后代。这是本会话分支的只读总控视图，无需 Manager 权限。\n层级按创建来源自动关联，无需开关。${parent.topicReportsPaused ? '\n你已停止本会话，后续摘要等待继续处理。' : ''}\n${isTopicMain(parent) ? '主会话' : '当前会话'}：${parent.title ?? '主会话'} · ${parent.id}\n${isTopicMain(parent) ? '主会话' : '当前会话'}状态：${parent.status}\n各层使用独立 session；阶段总结与经验供父会话下一轮读取；仅整体最终交付或用户明确要求汇报时自动启动直接父会话汇报轮，不越级结项。只有 group mode 控制用户输入是否需要 @。\n\n${descendants.map(({ session: c, depth }) => `${'  '.repeat(depth - 1)}${depth > 1 ? '↳ ' : ''}${c.title ?? '待命话题'} · ${c.id.slice(0, 8)}\n父会话：${sessionParentId(c)} · 第 ${depth} 层\n目标：${this.objective(c)}\n会话：${c.status} · 交付：${topicDeliveryState(c)}${c.topicReport ? ` · 汇报第 ${c.topicReport.revision} 版` : ''}${c.topicReport ? `\n${c.topicReport.reason === 'completed' ? '整体完成报告' : c.topicReport.reason === 'requested' ? '用户要求的阶段汇报' : '历史报告（未确认整体完成）'}：${c.topicReport.result.summary}` : '\n尚未提交可回传的摘要或最终总结。'}`).join('\n\n') || '尚无关联话题。新话题会自动登记，已有原生上下文不会被重建或复制。'}\n\n待回传 ${jobs.filter((j) => j.state === 'pending').length}；结果未确认 ${jobs.filter((j) => j.state === 'interrupted').length}。未确认轮次不会自动重跑，可在这里查看原始交付摘要。`;
+    return `${header}及关联子会话合计 ${children.length + 1} 个 session（1 个${isTopicMain(parent) ? '主会话' : '当前会话'} + ${children.length} 个子会话）。\n本群关联子话题共 ${children.length} 个（未关闭 ${children.filter((c) => c.status !== 'closed').length}，已关闭 ${children.filter((c) => c.status === 'closed').length}）；直接子会话 ${this.children(parent).length} 个，其余为更深层后代。这是本会话分支的只读总控视图，无需 Manager 权限。\n层级按创建来源自动关联，无需开关。${parent.topicReportsPaused ? '\n你已停止本会话，后续摘要等待继续处理。' : ''}\n${isTopicMain(parent) ? '主会话' : '当前会话'}：${parent.title ?? '主会话'} · ${parent.id}\n${isTopicMain(parent) ? '主会话' : '当前会话'}状态：${parent.status}\n各层使用独立 session；阶段总结与经验供父会话下一轮读取；只有用户明确要求回传才启动直接父会话的汇报轮。关闭子会话只发送结束交接，不启动父 Agent、不越级结项。只有 group mode 控制用户输入是否需要 @。\n\n${descendants.map(({ session: c, depth }) => `${'  '.repeat(depth - 1)}${depth > 1 ? '↳ ' : ''}${c.title ?? '待命话题'} · ${c.id.slice(0, 8)}\n父会话：${sessionParentId(c)} · 第 ${depth} 层\n目标：${this.objective(c)}\n会话：${c.status} · 交付：${topicDeliveryState(c)}${c.topicReport ? ` · 汇报第 ${c.topicReport.revision} 版` : ''}${c.topicReport ? `\n${c.topicReport.reason === 'completed' ? '整体完成报告' : c.topicReport.reason === 'requested' ? '用户要求的阶段汇报' : '历史报告（未确认整体完成）'}：${c.topicReport.result.summary}` : '\n尚未提交可回传的摘要或最终总结。'}`).join('\n\n') || '尚无关联话题。新话题会自动登记，已有原生上下文不会被重建或复制。'}\n\n待回传 ${jobs.filter((j) => j.state === 'pending').length}；结果未确认 ${jobs.filter((j) => j.state === 'interrupted').length}。未确认轮次不会自动重跑，可在这里查看原始交付摘要。`;
   }
   canReport(child: Session): Session {
     this.check(child);
@@ -206,7 +206,7 @@ export class Topics {
                 kind: report.kind,
                 delivery:
                   report.kind === 'final'
-                    ? '本轮成功结束后回传最终交付'
+                    ? '本轮成功结束后保存最终交付；只有用户明确要求才主动回传'
                     : '本轮成功结束后保存为阶段进度；仅本轮有用户明确汇报请求才回传主会话',
               };
             }),
@@ -226,7 +226,11 @@ export class Topics {
       this.store.saveTopicUpdate(job);
     }
   }
-  publish(child: Session, raw: unknown, requested = false): 'progress' | 'queued' | 'duplicate' {
+  publish(
+    child: Session,
+    raw: unknown,
+    requested = false,
+  ): 'progress' | 'saved' | 'queued' | 'duplicate' {
     const current = this.store.get(child.id);
     if (!current) throw new Error('话题已不存在');
     const parent = this.canReport(current),
@@ -238,7 +242,7 @@ export class Topics {
         return 'duplicate';
       current.topicProgress = {
         revision: (current.topicProgress?.revision ?? 0) + 1,
-        at: Date.now(),
+        at: Math.max(Date.now(), (current.topicProgress?.at ?? 0) + 1),
         result,
       };
       current.topicCompleted = false;
@@ -266,37 +270,33 @@ export class Topics {
       }
       return 'progress';
     }
+    const previous = current.topicReport;
+    const sameReport =
+      previous?.reason === reason && JSON.stringify(previous.result) === JSON.stringify(result);
     const previousJob =
-      current.topicReport &&
+      sameReport &&
       this.store
         .topicUpdates()
-        .find((j) => j.childId === child.id && j.revision === current.topicReport!.revision);
+        .find((j) => j.childId === child.id && j.revision === previous.revision);
     if (
-      !requested &&
-      current.topicReport?.reason === reason &&
-      JSON.stringify(current.topicReport.result) === JSON.stringify(result) &&
-      previousJob?.state !== 'cancelled'
+      sameReport &&
+      (!requested ||
+        (previousJob &&
+          (previousJob.requested || previousJob.reason === 'requested') &&
+          previousJob.state !== 'cancelled'))
     ) {
-      current.topicCompleted = true;
-      this.store.save(current);
-      child.topicCompleted = true;
+      if (result.kind === 'final' && !current.topicCompleted) {
+        current.topicCompleted = true;
+        child.topicCompleted = true;
+        this.store.save(current);
+      }
       return 'duplicate';
     }
     const report: NonNullable<Session['topicReport']> = {
-      revision: (current.topicReport?.revision ?? 0) + 1,
-      at: Date.now(),
+      revision: sameReport && !previousJob ? previous.revision : (previous?.revision ?? 0) + 1,
+      at: Math.max(Date.now(), (current.topicProgress?.at ?? 0) + 1, (previous?.at ?? 0) + 1),
       result,
       reason,
-    };
-    const job: TopicUpdate = {
-      id: randomUUID(),
-      parentId: parent.id,
-      childId: child.id,
-      revision: report.revision,
-      report: result,
-      reason,
-      state: 'pending',
-      at: report.at,
     };
     let summaryEventId = 0;
     this.store.atomic(() => {
@@ -315,19 +315,40 @@ export class Topics {
       child.topicProgress = current.topicProgress;
       child.parentSessionId = current.parentSessionId;
       child.topicParentId = current.topicParentId;
-      this.store.saveTopicUpdate(job);
-      const event = this.store.event(
-        parent.id,
-        'topic_report',
-        JSON.stringify({
+      if (!sameReport)
+        summaryEventId = this.store.event(
+          child.id,
+          'topic_report_saved',
+          JSON.stringify({ revision: report.revision }),
+        ).id;
+      if (requested) {
+        const job: TopicUpdate = {
+          id: randomUUID(),
+          parentId: parent.id,
           childId: child.id,
-          title: current.title,
           revision: report.revision,
+          report: result,
           reason,
-          result,
-        }),
-      );
-      summaryEventId = event.id;
+          requested: true,
+          evidenceEventId: this.store.relayEvidenceId(child.id),
+          state: 'pending',
+          at: report.at,
+        };
+        this.store.saveTopicUpdate(job);
+      }
+      if (requested)
+        this.store.event(
+          parent.id,
+          'topic_report',
+          JSON.stringify({
+            childId: child.id,
+            title: current.title,
+            revision: report.revision,
+            reason,
+            result,
+          }),
+        );
+      summaryEventId ||= this.store.lastEventId(child.id);
     });
     this.host.summary?.(
       current,
@@ -335,8 +356,8 @@ export class Topics {
       `topic-report:${current.id}:${report.revision}`,
       summaryEventId,
     );
-    this.kick();
-    return 'queued';
+    if (requested) this.kick();
+    return requested ? 'queued' : 'saved';
   }
   pause(id: string): void {
     const s = this.store.get(id);
@@ -374,6 +395,7 @@ export class Topics {
       const p = this.store.get(job.parentId),
         c = this.store.get(job.childId);
       if (
+        !job.requested ||
         !job.reason ||
         (job.reason === 'completed' && (!c?.topicCompleted || job.report.kind !== 'final'))
       ) {
@@ -399,6 +421,7 @@ export class Topics {
         !this.host.authorized(p) ||
         this.host.active(p.id) ||
         this.host.active(c.id) ||
+        ['closed', 'detached'].includes(c.status) ||
         p.status !== 'idle' ||
         p.operation ||
         p.pendingInitialTask !== undefined ||
@@ -407,7 +430,10 @@ export class Topics {
       )
         continue;
       // Superseded reports remain auditable but are not replayed as fresh work.
-      if (c.topicReport?.revision !== job.revision) {
+      if (
+        c.topicReport?.revision !== job.revision ||
+        (job.reason === 'requested' && c.topicProgress?.at !== job.at)
+      ) {
         job.state = 'cancelled';
         this.store.saveTopicUpdate(job);
         continue;

@@ -146,12 +146,17 @@ test('IM and Web drive the same native sessions through nested mixed-Agent tasks
     await f.manager.idle();
     assert.notEqual(f.store.taskRecord(grand.taskId)!.state, 'completed');
     assert.equal(f.store.taskRecord(grand.taskId)!.revision, 0);
-    await post(`/sessions/${grand.sessionId}/messages`, { text: 'REPORT-FINAL' });
-    await waitForCompletion(grand.taskId);
-    await f.manager.idle();
-    await post(`/sessions/${child.sessionId}/messages`, { text: 'REPORT-FINAL' });
-    await waitForCompletion(child.taskId);
-    await f.manager.idle();
+    for (const node of [grand, child]) {
+      await post(`/sessions/${node.sessionId}/messages`, { text: 'REPORT-FINAL' });
+      await until(() => f.store.taskRecord(node.taskId)?.state === 'review');
+      await f.manager.idle();
+      await f.manager.receive({
+        ...incoming('/tab report send'),
+        route: f.store.get(node.sessionId)!.route,
+      });
+      await waitForCompletion(node.taskId);
+      await f.manager.idle();
+    }
     await f.manager.receive({
       ...mainMessage,
       id: crypto.randomUUID(),

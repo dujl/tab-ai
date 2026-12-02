@@ -99,6 +99,44 @@ test('Feishu retries the same UUID and payload in the original topic, without ex
   }
 });
 
+test('a close report card is not retried after its delivery binding changes', async () => {
+  const f = fixture();
+  const lark = new LarkChannel(f.config.channels[0] as any, () => 'fixture');
+  let current = true,
+    attempts = 0;
+  Object.assign(lark, {
+    client: {
+      im: {
+        message: {
+          async reply() {
+            if (++attempts === 1) {
+              current = false;
+              return { code: 99991400 };
+            }
+            return { code: 0, data: { message_id: 'unexpected_retry' } };
+          },
+        },
+      },
+    },
+  });
+  try {
+    await assert.rejects(
+      lark.sendManagement(
+        incoming('', 'alice', 'om_original'),
+        managementView('report-ready', '关闭报告'),
+        undefined,
+        () => {
+          if (!current) throw Error('binding changed before retry');
+        },
+      ),
+    );
+    assert.equal(attempts, 1);
+  } finally {
+    await lark.stop();
+    await f.cleanup();
+  }
+});
+
 test('failed compact confirmation falls back to original-topic text with commands, sanitized audit, and no native execution', async () => {
   const f = fixture(),
     lark = new LarkChannel(f.config.channels[0] as any, () => 'fixture'),

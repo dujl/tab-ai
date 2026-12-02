@@ -224,6 +224,7 @@ test('a deferred parent is not woken by a child report before its first explicit
       checks: ['验证通过'],
       issues: [],
     });
+    f.manager.tasks.sendReport(child.sessionId!);
     await new Promise((r) => setTimeout(r, 40));
     assert.equal(f.agent.inputs.length, 0);
     assert.ok(f.store.taskJobs().some((j) => j.taskId === parent.taskId && j.state === 'pending'));
@@ -266,6 +267,8 @@ test('scheduled tasks support eight child levels and reject the ninth before pro
       checks: ['测试通过'],
       issues: [],
     });
+    assert.equal(f.store.taskJobs().length, 0);
+    f.manager.tasks.sendReport(last.sessionId!);
     assert.equal(f.store.taskJobs()[0]!.taskId, leaf.parentId);
     assert.equal(f.store.taskJobs().length, 1);
     assert.equal(f.agent.inputs.length, 0);

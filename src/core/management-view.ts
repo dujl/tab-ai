@@ -21,7 +21,6 @@ const titles: Record<string, string> = {
   todos: 'Agent 待办',
   approval: '执行与审批',
   topics: '关联话题与成果',
-  'topic-report': '话题进度与汇报',
   reset: '重置会话',
   compact: '会话压缩',
   loops: '持续任务管理',

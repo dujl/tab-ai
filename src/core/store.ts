@@ -341,10 +341,23 @@ export class Store {
       .all()
       .map((r) => JSON.parse(String(r.data)) as TaskJob);
   }
-  enqueueTask(taskId: string, key: string, text: string): TaskJob {
+  enqueueTask(
+    taskId: string,
+    key: string,
+    text: string,
+    parentReport?: TaskJob['parentReport'],
+  ): TaskJob {
     const existing = this.db.prepare('SELECT data FROM task_jobs WHERE job_key=?').get(key);
     if (existing) return JSON.parse(String(existing.data)) as TaskJob;
-    const job: TaskJob = { id: randomUUID(), taskId, key, text, state: 'pending', at: Date.now() };
+    const job: TaskJob = {
+      id: randomUUID(),
+      taskId,
+      key,
+      text,
+      state: 'pending',
+      at: Date.now(),
+      ...(parentReport ? { parentReport } : {}),
+    };
     this.db
       .prepare('INSERT INTO task_jobs VALUES (?,?,?,?,?,?)')
       .run(job.id, taskId, key, job.state, JSON.stringify(job), job.at);
@@ -755,15 +768,16 @@ export class Store {
       this.db.prepare('SELECT max(id) AS n FROM events WHERE session_id=?').get(id)?.n ?? 0,
     );
   }
-  relayEvidenceId(id: string): number {
+  relayEvidenceId(id: string, endEventId = Number.MAX_SAFE_INTEGER): number {
     return Number(
       this.db
         .prepare(
-          `SELECT coalesce(max(id),0) n FROM events WHERE session_id=?
+          `SELECT coalesce(max(id),0) n FROM events WHERE session_id=? AND id<=?
       AND type IN ('user','response','assistant','tool','agent_input','context_reset',
-      'topic_progress','task_progress','handoff_received','session_reopened')`,
+      'topic_progress','task_progress','topic_report_saved','task_result_saved',
+      'handoff_received','session_reopened')`,
         )
-        .get(id)?.n,
+        .get(id, endEventId)?.n,
     );
   }
   reportCutoff(id: string, after: number): number {

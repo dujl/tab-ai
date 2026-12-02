@@ -418,9 +418,15 @@ export interface Channel {
     message: Incoming,
     document: { filename: string; content: string },
     signal?: AbortSignal,
+    assertCurrent?: () => void,
   ): Promise<void>;
   checkGroupPermission?(chatId: string): Promise<GroupPermission>;
-  sendManagement?(message: Incoming, view: ManagementView, signal?: AbortSignal): Promise<void>;
+  sendManagement?(
+    message: Incoming,
+    view: ManagementView,
+    signal?: AbortSignal,
+    assertCurrent?: () => void,
+  ): Promise<void>;
   sendManagementFallback?(message: Incoming, text: string): Promise<void>;
   onManagementAction?(
     handler: ManagementHandler,
