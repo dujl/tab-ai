@@ -62,6 +62,10 @@ test('root/children auto scheduling keeps native sessions and task inputs indepe
   };
   try {
     const t = await root(f);
+    await until(() => f.manager.tasks.tree(t).filter((c) => c.state === 'review').length === 2);
+    await f.manager.idle();
+    const a = f.manager.tasks.tree(t).find((c) => c.title === 'A')!;
+    await f.manager.receive({ ...incoming('/tab report send'), route: a.route });
     await until(() => f.store.taskRecord(t.id)?.state === 'completed');
     await f.manager.idle();
     const tree = f.manager.tasks.tree(t);
@@ -82,6 +86,238 @@ test('root/children auto scheduling keeps native sessions and task inputs indepe
     );
     assert.equal(f.store.current(incoming('', 'alice', '').route)?.nativeId, 'old-main');
     assert.ok(tree.slice(1).every((t) => t.workspace === f.dir));
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('a child result stays local until the user explicitly sends it to the parent', async () => {
+  const f = fixture();
+  f.agent.handler = async (run) => {
+    if (f.manager.tasks.forSession(run.session.id)?.parentId)
+      f.manager.tasks.report(run.session.id, result('临时文件盘点'));
+  };
+  try {
+    const t = await root(f);
+    await until(() => f.store.taskRecord(t.id)?.state === 'waiting');
+    const c = await f.manager.tasks.createChild(t.sessionId!, child('inventory'));
+    await until(() => f.store.reports.task(c.id, 1)?.state === 'ready');
+    await f.manager.idle();
+    assert.equal(f.store.taskRecord(c.id)?.state, 'review');
+    assert.equal(f.store.taskJobs().filter((j) => j.taskId === t.id).length, 1);
+    assert.equal(f.agent.inputs.filter((r) => r.session.id === t.sessionId).length, 1);
+
+    await f.manager.receive({ ...incoming('/tab topic-report 旧命令'), route: c.route });
+    assert.equal(f.store.taskJobs().filter((j) => j.taskId === t.id).length, 1);
+    const send = async () => f.manager.receive({ ...incoming('/tab report send'), route: c.route });
+    await send();
+    await until(() =>
+      f.agent.inputs.some(
+        (r) => r.session.id === t.sessionId && r.text.startsWith('【tab-ai 子任务结果'),
+      ),
+    );
+    await f.manager.idle();
+    await send();
+    await f.manager.idle();
+    assert.equal(f.store.taskJobs().filter((j) => j.taskId === t.id).length, 2);
+    assert.equal(f.agent.inputs.filter((r) => r.session.id === t.sessionId).length, 2);
+
+    f.manager.closeSession(c.sessionId!);
+    await until(() => f.store.reports.list(c.sessionId!)[0]?.notifications?.length! > 0);
+    const notice = f.store.reports.list(c.sessionId!)[0]!.notifications!;
+    assert.deepEqual(
+      notice.map((n) => n.role),
+      ['source'],
+    );
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('an explicit natural-language request sends a saved report from a DingTalk virtual child', async () => {
+  const request = '把当前报告回传给父会话';
+  const f = fixture({
+    async classify(input) {
+      if (input.text === request) assert.equal(input.topicContext?.canReport, true);
+      return {
+        action: input.text === request ? 'report_to_main' : 'continue',
+        task: null,
+        agent: null,
+        workspace: null,
+        instructions: null,
+      };
+    },
+  });
+  f.config.channels = [
+    {
+      id: f.channel.id,
+      type: 'dingtalk',
+      allowedUsers: ['alice'],
+      clientIdEnv: 'ID',
+      clientSecretEnv: 'SECRET',
+    },
+  ];
+  f.agent.handler = async (run) => {
+    if (f.manager.tasks.forSession(run.session.id)?.parentId)
+      f.manager.tasks.progress(run.session.id, '盘点进行中');
+  };
+  try {
+    const source = f.store.create(
+      { ...incoming('', 'alice', '').route, platform: 'dingtalk' },
+      'codex',
+      f.dir,
+    );
+    const t = await f.manager.createTask({
+      sourceSessionId: source.id,
+      key: 'ding-report',
+      title: '主任务',
+      objective: '目标',
+      workspace: 'default',
+    });
+    await until(() => f.store.taskRecord(t.id)?.state === 'waiting');
+    const c = await f.manager.tasks.createChild(t.sessionId!, child('dingchild'));
+    await until(() => f.store.taskRecord(c.id)?.state === 'waiting');
+    await f.manager.idle();
+    assert.equal(
+      f.channel.sent.filter(
+        (s) => s.message.route.thread === t.route.thread && s.text.includes('盘点进行中'),
+      ).length,
+      0,
+    );
+    await f.manager.receive({ ...incoming(request), route: c.route, direct: true });
+    await until(() =>
+      f.agent.inputs.some(
+        (r) =>
+          r.session.id === t.sessionId && r.text.startsWith('【tab-ai 用户明确要求汇报阶段进度'),
+      ),
+    );
+    assert.equal(f.agent.inputs.filter((r) => r.session.id === c.sessionId).length, 1);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('a queued task progress report cannot outlive a newer progress, source rebinding, or cancellation', async () => {
+  for (const change of ['new progress', 'rebinding', 'cancellation']) {
+    const f = fixture();
+    let release: (() => void) | undefined;
+    f.agent.handler = async (run) => {
+      if (run.text.startsWith('hold parent'))
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+    };
+    try {
+      const t = await root(f);
+      await until(() => f.store.taskRecord(t.id)?.state === 'waiting');
+      const c = await f.manager.tasks.createChild(t.sessionId!, {
+        ...child('progress'),
+        start: false,
+      });
+      await f.manager.receive({ ...incoming('hold parent'), route: t.route });
+      await until(() => !!release);
+      const send = () =>
+        f.manager.receive({ ...incoming('/tab report send 旧进度'), route: c.route });
+      await send();
+      await send();
+      if (change === 'new progress') f.manager.tasks.progress(c.sessionId!, '新进度');
+      else if (change === 'rebinding') f.store.create(c.route, 'codex', f.dir);
+      else f.manager.tasks.cancel(c.id);
+      release!();
+      await f.manager.idle();
+      await until(() =>
+        f.store
+          .taskJobs()
+          .filter((j) => j.parentReport)
+          .every((j) => j.state !== 'pending'),
+      );
+      assert.deepEqual(
+        f.store
+          .taskJobs()
+          .filter((j) => j.parentReport)
+          .map((j) => j.state),
+        ['cancelled'],
+      );
+      assert.ok(
+        !f.agent.inputs.some((r) => r.text.startsWith('【tab-ai 用户明确要求汇报阶段进度')),
+      );
+    } finally {
+      release?.();
+      await f.cleanup();
+    }
+  }
+});
+
+test('explicitly resending an accepted child report cannot demote the completed parent', async () => {
+  const f = fixture();
+  f.agent.handler = async () => {};
+  try {
+    const t = await root(f);
+    await until(() => f.store.taskRecord(t.id)?.state === 'waiting');
+    const c = await f.manager.tasks.createChild(t.sessionId!, { ...child('accept'), start: false });
+    f.manager.tasks.report(c.sessionId!, result('子任务成果'));
+    f.manager.tasks.review(t.sessionId!, c.id, 1, true, '通过');
+    const previous = f.manager.tasks.report(t.sessionId!, result('父任务成果'));
+    await f.manager.receive({ ...incoming('/tab report send'), route: c.route });
+    await until(() => f.store.taskJobs().some((j) => j.parentReport && j.state === 'done'));
+    await f.manager.idle();
+    const current = f.store.taskRecord(t.id)!;
+    assert.equal(current.state, 'completed');
+    assert.equal(current.revision, previous.revision);
+    assert.deepEqual(current.result, previous.result);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('a cancelled final delivery can be requested again after the source binding is restored', async () => {
+  const f = fixture();
+  let release: (() => void) | undefined;
+  f.agent.handler = async (run) => {
+    if (run.text.startsWith('hold parent'))
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+  };
+  try {
+    const t = await root(f);
+    await until(() => f.store.taskRecord(t.id)?.state === 'waiting');
+    const c = await f.manager.tasks.createChild(t.sessionId!, { ...child('retry'), start: false });
+    f.manager.tasks.report(c.sessionId!, result('子任务成果'));
+    await f.manager.receive({ ...incoming('hold parent'), route: t.route });
+    await until(() => !!release);
+    const send = () => f.manager.receive({ ...incoming('/tab report send'), route: c.route });
+    await send();
+    f.store.create(c.route, 'codex', f.dir);
+    release!();
+    await until(() => f.store.taskJobs().some((j) => j.parentReport && j.state === 'cancelled'));
+    f.store.bind(f.store.get(c.sessionId!)!);
+    await send();
+    await until(() => f.store.taskJobs().some((j) => j.parentReport && j.state === 'done'));
+    assert.equal(f.agent.inputs.filter((r) => r.text.startsWith('【tab-ai 子任务结果')).length, 1);
+  } finally {
+    release?.();
+    await f.cleanup();
+  }
+});
+
+test('a sent progress report does not suppress a different final close report', async () => {
+  const f = fixture();
+  f.agent.handler = async () => {};
+  try {
+    const t = await root(f);
+    await until(() => f.store.taskRecord(t.id)?.state === 'waiting');
+    const c = await f.manager.tasks.createChild(t.sessionId!, { ...child('staged'), start: false });
+    f.manager.tasks.progress(c.sessionId!, '阶段进度');
+    f.manager.tasks.report(c.sessionId!, result('最终成果'));
+    await f.manager.receive({ ...incoming('/tab report send 阶段进度'), route: c.route });
+    await until(() => f.store.taskJobs().some((j) => j.parentReport && j.state === 'done'));
+    f.manager.closeSession(c.sessionId!);
+    await until(() => Boolean(f.store.reports.list(c.sessionId!)[0]?.notifications?.length));
+    assert.deepEqual(
+      f.store.reports.list(c.sessionId!)[0]!.notifications!.map((n) => n.role),
+      ['source', 'parent'],
+    );
   } finally {
     await f.cleanup();
   }
@@ -263,6 +499,9 @@ for (const kind of ['question', 'approval', 'idle', 'total'] as const)
 
       const c = f.manager.tasks.tree(t).find((task) => task.parentId === t.id)!;
       await f.manager.receive({ ...incoming('启动子任务开发'), route: c.route });
+      await until(() => f.store.taskRecord(c.id)?.state === 'review');
+      await f.manager.idle();
+      await f.manager.receive({ ...incoming('/tab report send'), route: c.route });
       await until(() =>
         f.agent.inputs.some(
           (run) => run.session.id === t.sessionId && run.text.includes('子任务成果'),
@@ -321,6 +560,9 @@ for (const kind of ['approval', 'idle', 'total'] as const)
       await f.manager.receive({ ...incoming('启动子任务'), route: c.route });
       await until(() => childRuns === 1);
       await f.manager.receive({ ...incoming('继续，先核对已有结果'), route: c.route });
+      await until(() => f.store.taskRecord(c.id)?.state === 'review');
+      await f.manager.idle();
+      await f.manager.receive({ ...incoming('/tab report send'), route: c.route });
       await until(() =>
         f.agent.inputs.some(
           (run) => run.session.id === t.sessionId && run.text.includes('超时后的子任务成果'),
@@ -787,6 +1029,14 @@ test('Lark group runs nested tasks in sibling topics, returns results to parents
     await f.manager.receive(group('/tab task 群聊设计任务', false));
     assert.equal(f.store.taskRecords().length, 0);
     await f.manager.receive(group('/tab task 群聊设计任务'));
+    for (const title of ['leaf', 'branch']) {
+      await until(() =>
+        f.store.taskRecords().some((t) => t.title === title && t.state === 'review'),
+      );
+      await f.manager.idle();
+      const task = f.store.taskRecords().find((t) => t.title === title)!;
+      await f.manager.receive({ ...group('/tab report send'), route: task.route });
+    }
     await until(() => f.store.taskRecords().some((t) => !t.parentId && t.state === 'completed'));
     await f.manager.idle();
     const tree = f.store.taskRecords(),

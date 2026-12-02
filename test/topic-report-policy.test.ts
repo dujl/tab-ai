@@ -119,9 +119,12 @@ test('final reports require explicit whole-topic evidence and an explicit empty 
       if (run.session.topicParentId) await tool(run, complete());
     };
     await f.manager.receive(msg('完成全部目标', 'om_a'));
-    await until(() => f.store.topicUpdates()[0]?.state === 'done');
+    await f.manager.idle();
     const c = f.store.current(msg('', 'om_a').route)!;
     assert.equal(c.topicCompleted, true);
+    assert.equal(f.store.topicUpdates().length, 0);
+    await f.manager.receive(msg('/tab report send', 'om_a'));
+    await until(() => f.store.topicUpdates()[0]?.state === 'done');
     assert.equal(c.topicReport!.reason, 'completed');
     assert.match(
       f.agent.inputs.find((r) => r.text.includes('话题交付摘要'))!.text,
@@ -147,11 +150,11 @@ test('explicit manual progress reporting is allowed without marking the topic co
     };
     await f.manager.receive(msg('研究', 'om_a'));
     await f.manager.idle();
-    await f.manager.receive(msg('/tab topic-report', 'om_a'));
+    await f.manager.receive(msg('/tab report', 'om_a'));
     assert.match(views.at(-1)!.text, /阶段一完成/);
     assert.equal(f.store.topicUpdates().length, 0);
     const before = f.agent.inputs.length;
-    await f.manager.receive(msg('/tab topic-report send', 'om_a'));
+    await f.manager.receive(msg('/tab report send', 'om_a'));
     await until(() => f.store.topicUpdates()[0]?.state === 'done');
     const c = f.store.current(msg('', 'om_a').route)!;
     assert.equal(c.topicCompleted, false);
@@ -229,7 +232,7 @@ test('natural reporting permission is current-turn only and bound to a linked to
   }
 });
 
-test('resuming work or saving progress cancels an unsent final report; closing alone never generates a report', async () => {
+test('resuming work or saving progress cancels an unsent final report; closing does not wake the parent', async () => {
   const f = setup();
   try {
     f.agent.handler = async (run) => {
@@ -241,6 +244,7 @@ test('resuming work or saving progress cancels an unsent final report; closing a
     f.manager.closeSession(p.id);
     await f.manager.receive(msg('完成话题', 'om_a'));
     await f.manager.idle();
+    await f.manager.receive(msg('/tab report send', 'om_a'));
     assert.equal(f.store.topicUpdates()[0]!.state, 'pending');
     f.agent.handler = async (run) => {
       if (run.session.topicParentId)
@@ -255,6 +259,92 @@ test('resuming work or saving progress cancels an unsent final report; closing a
     await delay();
     assert.equal(f.agent.inputs.filter((r) => r.session.id === p.id).length, 0);
     assert.equal(f.store.topicUpdates().length, 1);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('a newer local progress snapshot supersedes queued topic progress', async () => {
+  const f = setup();
+  try {
+    await f.manager.receive(msg('研究', 'om_a'));
+    await f.manager.idle();
+    const c = f.store.current(msg('', 'om_a').route)!,
+      p = f.store.current(msg('').route)!;
+    f.manager.closeSession(p.id);
+    await f.manager.receive(msg('/tab report send 旧进度', 'om_a'));
+    f.manager.topics.publish(c, { summary: '新进度' });
+    f.manager.openSession(p.id);
+    await until(() => f.store.topicUpdates()[0]?.state !== 'pending');
+    assert.equal(f.store.topicUpdates()[0]!.state, 'cancelled');
+    assert.ok(!f.agent.inputs.some((r) => r.session.id === p.id));
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('closing the source prevents a queued topic report from waking the parent while the close report is being generated', async () => {
+  const f = setup();
+  let release: (() => void) | undefined;
+  try {
+    await f.manager.receive(msg('研究', 'om_a'));
+    await f.manager.idle();
+    const c = f.store.current(msg('', 'om_a').route)!,
+      p = f.store.current(msg('').route)!;
+    f.manager.closeSession(p.id);
+    await until(() => f.store.reports.list(p.id)[0]?.state === 'ready');
+    await f.manager.receive(msg('/tab report send 当前进度', 'om_a'));
+    f.store.event(c.id, 'assistant', '最后的工作记录');
+    Object.assign(f.manager.reports, {
+      writer: {
+        async generate() {
+          await new Promise<void>((resolve) => {
+            release = resolve;
+          });
+          throw Error('use recorded fallback');
+        },
+      },
+    });
+    f.manager.closeSession(c.id);
+    await until(() => !!release);
+    f.manager.openSession(p.id);
+    await delay();
+    assert.ok(!f.agent.inputs.some((r) => r.session.id === p.id));
+    release!();
+    await until(() =>
+      f.store.reports
+        .list(c.id)
+        .some((r) => r.notifications?.some((n) => n.role === 'parent' && n.state === 'delivered')),
+    );
+    assert.equal(f.store.topicUpdates()[0]!.state, 'cancelled');
+  } finally {
+    release?.();
+    await f.cleanup();
+  }
+});
+
+test('a previously sent topic report does not hide a different close snapshot', async () => {
+  const f = setup();
+  try {
+    await f.manager.receive(msg('研究', 'om_a'));
+    await f.manager.idle();
+    const c = f.store.current(msg('', 'om_a').route)!,
+      p = f.store.current(msg('').route)!;
+    await f.manager.receive(msg('/tab report send 第一份摘要', 'om_a'));
+    await until(() => f.store.topicUpdates()[0]?.state === 'done');
+    f.manager.closeSession(p.id);
+    await f.manager.receive(msg('/tab report send 第二份摘要', 'om_a'));
+    f.manager.closeSession(c.id);
+    await until(() =>
+      f.store.reports
+        .list(c.id)
+        .some((r) => r.notifications?.some((n) => n.role === 'parent' && n.state === 'delivered')),
+    );
+    assert.deepEqual(
+      f.store.topicUpdates().map((j) => j.state),
+      ['done', 'cancelled'],
+    );
+    assert.equal(f.agent.inputs.filter((r) => r.session.id === p.id).length, 1);
   } finally {
     await f.cleanup();
   }
@@ -322,7 +412,7 @@ test('explicit user final delivery works with legacy native tools without resett
     child.nativeId = 'keep-old-native';
     f.store.save(child);
     const before = f.agent.inputs.length;
-    await f.manager.receive(msg('/tab topic-report final 整个话题目标已完成，验收通过', 'om_a'));
+    await f.manager.receive(msg('/tab report send final 整个话题目标已完成，验收通过', 'om_a'));
     await until(() => f.store.topicUpdates()[0]?.state === 'done');
     const fresh = f.store.get(child.id)!;
     assert.equal(fresh.nativeId, 'keep-old-native');
@@ -350,8 +440,10 @@ test('a final that was cancelled before delivery can be freshly completed again 
     };
     await f.manager.receive(msg('完成话题', 'om_a'));
     await f.manager.idle();
+    await f.manager.receive(msg('/tab report send', 'om_a'));
     await f.manager.receive(msg('补充要求也完成了', 'om_a'));
     await f.manager.idle();
+    await f.manager.receive(msg('/tab report send', 'om_a'));
     assert.deepEqual(
       f.store.topicUpdates().map((j) => j.state),
       ['cancelled', 'pending'],

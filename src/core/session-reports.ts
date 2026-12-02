@@ -13,6 +13,8 @@ import {
   type SessionReport,
   type ReportNotification,
 } from './report-model.js';
+const LOCAL_NOTICE = '未关闭会话，不自动回传已有报告。';
+
 export interface ReportWriter {
   generate(
     input: unknown,
@@ -71,6 +73,7 @@ export class SessionReports {
         recipient: Session,
         role: ReportNotification['role'],
         signal: AbortSignal,
+        assertCurrent: () => void,
       ): Promise<boolean>;
     },
     private writer?: ReportWriter,
@@ -173,10 +176,6 @@ export class SessionReports {
     report.state = 'ready';
     report.quality = 'recorded_facts';
     report.warning = '执行 Agent 提交的总结，尚未由本报告流程独立核验。';
-    if (this.host.notify) {
-      this.prepareNotifications(report, source);
-      report.notifications = report.notifications?.filter((n) => n.role === 'parent');
-    }
     this.store.atomic(() => {
       this.store.reports.save(report);
       this.deliver(report, source);
@@ -322,12 +321,12 @@ export class SessionReports {
         draft.remainingWork = ['报告就绪不表示目标完成；请根据交付与验收条件核对剩余工作。'];
       report.body = draft;
       report.state = 'ready';
-      if (
-        (report.trigger === 'close' || report.uses?.some((u) => u.kind === 'close')) &&
-        this.host.notify
-      )
-        this.prepareNotifications(report, session);
       this.store.atomic(() => {
+        if (
+          (report.trigger === 'close' || report.uses?.some((u) => u.kind === 'close')) &&
+          this.host.notify
+        )
+          this.prepareNotifications(report, session);
         this.store.reports.save(report);
         if (report.trigger !== 'agent_handoff' || report.uses?.some((u) => u.kind === 'close'))
           this.deliver(report, session);
@@ -348,30 +347,79 @@ export class SessionReports {
     )
       throw Error('只能发送已生成的会话结束报告通知');
     // Previously attempted notices keep their result; this never retries unknown sends.
-    if (report.notifications === undefined) {
-      this.prepareNotifications(report, this.store.get(report.sessionId)!);
-      this.deliver(report, this.store.get(report.sessionId)!);
-      this.store.reports.save(report);
+    if (!report.notifications?.some((n) => n.role === 'source')) {
+      const source = this.store.get(report.sessionId)!;
+      this.store.atomic(() => {
+        this.prepareNotifications(report, source);
+        this.deliver(report, source);
+        this.store.reports.save(report);
+      });
     }
     this.start();
     return report;
+  }
+  cancelPendingParentReports(sourceId: string): void {
+    // Closing replaces a queued Agent delivery with the close notice. Do not
+    // leave the old job runnable while the close report is being generated.
+    this.store.atomic(() => {
+      for (const job of this.store.taskJobs())
+        if (job.state === 'pending' && job.parentReport?.sessionId === sourceId)
+          this.store.saveTaskJob({ ...job, state: 'cancelled' });
+      for (const job of this.store.topicUpdates())
+        if (job.state === 'pending' && job.childId === sourceId)
+          this.store.saveTopicUpdate({ ...job, state: 'cancelled' });
+    });
+  }
+  private alreadyDispatched(report: SessionReport, source: Session, parent: Session) {
+    const evidence = this.store.relayEvidenceId(source.id, report.endEventId);
+    const final = report.trigger !== 'progress' && !!report.taskResult;
+    const dispatched = (job: { state: string }) =>
+      ['running', 'done', 'interrupted'].includes(job.state);
+    return (
+      this.store
+        .taskJobs()
+        .some(
+          (job) =>
+            dispatched(job) &&
+            job.taskId === parent.taskId &&
+            job.parentReport?.sessionId === source.id &&
+            job.parentReport.evidenceEventId === evidence &&
+            (final
+              ? job.parentReport.kind === 'report' &&
+                job.parentReport.version === report.taskRevision
+              : job.parentReport.kind === 'progress'),
+        ) ||
+      this.store
+        .topicUpdates()
+        .some(
+          (job) =>
+            dispatched(job) &&
+            job.parentId === parent.id &&
+            job.childId === source.id &&
+            job.evidenceEventId === evidence,
+        )
+    );
   }
   private prepareNotifications(report: SessionReport, source: Session) {
     const parentId = this.parentId(report, source);
     report.notifications = [...new Set([source.id, ...(parentId ? [parentId] : [])])].flatMap(
       (id) => {
         const target = this.store.get(id);
-        return target && sameSessionScope(source, target)
-          ? [
-              {
-                sessionId: id,
-                routeKey: target.routeKey,
-                role: id === source.id ? ('source' as const) : ('parent' as const),
-                state: 'pending' as const,
-                updatedAt: Date.now(),
-              },
-            ]
-          : [];
+        if (!target || !sameSessionScope(source, target)) return [];
+        const role = id === source.id ? 'source' : 'parent';
+        const previous = report.notifications?.find((n) => n.sessionId === id && n.role === role);
+        if (previous && (previous.state !== 'skipped' || previous.detail !== LOCAL_NOTICE))
+          return [previous];
+        if (role === 'parent' && this.alreadyDispatched(report, source, target)) return [];
+        return [
+          {
+            sessionId: id,
+            routeKey: target.routeKey,
+            role,
+            state: 'pending' as const,
+            updatedAt: Date.now(),
+          },
+        ];
       },
     );
   }
@@ -405,17 +453,26 @@ export class SessionReports {
   private async notify(report: SessionReport) {
     const notice = report.notifications?.find((n) => n.state === 'pending');
     if (!notice || !this.host.notify) return;
-    const source = this.store.get(report.sessionId),
-      recipient = this.store.get(notice.sessionId);
-    if (
-      !source ||
-      !recipient ||
-      recipient.route.platform === 'local' ||
-      recipient.routeKey !== notice.routeKey ||
-      !sameSessionScope(source, recipient) ||
-      this.store.current(recipient.route)?.id !== recipient.id ||
-      (notice.role === 'parent' && this.parentId(report, source) !== recipient.id)
-    ) {
+    if (report.trigger !== 'close' && !report.uses?.some((u) => u.kind === 'close')) {
+      this.updateNotification(report.id, notice, 'skipped', LOCAL_NOTICE);
+      return;
+    }
+    const currentRecipient = () => {
+      const source = this.store.get(report.sessionId),
+        target = this.store.get(notice.sessionId);
+      return source &&
+        target &&
+        target.route.platform !== 'local' &&
+        target.routeKey === notice.routeKey &&
+        sameSessionScope(source, target) &&
+        this.store.current(source.route)?.id === source.id &&
+        this.store.current(target.route)?.id === target.id &&
+        (notice.role !== 'parent' || this.parentId(report, source) === target.id)
+        ? target
+        : undefined;
+    };
+    const recipient = currentRecipient();
+    if (!recipient) {
       this.updateNotification(
         report.id,
         notice,
@@ -431,6 +488,9 @@ export class SessionReports {
         recipient,
         notice.role,
         this.shutdown.signal,
+        () => {
+          if (!currentRecipient()) throw Error('报告投递期间会话绑定已变化');
+        },
       );
       this.updateNotification(
         report.id,
@@ -446,7 +506,7 @@ export class SessionReports {
         '报告通知投递失败或结果未知；未自动重发。报告及执行历史保留。',
       );
     }
-    this.host.refresh(source.id);
+    this.host.refresh(report.sessionId);
   }
   private deliver(report: SessionReport, source: Session) {
     if (report.notified) return;
