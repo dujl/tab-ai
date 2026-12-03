@@ -64,6 +64,7 @@ export function executionControl(policy: ExecutionPolicy): 'native' | 'manual' |
 }
 type RuntimeSession = Pick<Session, 'agent'> & { executionPolicy?: ExecutionPolicy };
 export function executionNativePolicy(session: RuntimeSession): string | undefined {
+  if (session.agent === 'pi') return 'on-request';
   const preset = session.executionPolicy?.preset;
   if (!preset || preset === 'inherit') return undefined;
   if (session.agent === 'codex' || session.agent === 'traecli')
@@ -122,13 +123,18 @@ export function verifyAppServerExecution(
 export function executionPlan(session: RuntimeSession) {
   return {
     agent: session.agent,
-    preset: session.executionPolicy?.preset ?? 'inherit',
+    preset: session.agent === 'pi' ? 'ask' : (session.executionPolicy?.preset ?? 'inherit'),
     boundary: session.executionPolicy?.boundary ?? 'inherit',
     policy: executionNativePolicy(session),
     reviewer: executionReviewer(session),
     sandbox: executionSandbox(session),
     skipPermissions:
       ['claude', 'agy'].includes(session.agent) && session.executionPolicy?.preset === 'quiet',
-    framework: session.executionPolicy ? executionControl(session.executionPolicy) : undefined,
+    framework:
+      session.agent === 'pi'
+        ? 'manual'
+        : session.executionPolicy
+          ? executionControl(session.executionPolicy)
+          : undefined,
   };
 }

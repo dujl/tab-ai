@@ -12,6 +12,7 @@ import { startChannel, type ChannelState } from './channels/lifecycle.js';
 import { CodexAdapter } from './agents/codex.js';
 import { OpenCodeAdapter } from './agents/opencode.js';
 import { ClaudeAdapter } from './agents/claude.js';
+import { PiAdapter } from './agents/pi.js';
 import { NativeTopicRouter } from './agents/topic-router.js';
 import { createChannel } from './channels/factory.js';
 import { credentialResolver, SetupStorage } from './setup/storage.js';
@@ -69,14 +70,8 @@ export async function serve(config: Config, configFile?: string): Promise<() => 
     // Routing uses its own classifier; this never selects or overrides the requested work Agent.
     const routerAgent =
       config.topicRouterAgent ??
-      (config.defaultAgent === 'claude'
-        ? 'claude'
-        : config.defaultAgent === 'traecli'
-          ? 'traecli'
-          : config.defaultAgent === 'agy'
-            ? 'agy'
-            : 'codex');
-    const routerOptions = config.topicRouterModel ? { model: config.topicRouterModel } : {};
+      (config.defaultAgent === 'opencode' ? 'codex' : config.defaultAgent);
+    const routerOptions = { model: config.topicRouterModel, piRunAs: config.agents.pi.runAs };
     const reportWriter = new NativeTopicRouter(
       routerAgent,
       config.agents[routerAgent].command,
@@ -96,6 +91,7 @@ export async function serve(config: Config, configFile?: string): Promise<() => 
         codex: new CodexAdapter(config.agents.codex.command, keys),
         claude: new ClaudeAdapter(config.agents.claude.command, keys),
         opencode: new OpenCodeAdapter(config.agents.opencode.command, keys),
+        pi: new PiAdapter(config.agents.pi.command, keys, config.agents.pi.runAs),
       },
       channels,
       new NativeTopicRouter(routerAgent, config.agents[routerAgent].command, keys, routerOptions),

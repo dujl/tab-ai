@@ -11,7 +11,7 @@ node --version
 npm --version
 ```
 
-真正执行任务还需要准备所选原生 Agent：Codex/TRAE CLI/OpenCode 使用其可执行文件，Claude Code 使用 SDK 原生运行时或配置指定命令；登录、Provider、模型额度由原生 Agent 负责。应在运行 tab-ai 的同一系统账号下完成登录。安装 tab-ai 不会自动购买额度、注册模型账号或迁移其他 Agent 的凭证。TRAE CLI 的检查、登录与配置步骤见 [TRAE CLI 接入](traecli.md)。
+真正执行任务还需要准备所选原生 Agent：Codex/TRAE CLI/OpenCode/Pi 使用其可执行文件，Claude Code 使用 SDK 原生运行时或配置指定命令；登录、Provider、模型额度由原生 Agent 负责。应在运行 tab-ai 的同一系统账号下完成登录。安装 tab-ai 不会自动购买额度、注册模型账号或迁移其他 Agent 的凭证。TRAE CLI 的检查、登录与配置步骤见 [TRAE CLI 接入](traecli.md)，Pi 的说明见 [Pi 接入](pi.md)。
 
 当前自动化重点覆盖 macOS/Linux；Windows 没有同等级验收记录。远程服务器不需要桌面，网页可通过 SSH 转发访问。
 

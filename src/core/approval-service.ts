@@ -46,6 +46,7 @@ export class ApprovalService {
     session: Session,
     request: Interaction,
   ): { source: 'rule' | 'grant' | 'native-grant'; grantId?: string } | undefined {
+    if (session.agent === 'pi') return;
     if (!this.refreshPolicy(session, request)) return;
     if (
       approvalControlMode(session) === 'native' &&

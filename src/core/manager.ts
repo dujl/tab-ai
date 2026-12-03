@@ -100,6 +100,9 @@ import {
   errorMessage,
   routeKey,
   agentKind,
+  agentKinds,
+  agentNames,
+  AgentPreflightError,
 } from './types.js';
 import {
   interactionText,
@@ -133,6 +136,7 @@ import {
   attachmentReplyText,
 } from './session-attachments.js';
 import { ToolProgress, toolsText } from './tool-progress.js';
+import { sanitizeToolActivity } from './tool-privacy.js';
 import { inspectInteraction, interactionDetailsText } from './execution-records.js';
 import {
   executeManagementApi,
@@ -168,9 +172,9 @@ const HELP = `tab-ai 管理命令（不会发送给 agent）：
 /tab tasks — 查看本任务树或本聊天的主任务
 /tab task-to <任务短ID> 内容 — 定向补充要求
 /tab task-pause|task-resume|task-cancel [任务ID] — 暂停、继续或取消任务树
-/tab new [codex|claude|opencode|traecli|agy] [工作区别名] — 飞书新建独立话题与会话
-/tab topic [codex|claude|opencode|traecli|agy] [工作区别名] — 同 /tab new
-/tab init [codex|claude|opencode|traecli|agy] [工作区别名] — 首次初始化主会话，不执行任务
+/tab new [codex|claude|opencode|traecli|agy|pi] [工作区别名] — 飞书新建独立话题与会话
+/tab topic [codex|claude|opencode|traecli|agy|pi] [工作区别名] — 同 /tab new
+/tab init [codex|claude|opencode|traecli|agy|pi] [工作区别名] — 首次初始化主会话，不执行任务
 创建命令可追加 --instructions 附加指令（支持多行；首次任务开始后固定）
 /tab workspace [目录] — 查看或切换当前主会话工作目录（保留旧历史）
 /tab instructions — 查看当前会话的附加指令
@@ -652,21 +656,17 @@ export class Manager {
     );
   }
   agentCatalog() {
-    return (['codex', 'claude', 'opencode', 'traecli', 'agy'] as const).map((id) => ({
-      id,
-      name: {
-        codex: 'Codex',
-        claude: 'Claude Code',
-        opencode: 'OpenCode',
-        traecli: 'TRAE CLI',
-        agy: 'Antigravity CLI',
-      }[id],
-      default: id === this.config.defaultAgent,
-      canCompact: !!this.agents[id].compact,
-      canControlLoops: !!this.agents[id].loops,
-      supportsWorkspaceSwitch: !!this.agents[id].supportsWorkspaceSwitch,
-      canListPlans: !!this.agents[id].supportsPlans,
-    }));
+    return agentKinds
+      .filter((id) => this.agents[id])
+      .map((id) => ({
+        id,
+        name: agentNames[id],
+        default: id === this.config.defaultAgent,
+        canCompact: !!this.agents[id].compact,
+        canControlLoops: !!this.agents[id].loops,
+        supportsWorkspaceSwitch: !!this.agents[id].supportsWorkspaceSwitch,
+        canListPlans: !!this.agents[id].supportsPlans,
+      }));
   }
   agentPlansSupported(id: string): boolean {
     const session = this.store.get(id);
@@ -2438,6 +2438,7 @@ export class Manager {
     const chunks: string[] = [];
     let outcome: TaskTurnOutcome = 'completed';
     let hasAsyncQuestion = false;
+    let rejectedBeforeSubmission = false;
     // Adapters emit completed assistant messages, not individual token deltas.
     // Deliver these while the agent runs (e.g. a QR login followed by polling).
     let bridge: Awaited<ReturnType<typeof taskBridge>> | undefined;
@@ -2666,7 +2667,15 @@ export class Manager {
         text,
         signal: controller.signal,
         priorPlan: priorAgentPlan(this.store, session),
-        ...(bridge ? { taskBridge: { url: bridge.url, token: bridge.token } } : {}),
+        ...(bridge
+          ? {
+              taskBridge: {
+                url: bridge.url,
+                token: bridge.token,
+                discoveryProbe: bridge.discoveryProbe,
+              },
+            }
+          : {}),
         hooks: {
           input: (value) => {
             if (!isCurrentStage()) return;
@@ -2761,6 +2770,7 @@ export class Manager {
           tool: (event) => {
             if (!isCurrentStage()) return;
             deadline.activity();
+            event = sanitizeToolActivity(event, Infinity);
             this.store.event(
               session.id,
               'agent_tool',
@@ -2896,6 +2906,7 @@ export class Manager {
     } catch (error) {
       deadline.close();
       this.cancelAsyncQuestions(session.id);
+      rejectedBeforeSubmission = error instanceof AgentPreflightError;
       const interrupted = controller.signal.aborted;
       const cause = interrupted ? controller.signal.reason : error;
       outcome =
@@ -2913,7 +2924,7 @@ export class Manager {
         await this.send(message, `tab-ai：${detail}`, session.id);
     } finally {
       deadline.close();
-      this.relay.finish(session.id, session.currentStageId, run.runId);
+      this.relay.finish(session.id, session.currentStageId, run.runId, rejectedBeforeSubmission);
       this.topicDraftHandlers.delete(session.id);
       this.reportReadHandlers.delete(session.id);
       const status = controller.signal.aborted
@@ -3319,6 +3330,7 @@ export class Manager {
     const interactionMessage = this.sessionOrigin(session, message);
     const canAuto = supportsAutoApproval(session.agent, request);
     const currentApprovalSession = this.store.get(session.id) ?? session;
+    const now = Date.now();
     const interaction: Interaction = {
       ...request,
       ...(canAuto
@@ -3342,8 +3354,8 @@ export class Manager {
       ...(task?.parentId ? { title: `${task.title} · ${request.title}` } : {}),
       id: randomUUID(),
       sessionId: session.id,
-      createdAt: Date.now(),
-      expiresAt: Date.now() + this.config.interactionTimeoutMs,
+      createdAt: now,
+      expiresAt: Math.min(now + this.config.interactionTimeoutMs, request.expiresAt ?? Infinity),
     };
     if (request.kind === 'approval') {
       const assessed = this.approvals.inspect(currentApprovalSession, interaction);
@@ -3358,7 +3370,11 @@ export class Manager {
         interaction.approvalOptions = approvalOptions(interaction).filter(
           (o) => o.id !== 'session',
         );
-      if (assessed.risk.automatic && approvalOptions(interaction).some((o) => o.id === 'allow'))
+      if (
+        canAuto &&
+        assessed.risk.automatic &&
+        approvalOptions(interaction).some((o) => o.id === 'allow')
+      )
         interaction.approvalOptions = [
           ...approvalOptions(interaction).filter((o) => o.id !== 'class'),
           {
@@ -3541,7 +3557,7 @@ export class Manager {
       const abort = () => finish(undefined, new Error('交互已取消'));
       const timer = setTimeout(
         () => finish(undefined, new InteractionTimeoutError(session.id, request.kind)),
-        this.config.interactionTimeoutMs,
+        Math.max(0, interaction.expiresAt! - Date.now()),
       );
       this.pending.set(interaction.id, {
         request: interaction,
@@ -4800,6 +4816,7 @@ export class Manager {
           { label: '新建 Codex', command: '/tab new codex', mutation: true },
           { label: '新建 Claude', command: '/tab new claude', mutation: true },
           { label: '新建 OpenCode', command: '/tab new opencode', mutation: true },
+          { label: '新建 Pi', command: '/tab new pi', mutation: true },
           { label: '新建主任务', command: '/tab admin task' },
         ]);
       if (args[0] === 'task')
@@ -4985,7 +5002,15 @@ export class Manager {
             .map((e) => `${e.type === 'user' ? '用户' : 'Agent'}：${e.text.slice(0, 2000)}`)
             .join('\n\n') || '暂无对话记录。',
         );
-      if (operation === 'tools') return targetReply(toolsText(this.store, session.id, args[2]));
+      if (operation === 'tools')
+        return targetReply(
+          toolsText(
+            this.store,
+            session.id,
+            args[2],
+            message.route.platform === 'lark' && message.direct === false,
+          ),
+        );
       if (operation === 'close') this.closeSession(session.id);
       else if (operation === 'open') this.openSession(session.id);
       else if (operation === 'stop') this.stop(session.id);
@@ -5489,7 +5514,15 @@ export class Manager {
           .map((e) => `${e.type === 'user' ? '你' : 'Agent'}：${e.text.slice(0, 2000)}`)
           .join('\n\n') || '暂无对话记录。',
       );
-    if (action === 'tools') return reply(toolsText(this.store, current.id, args[0]));
+    if (action === 'tools')
+      return reply(
+        toolsText(
+          this.store,
+          current.id,
+          args[0],
+          message.route.platform === 'lark' && (message.direct === false || !!message.groupMessage),
+        ),
+      );
     if (action === 'todos')
       return reply(
         this.agentPlansSupported(current.id)

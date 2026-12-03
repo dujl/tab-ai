@@ -19,9 +19,13 @@ export function creationOptions(text: string): { args: string[]; instructions?: 
   if (/^trae$/i.test(args[0] ?? '') && /^cli$/i.test(args[1] ?? '')) args.splice(0, 2, 'TRAE CLI');
   if (/^(?:agy|antigravity)$/i.test(args[0] ?? '') && /^cli$/i.test(args[1] ?? ''))
     args.splice(0, 2, `${args[0]} CLI`);
+  if (/^pi$/i.test(args[0] ?? '')) {
+    if (/^agent$/i.test(args[1] ?? '')) args.splice(0, 2, 'pi');
+    if (/^coding$/i.test(args[1] ?? '') && /^agent$/i.test(args[2] ?? '')) args.splice(0, 3, 'pi');
+  }
   if (args.length > 2 || args.some((arg) => arg.startsWith('--')))
     throw new Error(
-      '用法：/tab new [codex|claude|opencode|traecli|agy] [工作区] --instructions 附加指令',
+      '用法：/tab new [codex|claude|opencode|traecli|agy|pi] [工作区] --instructions 附加指令',
     );
   return {
     args,

@@ -41,7 +41,7 @@ const schema = z
     defaultInstructions: instructionsSchema.optional(),
     handoffInlineLimit: z.number().int().min(1).max(1000).optional(),
     topicRouterAgent: agentKindSchema
-      .pipe(z.enum(['codex', 'claude', 'traecli', 'agy']))
+      .pipe(z.enum(['codex', 'claude', 'traecli', 'agy', 'pi']))
       .optional(),
     topicRouterModel: z.string().trim().min(1).max(256).optional(),
     defaultWorkspace: z.string().default('default'),
@@ -62,6 +62,18 @@ const schema = z
         opencode: z
           .object({ command: z.string().default('opencode') })
           .default({ command: 'opencode' }),
+        pi: z
+          .object({
+            command: z.string().default('pi'),
+            runAs: z
+              .object({
+                uid: z.number().int().min(1).max(4_294_967_294),
+                gid: z.number().int().min(1).max(4_294_967_294),
+              })
+              .strict()
+              .optional(),
+          })
+          .default({ command: 'pi' }),
       })
       .default({
         codex: { command: 'codex' },
@@ -69,6 +81,7 @@ const schema = z
         opencode: { command: 'opencode' },
         traecli: { command: 'traecli' },
         agy: { command: 'agy' },
+        pi: { command: 'pi' },
       }),
     maxConcurrentRuns: z.number().int().min(1).max(32).default(4),
     turnTimeoutMs: z
