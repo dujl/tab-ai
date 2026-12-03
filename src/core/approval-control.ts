@@ -43,6 +43,7 @@ export function approvalControlMode(
     agent?: AgentKind;
   },
 ): ApprovalMode {
+  if (session.agent === 'pi') return 'manual';
   if (session.executionPolicy) return executionControl(session.executionPolicy);
   return (
     session.approvalControl?.mode ??

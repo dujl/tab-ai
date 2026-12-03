@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { agentKinds } from './types.js';
 import type { AgentKind, AgentUsage, Session, TokenBreakdown } from './types.js';
 import {
   matchingLedger,
@@ -16,7 +17,7 @@ export const tokenBreakdownSchema = z.object({
   reasoningOutputTokens: count.optional(),
 });
 export const agentUsageSchema = z.object({
-  source: z.enum(['codex', 'claude', 'opencode', 'traecli', 'agy']),
+  source: z.enum(agentKinds),
   last: tokenBreakdownSchema.optional(),
   total: tokenBreakdownSchema.optional(),
   totalScope: z.enum(['session', 'query', 'pipeline']).optional(),

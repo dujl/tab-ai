@@ -1,21 +1,24 @@
 import type { GroupPermission } from './group-mode.js';
 export type Platform = 'lark' | 'dingtalk' | 'wecom' | 'wechat' | 'local';
-export type AgentKind = 'codex' | 'claude' | 'opencode' | 'traecli' | 'agy';
-export const agentNames: Record<AgentKind, string> = {
+export const agentNames = {
   codex: 'Codex',
-  traecli: 'TRAE CLI',
   claude: 'Claude Code',
   opencode: 'OpenCode',
+  traecli: 'TRAE CLI',
   agy: 'Antigravity CLI',
-};
+  pi: 'Pi',
+} as const;
+export type AgentKind = keyof typeof agentNames;
+export const agentKinds = Object.keys(agentNames) as [AgentKind, ...AgentKind[]];
 export function agentKind(name: string): AgentKind {
   const normalized = name.toLowerCase().replace(/[\s_-]/g, '');
   if (['traecli', 'traexcli', 'traex'].includes(normalized)) return 'traecli';
   if (['agy', 'agycli', 'antigravity', 'antigravitycli'].includes(normalized)) return 'agy';
   if (normalized === 'codex' || normalized === 'opencode') return normalized;
   if (normalized === 'claude' || normalized === 'claudecode') return 'claude';
+  if (['pi', 'piagent', 'picodingagent'].includes(normalized)) return 'pi';
   throw new Error(
-    `不支持指定的 Agent「${name}」。可选 codex / claude / opencode / traecli / agy；未创建会话，也不会改用默认 Agent。`,
+    `不支持指定的 Agent「${name}」。可选 ${agentKinds.join(' / ')}；未创建会话，也不会改用默认 Agent。`,
   );
 }
 export interface Route {
@@ -176,10 +179,12 @@ export type Answer =
 export interface ToolActivity {
   id: string;
   name: string;
-  status: 'running' | 'completed' | 'failed' | 'interrupted' | 'unknown';
+  status: 'running' | 'waiting' | 'blocked' | 'completed' | 'failed' | 'interrupted' | 'unknown';
   input?: string;
   output?: string;
   exitCode?: number;
+  durationMs?: number;
+  parentToolId?: string;
 }
 export interface ToolRunView {
   id: string;
@@ -187,6 +192,7 @@ export interface ToolRunView {
   status: 'running' | 'completed' | 'failed' | 'interrupted';
   tools: ToolActivity[];
   total: number;
+  summaryOnly?: boolean;
 }
 export interface AgentHooks {
   // The input is about to be sent. This is not evidence of native acceptance.
@@ -195,7 +201,12 @@ export interface AgentHooks {
     instructions?: string;
     nativeId?: string;
     instructionMode?:
-      'traecli-developer' | 'codex-developer' | 'claude-append' | 'opencode-system' | 'agy-append';
+      | 'traecli-developer'
+      | 'codex-developer'
+      | 'claude-append'
+      | 'opencode-system'
+      | 'agy-append'
+      | 'pi-append';
   }): void;
   inputAccepted?(value: { nativeId?: string; nativeTurnId?: string; evidence: string }): void;
   nativeId(id: string): void;
@@ -236,9 +247,14 @@ export interface AgentRun {
   text: string;
   signal: AbortSignal;
   hooks: AgentHooks;
-  taskBridge?: { url: string; token: string };
+  taskBridge?: {
+    url: string;
+    token: string;
+    discoveryProbe?: () => { id: string; seen(): boolean; close(): void };
+  };
   priorPlan?: AgentPlan;
 }
+export class AgentPreflightError extends Error {}
 export interface AgentAdapter {
   historicalUsage?(session: Session): NativeUsageSnapshot | undefined;
   supportsPlans?: boolean;

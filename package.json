@@ -36,6 +36,7 @@
     "start": "node dist/cli.js",
     "check": "tsc --noEmit",
     "test": "tsx --test --test-concurrency=4 test/*.test.ts",
+    "test:pi": "node --import tsx --test test/integration/pi.test.ts",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "docs:check": "node scripts/check-docs.mjs",

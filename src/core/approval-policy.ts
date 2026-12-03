@@ -10,6 +10,7 @@ export function supportsAutoApproval(
     'kind' | 'approvalAutomation' | 'approvalOptions' | 'approvalEvidence'
   >,
 ) {
+  if (agent === 'pi') return false;
   if (
     request.kind === 'approval' &&
     request.approvalEvidence?.agent === agent &&
@@ -34,6 +35,7 @@ export function supportsAutoApproval(
 export function selectedApprovalPolicy(
   session: Pick<Session, 'agent' | 'approvalPolicy' | 'approvalControl' | 'executionPolicy'>,
 ): string {
+  if (session.agent === 'pi') return 'on-request';
   if (session.executionPolicy) return executionNativePolicy(session) ?? 'native';
   return (
     session.approvalPolicy ??
@@ -85,6 +87,14 @@ export function approvalModes(
     label: '沿用原生配置',
     description: '不覆盖原生 Agent 的审批设置，实际行为由原生配置及组织要求决定。',
   };
+  if (agent === 'pi')
+    return [
+      {
+        id: 'on-request',
+        label: 'Pi 执行前确认',
+        description: '命令执行、写入、有副作用及未知工具须逐次确认。',
+      },
+    ];
   if (agent === 'traecli')
     return approvalModes('codex').map((mode) => ({
       ...mode,

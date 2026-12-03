@@ -12,6 +12,7 @@ export async function capabilityBridge(
   const token = randomBytes(32).toString('hex');
   let closed = false;
   const servers = new Set<McpServer>();
+  const probes = new Map<string, { seen: boolean }>();
   const server = createServer((req, res) => {
     void (async () => {
       const port = (server.address() as { port: number }).port;
@@ -45,6 +46,12 @@ export async function capabilityBridge(
         chunks.push(chunk);
       }
       const input: unknown = JSON.parse(Buffer.concat(chunks).toString());
+      const challenge = req.headers['x-tab-ai-discovery'];
+      const probe = typeof challenge === 'string' ? probes.get(challenge) : undefined;
+      if (probe && (input as { method?: unknown } | null)?.method === 'tools/list')
+        res.once('finish', () => {
+          if (res.statusCode === 200) probe.seen = true;
+        });
       const mcp = new McpServer({ name, version: '0.3.0' });
       servers.add(mcp);
       const call = async (fn: () => unknown | Promise<unknown>) => {
@@ -90,6 +97,7 @@ export async function capabilityBridge(
   const close = async () => {
     if (closed) return;
     closed = true;
+    probes.clear();
     signal.removeEventListener('abort', abort);
     await Promise.allSettled([...servers].map((s) => s.close()));
     server.closeAllConnections();
@@ -100,5 +108,15 @@ export async function capabilityBridge(
   };
   signal.addEventListener('abort', abort, { once: true });
   if (signal.aborted) await close();
-  return { url, token, close };
+  return {
+    url,
+    token,
+    close,
+    discoveryProbe() {
+      const id = randomBytes(24).toString('hex');
+      const probe = { seen: false };
+      probes.set(id, probe);
+      return { id, seen: () => probe.seen, close: () => probes.delete(id) };
+    },
+  };
 }

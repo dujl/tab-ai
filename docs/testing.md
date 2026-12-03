@@ -15,6 +15,7 @@ npm run verify
 | npm run docs:check         | 根目录与 docs 的本地链接、锚点和文档所列数据库表 |
 | npm run check              | 严格 TypeScript 与未使用符号                     |
 | npm test                   | 全部 test/*.test.ts，最多四个测试文件并行        |
+| npm run test:pi            | 真实 Pi CLI 与本地模拟模型的集成测试             |
 | npm run test:coverage      | 同一套测试，加 Node 原生覆盖率统计               |
 | npm run build              | 从源码生成完整 dist，原子替换构建目录            |
 | npm run docs:check:package | 基于包清单检查完整文档及本地链接目标             |
@@ -52,6 +53,8 @@ npx tsx --test --test-concurrency=4 test/tasks.test.ts test/dual-entry.test.ts
 ## 持续集成
 
 [CI 配置](https://github.com/dujl/tab-ai/blob/main/.github/workflows/ci.yml) 对 push、pull request 和手动运行执行安装、完整 verify（含安装包文档检查），目标为 Linux/macOS、Node 22.16.0/24。工作流仅有仓库读取权限，第三方 Action 固定到提交 SHA；不提供真实 Bot/模型密钥，不自动部署或发布 npm 包。
+
+独立的 **Pi 集成测试**使用 Linux、Node 24 和固定版本 Pi 1.7.0。测试使用临时 Pi 配置、会话目录与本地模拟模型，检查原生 RPC、会话恢复、MCP 调用及配置冲突、审批允许与拒绝，以及无工具的意图分类。本机安装 Pi 后，可运行 `npm run test:pi`，或通过 `PI_CI_COMMAND` 指定可执行文件路径。
 
 本地验证不等于 GitHub 工作流已经成功；首次推送后应检查各矩阵任务。工作流命令参考 [GitHub 的 Node.js 构建测试指南](https://docs.github.com/en/actions/tutorials/build-and-test-code/nodejs)。
 

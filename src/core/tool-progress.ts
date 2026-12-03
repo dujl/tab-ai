@@ -1,14 +1,29 @@
 import { randomUUID } from 'node:crypto';
 import type { Channel, Incoming, Session, ToolActivity, ToolRunView } from './types.js';
 import type { Store } from './store.js';
+import { sanitizeToolActivity, toolSummary } from './tool-privacy.js';
 
 export const toolStatus: Record<ToolActivity['status'], string> = {
   running: '执行中',
+  waiting: '待审批',
+  blocked: '未执行',
   completed: '已完成',
   failed: '失败',
   interrupted: '已中断',
   unknown: '结果未上报',
 };
+const pending = (tool: ToolActivity) => tool.status === 'running' || tool.status === 'waiting';
+export const toolTiming = (tool: ToolActivity) =>
+  [
+    ...(tool.durationMs === undefined
+      ? []
+      : [
+          tool.durationMs < 1000
+            ? `${Math.round(tool.durationMs)} ms`
+            : `${(tool.durationMs / 1000).toFixed(1)} 秒`,
+        ]),
+    ...(tool.exitCode === undefined ? [] : [`退出码 ${tool.exitCode}`]),
+  ].join(' · ');
 const clip = (text: string, max = 8000) =>
   text.length > max ? text.slice(0, max) + '\n…内容已截断' : text;
 export class ToolProgress {
@@ -32,19 +47,28 @@ export class ToolProgress {
     private channel: Channel | undefined,
     private fallback: (text: string) => Promise<void>,
   ) {
-    this.view = { id: randomUUID(), agent: session.agent, status: 'running', tools: [], total: 0 };
+    this.view = {
+      id: randomUUID(),
+      agent: session.agent,
+      status: 'running',
+      tools: [],
+      total: 0,
+      ...(message.route.platform === 'lark' && message.direct !== true
+        ? { summaryOnly: true }
+        : {}),
+    };
   }
   record(event: ToolActivity): void {
     if (this.finished || !event.id || !event.name) return;
     const prior = this.entries.get(event.id);
-    if (prior && prior.status !== 'running' && event.status === 'running') return;
-    const next = {
+    if (prior && !pending(prior) && pending(event)) return;
+    const next = sanitizeToolActivity({
       ...prior,
       ...event,
       name: clip(event.name, 100),
       ...(event.input !== undefined ? { input: clip(event.input) } : {}),
       ...(event.output !== undefined ? { output: clip(event.output) } : {}),
-    };
+    });
     if (prior && JSON.stringify(prior) === JSON.stringify(next)) return;
     this.seen.add(event.id);
     this.entries.set(event.id, next);
@@ -64,7 +88,9 @@ export class ToolProgress {
     return {
       ...this.view,
       total: this.seen.size,
-      tools: [...this.entries.values()].map((t) => ({ ...t })),
+      tools: [...this.entries.values()].map((t) =>
+        this.view.summaryOnly ? toolSummary(t) : { ...t },
+      ),
     };
   }
   async flush(): Promise<void> {
@@ -105,7 +131,7 @@ export class ToolProgress {
   async finish(status: ToolRunView['status']): Promise<void> {
     if (this.finished) return;
     for (const tool of this.entries.values())
-      if (tool.status === 'running')
+      if (pending(tool))
         this.record({ ...tool, status: status === 'completed' ? 'unknown' : 'interrupted' });
     this.finished = true;
     this.view.status = status;
@@ -138,14 +164,21 @@ export function recentTools(store: Store, id: string): ToolActivity[] {
   }
   return [...tools.values()];
 }
-export function toolsText(store: Store, id: string, selection?: string): string {
-  const tools = recentTools(store, id);
+export function toolsText(
+  store: Store,
+  id: string,
+  selection?: string,
+  summaryOnly = false,
+): string {
+  const tools = recentTools(store, id).map((tool) =>
+    summaryOnly ? toolSummary(tool) : sanitizeToolActivity(tool),
+  );
   if (!tools.length) return '当前会话暂无工具调用记录。';
   if (selection) {
     const index = Number(selection) - 1;
     if (!/^\d+$/.test(selection) || !tools[index]) return '工具序号无效，请先用 /tab tools 查看。';
     const t = tools[index]!;
-    return `${index + 1}. ${t.name} · ${toolStatus[t.status]}\n${t.input ? `\n调用内容\n${t.input}` : ''}${t.output ? `\n\n执行结果\n${t.output}` : ''}${t.exitCode !== undefined ? `\n退出码：${t.exitCode}` : ''}`;
+    return `${index + 1}. ${t.name} · ${toolStatus[t.status]}${toolTiming(t) ? ` · ${toolTiming(t)}` : ''}${t.input ? `\n\n调用内容\n${t.input}` : ''}${t.output ? `\n\n执行结果\n${t.output}` : ''}${summaryOnly ? '\n群聊仅显示工具摘要。' : ''}`;
   }
   const start = Math.max(0, tools.length - 20);
   return (
@@ -154,9 +187,9 @@ export function toolsText(store: Store, id: string, selection?: string): string 
       .slice(start)
       .map(
         (t, i) =>
-          `${start + i + 1}. ${t.name} · ${toolStatus[t.status]}\n${clip((t.input ?? '').replace(/\s+/g, ' '), 120)}`,
+          `${start + i + 1}. ${t.name} · ${toolStatus[t.status]}${toolTiming(t) ? ` · ${toolTiming(t)}` : ''}${t.input ? `\n${clip(t.input.replace(/\s+/g, ' '), 120)}` : ''}`,
       )
       .join('\n\n') +
-    '\n\n/tab tools <序号> 查看调用内容和结果。'
+    (summaryOnly ? '\n\n群聊仅显示工具摘要。' : '\n\n/tab tools <序号> 查看调用内容和结果。')
   );
 }

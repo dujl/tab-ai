@@ -9,7 +9,7 @@ tab-ai 将任务、原生 Agent 和即时通讯入口组合为单机工作服务
 | 任务、执行者与聊天入口       | Tasks、Agents、Bots 分别管理工作、原生执行者与聊天入口，总览汇总运行状态              | `web/public/dashboard.js`、`core/task-catalog.ts` |
 | 多层任务树                   | 独立 Task/Session，可逐层拆分；同级依赖与直接父级验收                                 | `core/tasks.ts`、`core/task-model.ts`             |
 | Agent 接力与统一报告         | 同一任务/Session 分阶段更换 Agent，新原生上下文按版本报告接续；支持预览屏障与故障核对 | `core/agent-relay.ts`、`core/agent-stages.ts`     |
-| 每节点独立 Agent             | Codex、TRAE CLI、Antigravity CLI、Claude Code、OpenCode；不复制原生上下文             | `agents/`、`core/types.ts`                        |
+| 每节点独立 Agent             | Codex、TRAE CLI、Antigravity CLI、Claude Code、OpenCode、Pi；不复制原生上下文         | `agents/`、`core/types.ts`                        |
 | 同一任务由网页和当前 IM 推进 | 两入口使用同一 Session/nativeId，编排输入持久排队，不并发写同一节点                   | `core/manager.ts`、`web/server.ts`                |
 | 深树易于查看                 | 左侧待处理/最近/范围筛选，主区分层导航、大纲与分支聚焦                                | `web/public/task-structure.js`、`dashboard.js`    |
 | 会话设置与全局管理分离       | `/tab menu` 仅当前会话；`/tab admin` 仅 Manager Bot 已授权单聊                        | `core/management-view.ts`、`manager.ts`           |
@@ -31,7 +31,7 @@ Session 是任务稳定的执行入口，当前 Agent/nativeId 由执行阶段�
 - 同一 Session 同时只有一个工作/维护轮；不同任务共享目录时，框架不自动隔离文件或解决冲突。
 - Dashboard token 是本机全局管理能力，没有多用户 RBAC；聊天授权按 Bot、聊天和用户隔离。群内不同发送者不会共用一个原生线程。
 - 飞书群模式需要平台消息权限；企微群消息按需补读，不提供未 @ 消息的通用实时订阅；个人微信仅支持文字私聊。
-- Claude 与 Antigravity CLI 已有历史的跨目录恢复尚未声明支持；原生循环枚举/停止仅接入框架调度与 Codex/TRAE CLI 原生 goal。其他未适配交互仍需原生入口。
+- Claude、Antigravity CLI 与 Pi 已有历史的跨目录恢复尚未声明支持；原生循环枚举/停止仅接入框架调度与 Codex/TRAE CLI 原生 goal。其他未适配交互仍需原生入口。
 - 报告受公开历史预算限制，引用与结构校验不等于事实审计。总结失败保留明确标注的事实摘要；经验不是全局自动记忆或向量检索库。
 - 不实现跨 IM Session 迁移、自动故障切换、跨 Agent 无损上下文迁移。
 - 状态条件查询减少网络传输，仍存在服务端全量状态投影；当前按单机有限规模设计，没有分布式调度和事件推送保证。

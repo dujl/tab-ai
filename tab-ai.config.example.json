@@ -11,7 +11,8 @@
     "claude": {},
     "opencode": { "command": "opencode" },
     "traecli": { "command": "traecli" },
-    "agy": { "command": "agy" }
+    "agy": { "command": "agy" },
+    "pi": { "command": "pi" }
   },
   "maxConcurrentRuns": 4,
   "turnTimeoutMs": 14400000,

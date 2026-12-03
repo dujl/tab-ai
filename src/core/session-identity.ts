@@ -27,7 +27,8 @@ export function sessionIdentity(session: Session): string {
       (settings
         ? ` --model ${shellArg(settings.model)}${session.agent === 'traecli' && settings.provider ? ` -c ${shellArg(`model_provider=${JSON.stringify(settings.provider)}`)}` : ''}${settings.effort && session.agent !== 'opencode' ? (session.agent === 'codex' || session.agent === 'traecli' ? ` -c ${shellArg(`model_reasoning_effort=${JSON.stringify(settings.effort)}`)}` : ` --effort ${shellArg(settings.effort)}`) : ''}`
         : '') + agyMode;
-    if (agentInstructions(session))
+    if (session.agent === 'pi') lines.push(`本机原生恢复：tab-ai native ${session.id}`);
+    else if (agentInstructions(session))
       lines.push(
         session.agent === 'opencode'
           ? '此会话的通道背景和附加指令由 tab-ai 逐轮传入；请在 tab-ai 中恢复以保持一致。'

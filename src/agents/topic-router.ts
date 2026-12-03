@@ -1,8 +1,9 @@
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { chownSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { query } from '@anthropic-ai/claude-agent-sdk';
+import { z } from 'zod';
 import { type AgentKind } from '../core/types.js';
 import {
   type TopicRouter,
@@ -14,6 +15,8 @@ import {
   InvalidTopicDecisionError,
 } from '../core/topic-router.js';
 import { RpcProcess } from './rpc.js';
+import { withPiRpc } from './pi-rpc.js';
+import { piLaunchCommand, type PiRunAs } from './pi-launch.js';
 import { agentEnvironment } from './environment.js';
 import { type ClaudeQuery } from './claude.js';
 
@@ -23,6 +26,7 @@ interface RouterRuntime {
   query?: ClaudeQuery;
   timeoutMs?: number;
   model?: string;
+  piRunAs?: PiRunAs;
 }
 
 // Separate, ephemeral classifier. Nothing here resumes or alters a work session.
@@ -32,7 +36,7 @@ export class NativeTopicRouter implements TopicRouter {
   private tail: Promise<void> = Promise.resolve();
   private shutdown = new AbortController();
   constructor(
-    private kind: Extract<AgentKind, 'codex' | 'claude' | 'traecli' | 'agy'>,
+    private kind: Exclude<AgentKind, 'opencode'>,
     private command?: string,
     private secretKeys: string[] = [],
     private runtime: RouterRuntime = {},
@@ -86,6 +90,11 @@ export class NativeTopicRouter implements TopicRouter {
     const cwd = mkdtempSync(join(tmpdir(), 'tab-ai-intent-'));
     try {
       combined.throwIfAborted();
+      if (this.kind === 'pi') {
+        const user = this.runtime.piRunAs;
+        if (user) chownSync(cwd, user.uid, user.gid);
+        return await this.pi(input, cwd, combined, instructions, schema);
+      }
       const result =
         this.kind === 'claude'
           ? await this.claude(input, cwd, combined, instructions, schema)
@@ -97,6 +106,54 @@ export class NativeTopicRouter implements TopicRouter {
       clearTimeout(timeout);
       rmSync(cwd, { recursive: true, force: true });
     }
+  }
+  private pi(
+    input: unknown,
+    cwd: string,
+    signal: AbortSignal,
+    instructions: string,
+    schema: Record<string, unknown>,
+  ) {
+    const args = [
+      '--no-session',
+      '--no-tools',
+      '--no-mcp',
+      '--no-extensions',
+      '--no-skills',
+      '--no-prompt-templates',
+      '--no-context-files',
+      '--no-approve',
+      '--system-prompt',
+      `${instructions}\n\n仅输出符合以下 JSON Schema 的 JSON，不使用 Markdown 代码块。\n${JSON.stringify(schema)}`,
+      ...(this.runtime.model ? ['--model', this.runtime.model] : []),
+    ];
+    return withPiRpc(
+      piLaunchCommand(this.command ?? 'pi', this.runtime.piRunAs),
+      args,
+      cwd,
+      agentEnvironment(this.secretKeys),
+      signal,
+      async (rpc) => {
+        let settle!: (event: { aborted?: unknown }) => void;
+        const done = new Promise<{ aborted?: unknown }>((resolve) => (settle = resolve));
+        rpc.onEvent = (event) => {
+          if (event.type === 'tool_execution_start' || event.type === 'extension_ui_request')
+            throw new Error('意图识别和报告生成不允许调用工具或请求交互');
+          if (event.type === 'agent_settled') settle({ aborted: event.aborted });
+        };
+        await rpc.request('get_state');
+        signal.throwIfAborted();
+        z.object({ disposition: z.literal('started') }).parse(
+          await rpc.request('prompt', { message: JSON.stringify(input) }, 0),
+        );
+        if ((await done).aborted === true) throw new Error('Pi 意图识别已中止');
+        signal.throwIfAborted();
+        const { text } = z
+          .object({ text: z.string().min(1) })
+          .parse(await rpc.request('get_last_assistant_text'));
+        return JSON.parse(text) as unknown;
+      },
+    );
   }
   private async codex(
     input: unknown,

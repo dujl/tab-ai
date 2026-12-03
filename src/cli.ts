@@ -10,6 +10,7 @@ import { migrateTaskDatabase } from './core/task-migration.js';
 import { SLOGAN } from './brand.js';
 import { serve, credentialKeys, lockDirectory } from './runtime.js';
 import { agentEnvironment } from './agents/environment.js';
+import { piLaunchCommand } from './agents/pi-launch.js';
 import { sessionName } from './core/session-title.js';
 import { type Session, errorMessage } from './core/types.js';
 import { runWizard } from './setup/wizard.js';
@@ -145,8 +146,11 @@ program
       ['codex', c.agents.codex.command],
       ['claude', c.agents.claude.command ?? 'claude'],
       ['opencode', c.agents.opencode.command],
+      ['pi', c.agents.pi.command],
     ]) {
-      const result = spawnSync(command!, ['--version'], {
+      const [executable, ...args] =
+        agent === 'pi' ? piLaunchCommand(command!, c.agents.pi.runAs) : [command!];
+      const result = spawnSync(executable!, [...args, '--version'], {
         encoding: 'utf8',
         timeout: 5000,
         env: agentEnvironment(credentialKeys(c)),

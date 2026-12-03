@@ -86,6 +86,7 @@ export function fixture(
       opencode: { command: 'opencode' },
       traecli: { command: 'traecli' },
       agy: { command: 'agy' },
+      pi: { command: 'pi' },
     },
     maxConcurrentRuns: 2,
     turnTimeoutMs: 5000,
@@ -109,7 +110,7 @@ export function fixture(
   const manager = new Manager(
     config,
     store,
-    { codex: agent, claude: agent, opencode: agent, traecli: agent, agy: agent },
+    { codex: agent, claude: agent, opencode: agent, traecli: agent, agy: agent, pi: agent },
     new Map([[channel.id, channel]]),
     router,
   );

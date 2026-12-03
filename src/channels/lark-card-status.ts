@@ -18,7 +18,10 @@ export function interactionAppearance(prompt: CardPrompt) {
 }
 
 export function toolRunAppearance(view: ToolRunView) {
-  if (view.status === 'running') return { color: 'blue', label: '执行中' };
+  if (view.status === 'running')
+    return view.tools.some((tool) => tool.status === 'waiting')
+      ? { color: 'orange', label: '待审批' }
+      : { color: 'blue', label: '执行中' };
   if (view.status === 'failed') return { color: 'red', label: '本轮失败' };
   if (view.status === 'interrupted') return { color: 'grey', label: '本轮已中断' };
   const failed = (t: ToolRunView['tools'][number]) =>
@@ -28,6 +31,8 @@ export function toolRunAppearance(view: ToolRunView) {
     return view.tools.length === view.total && view.tools.every(failed)
       ? { color: 'red', label: '工具执行失败' }
       : { color: 'orange', label: '本轮已结束 · 含失败调用' };
+  if (view.tools.some((tool) => tool.status === 'blocked'))
+    return { color: 'orange', label: '本轮已结束 · 含未执行调用' };
   if (view.tools.some((t) => t.status !== 'completed') || view.tools.length < view.total)
     return { color: 'orange', label: '本轮已结束 · 部分结果未确认' };
   if (!view.total) return { color: 'grey', label: '本轮已结束 · 无工具调用' };

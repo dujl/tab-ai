@@ -187,7 +187,7 @@ export function cardBody(prompt: CardPrompt): string {
   const q = prompt.question;
   return q
     ? [
-        ...(prompt.request.elicitation ? [prompt.request.detail] : []),
+        ...(prompt.request.detail ? [prompt.request.detail] : []),
         q.question,
         ...(q.options ?? []).map(
           (option, i) =>
