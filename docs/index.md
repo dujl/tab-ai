@@ -12,6 +12,7 @@
 | Bot 与群聊      | [角色、授权与群模式](bot-management.md)                                                                                                                                                                       |
 | TRAE CLI        | [TRAE CLI 接入与运行](traecli.md)                                                                                                                                                                             |
 | Antigravity CLI | [Antigravity CLI 接入与运行](agy.md)                                                                                                                                                                          |
+| Pi              | [Pi 接入与运行](pi.md)                                                                                                                                                                                        |
 | 执行与交互      | [审批策略](session-approvals.md)、[审批/提问适配](chat-interactions.md)、[审批展示](approval-presentation.md)、[MCP 表单](mcp-elicitation.md)、[执行记录](execution-records.md)、[Agent 待办](agent-plans.md) |
 | 开发            | [架构](architecture.md)、[风险分级审批架构](risk-based-approvals-design.md)、[数据库](database.md)、[API](api.md)、[功能与限制](capabilities.md)、[贡献](../CONTRIBUTING.md)、[测试](testing.md)              |
 | 运行与验证      | [运维](operations.md)、[验收](acceptance.md)、[排错](troubleshooting.md)、[安全](../SECURITY.md)                                                                                                              |

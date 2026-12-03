@@ -151,7 +151,7 @@ function renderState() {
   $('workspace').hidden = !session;
   if (!session) return;
   $('title').textContent =
-    `${session.title || { codex: 'Codex', claude: 'Claude Code', opencode: 'OpenCode', traecli: 'TRAE CLI', agy: 'Antigravity CLI' }[session.agent]} / ${session.id.slice(0, 8)}`;
+    `${session.title || { codex: 'Codex', claude: 'Claude Code', opencode: 'OpenCode', traecli: 'TRAE CLI', agy: 'Antigravity CLI', pi: 'Pi' }[session.agent]} / ${session.id.slice(0, 8)}`;
   $('subtitle').textContent = session.workspace;
   $('agent').textContent = {
     codex: 'CODEX',
@@ -159,13 +159,18 @@ function renderState() {
     opencode: 'OPENCODE',
     traecli: 'TRAE CLI',
     agy: 'ANTIGRAVITY CLI',
+    pi: 'PI',
   }[session.agent];
   $('status').textContent = session.operation === 'compact' ? '压缩中' : labels[session.status];
   $('status').className = `status ${session.status}`;
   $('im-entry-status').hidden = !session.imEntry;
   $('im-entry-note').textContent = session.imEntry?.detail || '';
+  const nativeId =
+    session.agent === 'pi'
+      ? (session.nativeId?.match(/_([^/\\]+)\.jsonl$/)?.[1] ?? session.nativeId)
+      : session.nativeId;
   $('source').textContent =
-    `${platformNames[session.route.platform]} · ${session.nativeId?.slice(0, 16) || '等待首次启动'}`;
+    `${platformNames[session.route.platform]} · ${nativeId?.slice(0, 16) || '等待首次启动'}`;
   $('session-settings-summary').textContent = session.settings
     ? `${session.settings.model} · ${session.settings.effort || '无可选思考档位'}`
     : '沿用原生会话 / 本机配置';
@@ -257,7 +262,7 @@ function renderEvents(events) {
         const tools = groups.get(tool.runId).tools,
           prior = tools.get(tool.id);
         if (!prior?.full || event.type === 'agent_tool')
-          tools.set(tool.id, { ...tool, full: event.type === 'agent_tool' });
+          tools.set(tool.id, { ...prior, ...tool, full: event.type === 'agent_tool' });
       } catch {}
     } else if (
       [
@@ -298,6 +303,8 @@ function renderEvents(events) {
       if (event.type === 'tools') {
         const names = {
           running: '执行中',
+          waiting: '待审批',
+          blocked: '未执行',
           completed: '已完成',
           failed: '失败',
           interrupted: '已中断',
@@ -331,6 +338,14 @@ function renderEvents(events) {
             item.append(node('strong', '', '执行结果'), node('pre', '', tool.output));
           if (tool.exitCode !== undefined)
             item.append(node('small', '', `退出码：${tool.exitCode}`));
+          if (tool.durationMs !== undefined)
+            item.append(
+              node(
+                'small',
+                '',
+                `${tool.durationMs < 1000 ? Math.round(tool.durationMs) + ' ms' : (tool.durationMs / 1000).toFixed(1) + ' 秒'}`,
+              ),
+            );
           group.append(item);
         }
         return group;
@@ -583,6 +598,7 @@ function renderInteractions() {
         card.append(actions);
       } else {
         const inputs = new Map();
+        if (request.detail) card.append(node('p', 'approval-caution', request.detail));
         for (const question of request.questions || []) {
           const group = node('fieldset', 'question');
           group.append(node('legend', '', question.question));

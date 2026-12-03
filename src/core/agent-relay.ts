@@ -490,11 +490,19 @@ export class AgentRelay {
     stage.transition.reportRead = receipt;
     this.store.stages.save(stage);
   }
-  finish(_id: string, stageId: string | undefined, runId: string): void {
+  finish(
+    _id: string,
+    stageId: string | undefined,
+    runId: string,
+    rejectedBeforeSubmission = false,
+  ): void {
     const stage = stageId ? this.store.stages.get(stageId) : undefined;
     if (stage?.transition?.inputRunId === runId && stage.transition.phase === 'submitting') {
-      stage.transition.phase = 'unconfirmed';
-      stage.transition.error = '未取得原生受理证据；请核对原生历史，不自动重放。';
+      stage.transition.phase = rejectedBeforeSubmission ? 'awaiting_input' : 'unconfirmed';
+      if (rejectedBeforeSubmission) {
+        delete stage.transition.inputRunId;
+        delete stage.transition.error;
+      } else stage.transition.error = '未取得原生受理证据；请核对原生历史，不自动重放。';
       this.store.stages.save(stage);
     }
   }

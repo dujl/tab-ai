@@ -56,7 +56,7 @@ async function ready(f: ReturnType<typeof setup>, stageId: string) {
   });
 }
 
-for (const agent of ['codex', 'traecli', 'claude', 'opencode', 'agy'] as AgentKind[]) {
+for (const agent of ['codex', 'traecli', 'claude', 'opencode', 'agy', 'pi'] as AgentKind[]) {
   test(`relay clears source grants and selects the ${agent} approval default`, async () => {
     const f = setup();
     try {
@@ -69,11 +69,11 @@ for (const agent of ['codex', 'traecli', 'claude', 'opencode', 'agy'] as AgentKi
       const current = f.store.get(s.id)!;
       assert.equal(
         current.approvalPolicy,
-        ['codex', 'traecli'].includes(agent) ? 'on-request' : undefined,
+        ['codex', 'traecli', 'pi'].includes(agent) ? 'on-request' : undefined,
       );
       assert.equal(
         selectedApprovalPolicy(current),
-        ['codex', 'traecli'].includes(agent) ? 'on-request' : 'native',
+        ['codex', 'traecli', 'pi'].includes(agent) ? 'on-request' : 'native',
       );
       assert.equal(f.agent.inputs.length, 0);
     } finally {

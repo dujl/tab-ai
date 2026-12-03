@@ -16,6 +16,10 @@ import { projectLink } from './lark-menu-layout.js';
 const plain = (content: string) => ({ tag: 'plain_text', content });
 export function larkCard(prompt: CardPrompt) {
   const appearance = interactionAppearance(prompt);
+  const expiry =
+    prompt.request.expiresAt === undefined || prompt.status
+      ? ''
+      : `\n有效期至 ${new Date(prompt.request.expiresAt).toLocaleTimeString('zh-CN', { timeZoneName: 'short' })}`;
   const elements: object[] = [
     { tag: 'div', text: plain(prompt.question ? cardBody(prompt) : approvalCardText(prompt)) },
   ];
@@ -112,8 +116,8 @@ export function larkCard(prompt: CardPrompt) {
     elements: [
       plain(
         prompt.question
-          ? `${cardHint}\n仅任务发起人可操作；${questionHint}`
-          : `tab-ai 审批 · ${approvalReference(prompt)}\n授权范围以所选选项为准，仅此会话；超时不批准。摘要由程序提取，不是完整影响分析。完整原文：/tab inspect ${prompt.request.id}`,
+          ? `${cardHint}\n仅任务发起人可操作；${questionHint}${expiry}`
+          : `tab-ai 审批 · ${approvalReference(prompt)}\n授权范围以所选选项为准，仅此会话；超时不批准。摘要由程序提取，不是完整影响分析。完整原文：/tab inspect ${prompt.request.id}${expiry}`,
       ),
     ],
   });

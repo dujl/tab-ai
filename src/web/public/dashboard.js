@@ -1340,7 +1340,7 @@ export function createConsole({ api, refresh, selectSession, showError }) {
   function renderAgents() {
     const agents =
         state.agentCatalog ||
-        ['codex', 'claude', 'opencode', 'traecli', 'agy'].map((id) => ({
+        ['codex', 'claude', 'opencode', 'traecli', 'agy', 'pi'].map((id) => ({
           id,
           name: {
             codex: 'Codex',
@@ -1348,6 +1348,7 @@ export function createConsole({ api, refresh, selectSession, showError }) {
             opencode: 'OpenCode',
             traecli: 'TRAE CLI',
             agy: 'Antigravity CLI',
+            pi: 'Pi',
           }[id],
         })),
       signature = JSON.stringify([agents, state.sessions]);

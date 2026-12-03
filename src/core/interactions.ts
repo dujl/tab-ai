@@ -103,5 +103,5 @@ export function interactionText(request: Interaction): string {
           .map((o) => `${o.label}：/tab approve ${request.id} ${o.id}`)
           .join('\n')
       : `/tab answer ${request.id} ${JSON.stringify(Object.fromEntries((request.questions ?? []).map((q) => [q.id, ['你的回答']])))}`;
-  return `${request.title}\n\n${request.elicitation ? request.detail + '\n\n' : ''}${questions || (request.kind === 'approval' ? approvalSummaryText(request) + `\n完整原文：/tab inspect ${request.id}` : request.detail)}\n\n${commands}${request.elicitation && request.kind === 'question' ? `\n拒绝：/tab answer ${request.id} decline\n取消：/tab answer ${request.id} cancel` : ''}\n仅当前任务发起人可回答，${request.mode === 'async' ? 'Agent 会继续分析；在有效期内提交后回答送回原会话，未选择不会自动代答。' : '超时不会自动批准。'}`;
+  return `${request.title}\n\n${questions && request.detail ? request.detail + '\n\n' : ''}${questions || (request.kind === 'approval' ? approvalSummaryText(request) + `\n完整原文：/tab inspect ${request.id}` : request.detail)}\n\n${commands}${request.elicitation && request.kind === 'question' ? `\n拒绝：/tab answer ${request.id} decline\n取消：/tab answer ${request.id} cancel` : ''}\n仅当前任务发起人可回答，${request.mode === 'async' ? 'Agent 会继续分析；在有效期内提交后回答送回原会话，未选择不会自动代答。' : '超时不会自动批准。'}`;
 }
