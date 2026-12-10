@@ -115,6 +115,17 @@ export interface Session {
   taskToolsEnabled?: boolean;
   imEntry?: { state: 'pending' | 'unknown'; detail: string };
   executionPolicy?: import('./execution-policy.js').ExecutionPolicy;
+  pendingExecutionPolicy?: {
+    id: string;
+    policy: import('./execution-policy.js').ExecutionPolicy;
+    executionKey: string;
+    routeKey: string;
+  };
+  executionPolicyQueueResult?: {
+    id: string;
+    state: 'applied' | 'failed' | 'superseded';
+    message: string;
+  };
   approvalPolicy?: string;
   approvalControl?: import('./approval-control.js').ApprovalControl;
   nativeApprovalState?: import('./approval-control.js').NativeApprovalState;

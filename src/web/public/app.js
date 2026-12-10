@@ -683,24 +683,28 @@ function showApprovalPolicyDescription() {
 function renderApprovalPolicyData() {
   const data = approvalPolicyData;
   const caps = data.executionCapabilities;
+  const selectedPolicy = data.pendingExecutionPolicy ?? data.executionPolicy;
   $('execution-preset').replaceChildren(
     new Option('现有审批设置', 'legacy'),
     ...(data.executionPresets || [])
-      .filter((p) => caps?.presets.includes(p.id) || p.id === data.executionPolicy?.preset)
+      .filter((p) => caps?.presets.includes(p.id) || p.id === selectedPolicy?.preset)
       .map((p) => new Option(p.label, p.id)),
   );
-  $('execution-preset').value = data.executionPolicy?.preset || 'legacy';
+  $('execution-preset').value = selectedPolicy?.preset || 'legacy';
   $('execution-boundary').replaceChildren(
     ...(data.executionBoundaries || [])
-      .filter((b) => caps?.boundaries.includes(b.id) || b.id === data.executionPolicy?.boundary)
+      .filter((b) => caps?.boundaries.includes(b.id) || b.id === selectedPolicy?.boundary)
       .map((b) => new Option(b.label, b.id)),
   );
-  $('execution-boundary').value = data.executionPolicy?.boundary || 'inherit';
+  $('execution-boundary').value = selectedPolicy?.boundary || 'inherit';
   $('execution-capabilities').textContent = caps
     ? `能力来源：${caps.source}。${caps.detail}`
     : '尚未读取当前 Agent 的执行能力；已有策略保持不变。';
-  $('execution-current').textContent =
-    `当前配置：${data.executionLabel}。${data.executionPolicy && !data.nativeState ? '待下一轮原生启动核验。' : ''}`;
+  const update = data.pendingExecutionLabel
+    ? `已排队：${data.pendingExecutionLabel}；当前轮不变。`
+    : (data.executionPolicyQueueResult?.message ??
+      (data.executionPolicy && !data.nativeState ? '待下一轮原生启动核验。' : ''));
+  $('execution-current').textContent = `当前配置：${data.executionLabel}。${update}`;
   $('approval-policy-coverage').textContent =
     data.coverage +
     (data.legacyAuto ? ' 旧版全部自动允许已停止自动放行；请选择新的审批方式。' : '');
@@ -782,7 +786,7 @@ async function saveApprovalPolicy(revoke = false) {
   buttons.forEach((b) => (b.disabled = true));
   try {
     if (!revoke && $('execution-preset').value !== 'legacy') {
-      await api(`/sessions/${target}/approval-policy`, {
+      const saved = await api(`/sessions/${target}/approval-policy`, {
         executionPolicy: {
           version: 1,
           preset: $('execution-preset').value,
@@ -790,6 +794,13 @@ async function saveApprovalPolicy(revoke = false) {
         },
         revision: data.revision,
       });
+      if (target !== approvalPolicyTarget) return;
+      if (saved.pendingExecutionPolicy) {
+        approvalPolicyData = saved;
+        $('approval-policy-error').textContent = '';
+        renderApprovalPolicyData();
+        return;
+      }
       $('approval-policy-dialog').close();
       await refresh();
       return;
@@ -825,6 +836,32 @@ $('approval-policy-revoke').onclick = () => void saveApprovalPolicy(true);
 const executionRecordsUI = createExecutionRecords({ api, showError });
 const agentPlansUI = createAgentPlans({ api });
 const tokenUsageUI = createTokenUsage({ api });
+async function refreshQueuedApprovalPolicy() {
+  const target = approvalPolicyTarget;
+  const before = approvalPolicyData;
+  if (!before || !target || target !== selected || !$('approval-policy-dialog').open) return;
+  const live = state.sessions.find((s) => s.id === target);
+  if (
+    !live ||
+    (live.pendingExecutionPolicy?.id === before.pendingExecutionRequestId &&
+      live.executionPolicyQueueResult?.id === before.executionPolicyQueueResult?.id &&
+      live.executionPolicyQueueResult?.state === before.executionPolicyQueueResult?.state)
+  )
+    return;
+  const next = await api(`/sessions/${target}/approval-policy`).catch(() => undefined);
+  if (
+    next &&
+    target === selected &&
+    target === approvalPolicyTarget &&
+    before === approvalPolicyData &&
+    $('approval-policy-dialog').open
+  ) {
+    approvalPolicyData = next;
+    $('approval-framework-mode').value = next.frameworkMode;
+    $('approval-native-source').value = next.nativeSource;
+    renderApprovalPolicyData();
+  }
+}
 async function refresh() {
   if (!token || polling) return;
   polling = true;
@@ -834,6 +871,7 @@ async function refresh() {
     renderState();
     renderInteractions();
     consoleUI.render(state);
+    await refreshQueuedApprovalPolicy();
     tokenUsageUI.refresh($('token-usage-panel').hidden ? undefined : selected);
     if (!$('agent-plans-panel').hidden) agentPlansUI.refresh(selected);
     else agentPlansUI.hide();

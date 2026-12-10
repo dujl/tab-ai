@@ -67,7 +67,28 @@ createInterface({ input: process.stdin }).on('line', (line) => {
           },
         },
       });
-    send({ id: message.id, result: { thread: { id: 'native-test-1' } } });
+    const sandboxType = {
+      'read-only': 'readOnly',
+      'workspace-write': 'workspaceWrite',
+      'danger-full-access': 'dangerFullAccess',
+    }[message.params.sandbox];
+    send({
+      id: message.id,
+      result: {
+        thread: { id: 'native-test-1' },
+        approvalPolicy: message.params.approvalPolicy,
+        approvalsReviewer: message.params.approvalsReviewer,
+        ...(sandboxType
+          ? {
+              sandbox: {
+                type: existsSync(join(process.cwd(), 'execution-policy-mismatch'))
+                  ? 'dangerFullAccess'
+                  : sandboxType,
+              },
+            }
+          : {}),
+      },
+    });
   } else if (message.method === 'thread/goal/get') {
     const file = join(process.cwd(), 'goal.json');
     send({

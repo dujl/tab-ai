@@ -189,12 +189,11 @@ test('live approval shortcut opens only its captured session without approving; 
     assert.deepEqual(f.store.get(pending.sessionId), before);
     assert.equal(f.agent.inputs.length, 1);
     await f.manager.receive(incoming('/tab approval execution-menu quiet'));
-    assert.ok(
-      views
-        .at(-1)!
-        .buttons.filter((b) => b.mutation)
-        .every((b) => b.disabledReason),
-    );
+    const choices = views.at(-1)!.buttons.filter((b) => b.mutation);
+    assert.ok(choices.length > 0);
+    assert.ok(choices.every((b) => !b.disabledReason));
+    assert.match(views.at(-1)!.text, /将排队/);
+    assert.equal(f.manager.interactions()[0]!.id, pending.id);
     f.manager.stop(pending.sessionId);
     await f.manager.idle();
     const count = views.length;
