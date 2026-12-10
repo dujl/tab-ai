@@ -1,4 +1,5 @@
 import { agentKindSchema } from './core/agent-kind.js';
+import { executionPolicySchema } from './core/execution-policy.js';
 import { groupIdSchema, groupModeSchema } from './core/group-mode.js';
 import { z } from 'zod';
 import { readFileSync, realpathSync, statSync } from 'node:fs';
@@ -49,7 +50,17 @@ const schema = z
     agents: z
       .object({
         traecli: z
-          .object({ command: z.string().default('traecli') })
+          .object({
+            command: z.string().default('traecli'),
+            defaultExecutionPolicy: executionPolicySchema
+              .refine(
+                (p) =>
+                  p.boundary !== 'sandbox' && (p.preset !== 'inherit' || p.boundary === 'inherit'),
+                'TRAE CLI 默认策略须使用原生支持的执行范围；沿用原生策略时范围也须沿用。',
+              )
+              .nullable()
+              .optional(),
+          })
           .default({ command: 'traecli' }),
         agy: z
           .object({

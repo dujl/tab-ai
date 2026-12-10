@@ -513,6 +513,7 @@ export class Store {
     instructions?: string,
     channelContext?: Session['channelContext'],
     taskId?: string,
+    executionPolicy?: Session['executionPolicy'],
   ): Session {
     const additions = sessionInstructions(instructions);
     const session: Session = {
@@ -524,6 +525,7 @@ export class Store {
       ...(taskId ? { taskId } : {}),
       ...(additions ? { instructions: additions } : {}),
       ...(channelContext ? { channelContext } : {}),
+      ...(executionPolicy ? { executionPolicy: structuredClone(executionPolicy) } : {}),
       status: 'idle',
       createdAt: Date.now(),
       updatedAt: Date.now(),
@@ -583,6 +585,8 @@ export class Store {
         previous.workspace,
         previous.instructions,
         previous.channelContext,
+        undefined,
+        previous.executionPolicy,
       );
       if (previous.topicReportsPaused) fresh.topicReportsPaused = true;
       if (previous.parentSessionId) fresh.parentSessionId = previous.parentSessionId;
