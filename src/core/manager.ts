@@ -1,5 +1,6 @@
 import {
   executionPolicySchema,
+  DEFAULT_TRAE_EXECUTION_POLICY,
   executionPresets,
   executionLabel,
   executionPlan,
@@ -829,13 +830,18 @@ export class Manager {
       ...(config?.type === 'lark' ? { domain: config.domain } : {}),
     };
   }
-  private createSession(
+  createSession(
     message: Pick<Incoming, 'route' | 'direct'>,
     agent: AgentKind,
     workspace: string,
     instructions?: string,
     taskId?: string,
   ): Session {
+    const configuredPolicy = this.config.agents.traecli.defaultExecutionPolicy;
+    const executionPolicy =
+      agent === 'traecli' && configuredPolicy !== null
+        ? (configuredPolicy ?? DEFAULT_TRAE_EXECUTION_POLICY)
+        : undefined;
     return this.store.create(
       message.route,
       agent,
@@ -843,6 +849,7 @@ export class Manager {
       instructions,
       this.channelContext(message, this.store.current(message.route)?.channelContext),
       taskId,
+      executionPolicy,
     );
   }
   private registerManagement(channel: Channel): void {
@@ -1223,6 +1230,8 @@ export class Manager {
         'approvalPolicy',
         'approvalControl',
         'executionPolicy',
+        'pendingExecutionPolicy',
+        'executionPolicyQueueResult',
         'nativeApprovalState',
         'topicReportsPaused',
         'parentSessionId',
@@ -1296,10 +1305,10 @@ export class Manager {
     if (selectedPreset && !caps?.presets.includes(selectedPreset as ExecutionPolicy['preset']))
       selectedPreset = undefined;
     const session = this.store.get(sessionId)!;
-    const busy =
-      this.active.has(sessionId) ||
-      session.operation ||
-      ['running', 'waiting', 'detached', 'closed'].includes(session.status);
+    const active = this.active.has(sessionId);
+    const unavailable =
+      this.unavailableForExecutionPolicy(session) ||
+      (!active && ['running', 'waiting'].includes(session.status));
     const choices: ManagementButton[] = caps
       ? selectedPreset
         ? executionBoundaries
@@ -1312,8 +1321,8 @@ export class Manager {
               label: b.label,
               command: `/tab approval execution ${selectedPreset} ${b.id}`,
               mutation: true,
-              ...(busy
-                ? { disabledReason: '请先处理当前审批并结束执行，或恢复会话后再保存策略。' }
+              ...(unavailable
+                ? { disabledReason: '请先结束维护、接力或原生接管，并打开会话。' }
                 : {}),
             }))
         : executionPresets
@@ -1322,7 +1331,7 @@ export class Manager {
       : [];
     return this.sendManagement(
       message,
-      `本会话执行策略：${info.executionLabel}\n${selectedPreset ? executionPresets.find((p) => p.id === selectedPreset)?.description + '\n请选择执行范围，点击后保存。' : '先选择策略，再选择执行范围；只影响本会话。'}\n${busy ? '当前不可保存策略，请先处理审批、结束执行或恢复会话。打开设置不会批准当前请求。\n' : ''}${probeFailed ? '读取 Agent 能力失败，原设置未改变；请刷新重试或查看现有审批设置。' : (caps?.detail ?? '未核验选项不提供。')}\n最近原生回执：${info.nativeState?.policy ?? '未确认'} · 沙箱 ${info.nativeState?.sandbox ?? '未上报'}\n${info.nativeState?.verification === 'launch-configured' ? '仅确认启动配置，原生未提供完整边界回执。' : ''}`,
+      `本会话执行策略：${info.executionLabel}\n${selectedPreset ? executionPresets.find((p) => p.id === selectedPreset)?.description + '\n请选择执行范围，点击后保存。' : '先选择策略，再选择执行范围；只影响本会话。'}\n${info.pendingExecutionLabel ? `待应用：${info.pendingExecutionLabel}。\n` : ''}${unavailable ? '当前暂不能修改策略。\n' : active ? '当前轮执行中，提交的新策略将排队，不改变本轮审批。打开设置不会批准当前请求。\n' : ''}${probeFailed ? '读取 Agent 能力失败，原设置未改变；请刷新重试或查看现有审批设置。' : (caps?.detail ?? '未核验选项不提供。')}\n最近原生回执：${info.nativeState?.policy ?? '未确认'} · 沙箱 ${info.nativeState?.sandbox ?? '未上报'}\n${info.nativeState?.verification === 'launch-configured' ? '仅确认启动配置，原生未提供完整边界回执。' : ''}`,
       sessionId,
       'approval',
       [
@@ -1332,33 +1341,80 @@ export class Manager {
       ],
     );
   }
+  private unavailableForExecutionPolicy(session: Session): boolean {
+    return (
+      this.closing ||
+      !!session.operation ||
+      ['detached', 'closed'].includes(session.status) ||
+      this.relay.locked(session.id)
+    );
+  }
   async setExecutionPolicy(id: string, input: ExecutionPolicy, revision: string) {
     const initial = this.store.get(id);
     if (!initial) throw Error('会话不存在');
     if (managementRevision(initial) !== revision) throw Error('会话已变化，请刷新执行策略');
-    if (
-      this.active.has(id) ||
-      initial.operation ||
-      ['running', 'waiting', 'detached', 'closed'].includes(initial.status)
-    )
-      throw Error('请先结束当前执行、审批或原生接管后再修改执行策略');
+    if (this.unavailableForExecutionPolicy(initial))
+      throw Error('请先结束维护、接力或原生接管，并打开会话后再修改执行策略');
     const policy = executionPolicySchema.parse(input);
+    if (this.active.has(id)) {
+      const pending = {
+        id: randomUUID(),
+        policy,
+        executionKey: this.executionKey(initial),
+        routeKey: initial.routeKey,
+      };
+      initial.pendingExecutionPolicy = pending;
+      delete initial.executionPolicyQueueResult;
+      this.store.atomic(() => {
+        this.store.save(initial);
+        this.store.event(
+          id,
+          'system',
+          JSON.stringify({
+            type: 'execution_policy_queued',
+            requestId: pending.id,
+            policy,
+            label: executionLabel(policy),
+          }),
+        );
+      });
+      this.controls.refresh(id);
+      return this.approvalPolicyInfo(id);
+    }
+    if (['running', 'waiting'].includes(initial.status))
+      throw Error('请先结束当前执行、审批或原生接管后再修改执行策略');
+    await this.applyExecutionPolicy(
+      id,
+      policy,
+      (current) => managementRevision(current) === revision && !this.active.has(id),
+    );
+    return this.approvalPolicyInfo(id);
+  }
+  private async applyExecutionPolicy(
+    id: string,
+    policy: ExecutionPolicy,
+    currentAllowed: (s: Session) => boolean,
+    requestId?: string,
+  ) {
+    const requireCurrent = () => {
+      const current = this.store.get(id);
+      if (
+        !current ||
+        this.unavailableForExecutionPolicy(current) ||
+        ['running', 'waiting'].includes(current.status) ||
+        !currentAllowed(current)
+      )
+        throw Error('会话状态已变化；设置未改变');
+      return current;
+    };
+    requireCurrent();
     await this.loadExecutionCapabilities(id);
-    const current = this.store.get(id)!;
-    if (
-      managementRevision(current) !== revision ||
-      this.active.has(id) ||
-      current.operation ||
-      ['running', 'waiting', 'detached', 'closed'].includes(current.status)
-    )
-      throw Error('会话状态已变化；设置未改变');
+    const current = requireCurrent();
     validateExecutionPolicy(policy, this.executionCapabilities.get(this.executionKey(current))!);
     // Drain the idle native worker before committing a new policy. A resumed
     // native context keeps its ID; only the transport process is replaced.
     await this.agents[current.agent].release?.(id);
-    const latest = this.store.get(id)!;
-    if (managementRevision(latest) !== revision || this.active.has(id))
-      throw Error('会话状态已变化；设置未改变');
+    const latest = requireCurrent();
     this.store.approvals.revoke(id);
     latest.executionPolicy = policy;
     latest.approvalControl = {
@@ -1368,6 +1424,14 @@ export class Manager {
     // The structured policy is authoritative. Clear stale agent-specific values.
     delete latest.approvalPolicy;
     delete latest.nativeApprovalState;
+    delete latest.pendingExecutionPolicy;
+    if (requestId)
+      latest.executionPolicyQueueResult = {
+        id: requestId,
+        state: 'applied',
+        message: `已保存排队的执行策略：${executionLabel(policy)}。下一轮启动时核验。`,
+      };
+    else delete latest.executionPolicyQueueResult;
     this.store.save(latest);
     this.store.event(
       id,
@@ -1386,7 +1450,52 @@ export class Manager {
       }),
     );
     this.controls.refresh(id);
-    return this.approvalPolicyInfo(id);
+  }
+  private async applyPendingExecutionPolicy(id: string, ownsTurn: () => boolean): Promise<void> {
+    while (ownsTurn() && !this.closing) {
+      const current = this.store.get(id);
+      const pending = current?.pendingExecutionPolicy;
+      if (!current || !pending) return;
+      const sameRoute = (s: Session) =>
+        s.routeKey === pending.routeKey &&
+        this.store.current(s.route)?.id === s.id &&
+        this.authorized({ id: '', route: s.route, text: '' });
+      const mayApply = (s: Session) =>
+        ownsTurn() &&
+        sameRoute(s) &&
+        this.executionKey(s) === pending.executionKey &&
+        s.pendingExecutionPolicy?.id === pending.id;
+      try {
+        await this.applyExecutionPolicy(id, pending.policy, mayApply, pending.id);
+      } catch {
+        if (this.closing) return;
+        const latest = this.store.get(id);
+        if (!latest || latest.pendingExecutionPolicy?.id !== pending.id) continue;
+        delete latest.pendingExecutionPolicy;
+        latest.executionPolicyQueueResult = {
+          id: pending.id,
+          state: 'failed',
+          message: '排队的执行策略未生效：无法核验所选配置或会话已变化。原策略未改变。',
+        };
+        this.store.atomic(() => {
+          this.store.save(latest);
+          this.store.event(
+            id,
+            'system',
+            JSON.stringify({
+              type: 'execution_policy_queue_failed',
+              requestId: pending.id,
+              policy: pending.policy,
+            }),
+          );
+        });
+        this.controls.refresh(id);
+      }
+      const latest = this.store.get(id);
+      const result = latest?.executionPolicyQueueResult;
+      if (latest && result?.id === pending.id && sameRoute(latest))
+        await this.send({ id: randomUUID(), route: latest.route, text: '' }, result.message, id);
+    }
   }
   approvalPolicyInfo(id: string) {
     const session = this.store.get(id);
@@ -1408,6 +1517,11 @@ export class Manager {
     return {
       executionPolicy: session.executionPolicy,
       executionLabel: executionLabel(session.executionPolicy),
+      pendingExecutionPolicy: session.pendingExecutionPolicy?.policy,
+      pendingExecutionRequestId: session.pendingExecutionPolicy?.id,
+      executionPolicyQueueResult: session.executionPolicyQueueResult,
+      pendingExecutionLabel:
+        session.pendingExecutionPolicy && executionLabel(session.pendingExecutionPolicy.policy),
       executionPlan: executionPlan(session),
       executionCapabilities: this.executionCapabilities.get(this.executionKey(session)),
       executionPresets,
@@ -1524,6 +1638,14 @@ export class Manager {
       else session.approvalPolicy = mode;
     }
     if (clearAuto) session.approvalPolicy = manualApprovalPolicy(session.agent);
+    if ((!revoke || clearAuto) && session.pendingExecutionPolicy) {
+      session.executionPolicyQueueResult = {
+        id: session.pendingExecutionPolicy.id,
+        state: 'superseded',
+        message: '排队的执行策略已被新的审批设置替换。',
+      };
+      delete session.pendingExecutionPolicy;
+    }
     this.store.save(session);
     this.store.event(
       id,
@@ -2390,17 +2512,27 @@ export class Manager {
     const controller = new AbortController();
     const entry = { controller, promise: Promise.resolve() };
     this.active.set(session.id, entry);
+    const ownsTurn = () => this.active.get(session.id) === entry;
     entry.promise = (async () => {
       let outcome: TaskTurnOutcome = 'failed';
       try {
-        outcome = await this.execute(session, message, controller);
+        if (persisted.pendingExecutionPolicy)
+          await this.applyPendingExecutionPolicy(session.id, ownsTurn);
+        if (!controller.signal.aborted) outcome = await this.execute(session, message, controller);
       } finally {
-        this.active.delete(session.id);
-        void this.resumeInbox();
-        this.controls.refresh(session.id);
-        if (this.store.get(session.id)?.status !== 'idle') outcome = 'failed';
-        this.tasks.turnFinished(session.id, outcome);
-        this.topics.turnFinished(message.topicUpdateId, outcome === 'completed');
+        try {
+          // Keep this session reserved until the pending change is persisted;
+          // task jobs, topic updates and inbox messages cannot start ahead of it.
+          if (this.store.get(session.id)?.pendingExecutionPolicy)
+            await this.applyPendingExecutionPolicy(session.id, ownsTurn);
+        } finally {
+          this.active.delete(session.id);
+          void this.resumeInbox();
+          this.controls.refresh(session.id);
+          if (this.store.get(session.id)?.status !== 'idle') outcome = 'failed';
+          this.tasks.turnFinished(session.id, outcome);
+          this.topics.turnFinished(message.topicUpdateId, outcome === 'completed');
+        }
       }
     })();
   }
@@ -2429,8 +2561,6 @@ export class Manager {
     controller: AbortController,
   ): Promise<TaskTurnOutcome> {
     message = this.sessionOrigin(session, message);
-    if (!session.taskId && sessionParentId(session) && !message.topicReportRequested)
-      this.topics.beginWork(session);
     session.channelContext = this.channelContext(
       { route: session.route, direct: message.direct },
       session.channelContext,
@@ -2499,6 +2629,9 @@ export class Manager {
     };
     session.status = 'running';
     this.save(session);
+    // save() merges coordinator changes, including policies applied before this turn.
+    if (!session.taskId && sessionParentId(session) && !message.topicReportRequested)
+      this.topics.beginWork(session);
     this.beginUsage(session.id, run.runId, 'turn');
     const userEvent = this.store.event(
       session.id,
@@ -5578,7 +5711,17 @@ export class Manager {
           preset: args[1],
           boundary: args[2] ?? 'inherit',
         });
-        await this.setExecutionPolicy(current.id, policy, managementRevision(current));
+        const saved = await this.setExecutionPolicy(
+          current.id,
+          policy,
+          managementRevision(current),
+        );
+        if (saved.pendingExecutionPolicy)
+          return this.send(
+            message,
+            `执行策略已排队：${saved.pendingExecutionLabel}。当前轮和已有审批不变，下一轮开始前应用。`,
+            current.id,
+          );
       } else if (sub === 'mode') {
         if (!['risk-based', 'manual', 'native'].includes(args[1] ?? '') || args.length !== 2)
           throw Error('用法：/tab approval mode risk-based|manual|native');

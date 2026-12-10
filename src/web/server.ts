@@ -377,13 +377,15 @@ export function createDashboard(manager: Manager, token: string, setup?: SetupSe
           .parse(await body(request));
         const workspace = manager.config.workspaces[data.workspace];
         if (!workspace) throw new Error('未知工作区');
-        const session = manager.store.create(
+        const session = manager.createSession(
           {
-            platform: 'local',
-            account: 'dashboard',
-            conversation: crypto.randomUUID(),
-            thread: '',
-            sender: 'local-owner',
+            route: {
+              platform: 'local',
+              account: 'dashboard',
+              conversation: crypto.randomUUID(),
+              thread: '',
+              sender: 'local-owner',
+            },
           },
           data.agent,
           workspace,

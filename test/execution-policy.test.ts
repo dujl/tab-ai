@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { chmodSync, copyFileSync, readFileSync, writeFileSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
+import { loadConfig } from '../src/config.js';
 import {
   executionPolicySchema,
   executionNativePolicy,
@@ -12,11 +13,14 @@ import {
 import { nativeApprovalPolicy, nativeApprovalReviewer } from '../src/core/approval-policy.js';
 import { approvalControlMode } from '../src/core/approval-control.js';
 import { CodexAdapter } from '../src/agents/codex.js';
+import { TraecliAdapter } from '../src/agents/traecli.js';
 import { ClaudeAdapter, type ClaudeQuery } from '../src/agents/claude.js';
 import { AgyAdapter } from '../src/agents/agy.js';
 import { until } from './helpers.js';
 import { OpenCodeAdapter } from '../src/agents/opencode.js';
 import { createDashboard } from '../src/web/server.js';
+import { Manager } from '../src/core/manager.js';
+import { Store } from '../src/core/store.js';
 import { fixture, incoming } from './helpers.js';
 import type { AgentRun, Session } from '../src/core/types.js';
 
@@ -28,7 +32,7 @@ const capabilities: ExecutionCapabilities = {
 };
 const policy = (
   preset: 'quiet' | 'ask' | 'risk' | 'native-auto' | 'inherit',
-  boundary: 'inherit' | 'workspace' | 'unrestricted' = 'inherit',
+  boundary: 'inherit' | 'read-only' | 'workspace' | 'unrestricted' = 'inherit',
 ) => executionPolicySchema.parse({ preset, boundary });
 function run(session: Session): AgentRun {
   return {
@@ -95,6 +99,137 @@ test('portable execution policies separate approval from sandbox and reject unsu
       arbitraryFlags: '--unsafe',
     }),
   );
+});
+
+test('only new TabAI TRAE sessions default to no approvals with a workspace sandbox', async () => {
+  const f = fixture(),
+    server = createDashboard(f.manager, 'token');
+  f.config.defaultAgent = 'traecli';
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const oldMessage = incoming('', 'alice', 'existing');
+    const existing = f.store.create(oldMessage.route, 'traecli', f.dir);
+    existing.approvalPolicy = 'on-request';
+    f.store.save(existing);
+
+    const fromChat = incoming('测试新会话', 'alice', 'new-trae');
+    await f.manager.receive(fromChat);
+    await f.manager.idle();
+    const fresh = f.store.current(fromChat.route)!;
+    assert.deepEqual(fresh.executionPolicy, { version: 1, preset: 'quiet', boundary: 'workspace' });
+    assert.equal(nativeApprovalPolicy(fresh), 'never');
+    assert.equal(executionSandbox(fresh), 'workspace-write');
+    assert.deepEqual(
+      f.store.stages.get(fresh.currentStageId!)?.executionPolicy,
+      fresh.executionPolicy,
+    );
+    assert.equal(f.store.get(existing.id)?.executionPolicy, undefined);
+    assert.equal(nativeApprovalPolicy(f.store.get(existing.id)!), 'on-request');
+
+    const address = server.address() as { port: number };
+    for (const agent of ['traecli', 'codex']) {
+      const response = await fetch(`http://127.0.0.1:${address.port}/api/sessions`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer token', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ agent, workspace: 'default' }),
+      });
+      assert.equal(response.status, 201);
+      const session = (await response.json()) as Session;
+      assert.deepEqual(
+        session.executionPolicy,
+        agent === 'traecli' ? fresh.executionPolicy : undefined,
+      );
+    }
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await f.cleanup();
+  }
+});
+
+test('an instance can explicitly retain the old TRAE default without changing existing sessions', async () => {
+  const f = fixture();
+  try {
+    const file = join(f.dir, 'manual-config.json');
+    writeFileSync(
+      file,
+      JSON.stringify({
+        workspaces: { default: f.dir },
+        agents: { traecli: { defaultExecutionPolicy: null } },
+      }),
+    );
+    f.config.agents.traecli = loadConfig(file).agents.traecli;
+    assert.equal(f.config.agents.traecli.defaultExecutionPolicy, null);
+    const task = await f.manager.createDashboardTask({
+      key: 'manual-trae',
+      title: '按需审批',
+      agent: 'traecli',
+    });
+    const optedOut = f.store.get(task.sessionId!)!;
+    assert.equal(optedOut.executionPolicy, undefined);
+    assert.equal(executionSandbox(optedOut), undefined);
+    assert.equal(nativeApprovalPolicy(optedOut), 'on-request');
+
+    writeFileSync(
+      file,
+      JSON.stringify({
+        workspaces: { default: f.dir },
+        agents: { traecli: { defaultExecutionPolicy: { preset: 'ask', boundary: 'read-only' } } },
+      }),
+    );
+    f.config.agents.traecli = loadConfig(file).agents.traecli;
+    const restricted = f.manager.createSession(
+      incoming('', 'alice', 'read-only'),
+      'traecli',
+      f.dir,
+    );
+    assert.deepEqual(restricted.executionPolicy, {
+      version: 1,
+      preset: 'ask',
+      boundary: 'read-only',
+    });
+    assert.equal(executionSandbox(restricted), 'read-only');
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('reset preserves the ordinary TRAE session policy for the new stage and its first turn', async () => {
+  const f = fixture();
+  try {
+    const route = incoming('').route;
+    const defaults = f.manager.createSession({ route }, 'traecli', f.dir);
+    const restricted = f.manager.createSession(
+      incoming('', 'alice', 'restricted'),
+      'traecli',
+      f.dir,
+    );
+    Object.assign(f.agent, { executionCapabilities: async () => capabilities });
+    await f.manager.setExecutionPolicy(
+      restricted.id,
+      policy('ask', 'read-only'),
+      f.manager.approvalPolicyInfo(restricted.id).revision,
+    );
+    const legacy = f.store.create(incoming('', 'alice', 'legacy').route, 'traecli', f.dir);
+    for (const [original, expected] of [
+      [defaults, policy('quiet', 'workspace')],
+      [restricted, policy('ask', 'read-only')],
+      [legacy, undefined],
+    ] as const) {
+      const fresh = await f.manager.resetSession(
+        original.id,
+        f.manager.resetInfo(original.id).revision,
+      );
+      assert.notEqual(fresh.id, original.id);
+      assert.deepEqual(fresh.executionPolicy, expected);
+      assert.deepEqual(f.store.stages.get(fresh.currentStageId!)!.executionPolicy, expected);
+      f.manager.submit(fresh.id, '重置后首轮');
+      await f.manager.idle();
+      assert.equal(f.agent.inputs.at(-1)!.session.id, fresh.id);
+      assert.deepEqual(f.agent.inputs.at(-1)!.session.executionPolicy, expected);
+    }
+  } finally {
+    await f.cleanup();
+  }
 });
 
 test('execution policy API is authenticated, session local, revision guarded and preserves native context and stage', async () => {
@@ -173,6 +308,184 @@ test('execution policy API is authenticated, session local, revision guarded and
   }
 });
 
+test('busy execution-policy command queues without approving the current turn and applies before queued input', async () => {
+  const f = fixture();
+  const route = incoming('', 'alice', 'queue').route;
+  const seen: (string | undefined)[] = [];
+  let release: (() => void) | undefined;
+  Object.assign(f.agent, {
+    executionCapabilities: async () => capabilities,
+    release: () =>
+      new Promise<void>((resolve) => {
+        release = resolve;
+      }),
+  });
+  const session = f.store.create(route, 'traecli', f.dir);
+  f.manager.tasks.adoptSession(session.id);
+  f.agent.handler = async (input) => {
+    seen.push(nativeApprovalPolicy(input.session));
+    if (seen.length === 1)
+      await input.hooks.ask(
+        { kind: 'approval', title: '确认测试', detail: 'pytest' },
+        input.signal,
+      );
+  };
+  const send = (text: string) => f.manager.receive({ ...incoming(text), route });
+  try {
+    await send('当前工作');
+    await until(() => f.manager.interactions().length === 1);
+    const old = f.manager.interactions()[0]!;
+    await send('已排队的下一轮');
+    await send('/tab approval execution ask workspace');
+    await send('/tab approval execution quiet workspace');
+    assert.ok(f.channel.sent.at(-1)?.text.includes('已排队'));
+    assert.deepEqual(
+      f.store.get(session.id)?.pendingExecutionPolicy?.policy,
+      policy('quiet', 'workspace'),
+    );
+    assert.equal(f.store.get(session.id)?.executionPolicy, undefined);
+    assert.deepEqual(
+      f.manager.interactions().map((i) => i.id),
+      [old.id],
+    );
+    assert.equal(release, undefined);
+
+    f.manager.answer(session.id, old.id, { allow: true });
+    await until(() => !!release);
+    assert.deepEqual(seen, ['on-request']);
+    release!();
+    await until(() => seen.length === 2);
+    await f.manager.idle();
+    assert.deepEqual(seen, ['on-request', 'never']);
+    assert.equal(f.store.get(session.id)?.pendingExecutionPolicy, undefined);
+    assert.equal(executionSandbox(f.store.get(session.id)!), 'workspace-write');
+  } finally {
+    release?.();
+    await f.cleanup();
+  }
+});
+
+test('an unsupported queued policy keeps the previous strategy and reports failure after the turn', async () => {
+  const f = fixture();
+  const route = incoming('', 'alice', 'queue-failure').route;
+  let finish: (() => void) | undefined;
+  Object.assign(f.agent, {
+    executionCapabilities: async () => ({ ...capabilities, presets: ['inherit', 'ask'] }),
+  });
+  const session = f.store.create(route, 'codex', f.dir);
+  f.agent.handler = async () =>
+    new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+  try {
+    await f.manager.receive({ ...incoming('当前工作'), route });
+    await until(() => !!finish);
+    const queued = await f.manager.setExecutionPolicy(
+      session.id,
+      policy('quiet', 'workspace'),
+      f.manager.approvalPolicyInfo(session.id).revision,
+    );
+    assert.deepEqual(queued.pendingExecutionPolicy, policy('quiet', 'workspace'));
+    finish!();
+    await f.manager.idle();
+    assert.equal(f.store.get(session.id)?.executionPolicy, undefined);
+    assert.equal(f.store.get(session.id)?.pendingExecutionPolicy, undefined);
+    assert.ok(f.channel.sent.some((m) => m.text.includes('执行策略未生效')));
+    const info = f.manager.approvalPolicyInfo(session.id);
+    assert.equal(info.executionPolicyQueueResult?.state, 'failed');
+    assert.match(info.executionPolicyQueueResult.message, /原策略未改变/);
+  } finally {
+    finish?.();
+    await f.cleanup();
+  }
+});
+
+test('a child session applies a saved queued policy once before its first turn after restart', async () => {
+  const f = fixture();
+  const route = incoming('', 'alice', 'restart-policy').route;
+  const parent = f.manager.createSession(incoming('', 'alice', ''), 'traecli', f.dir);
+  const existing = f.manager.createSession({ route }, 'traecli', f.dir);
+  f.manager.topics.link(existing, parent, '子会话');
+  const queuedPolicy = policy('ask', 'read-only');
+  const seen: Session['executionPolicy'][] = [];
+  let reopened: Store | undefined;
+  let manager: Manager | undefined;
+  Object.assign(f.agent, { executionCapabilities: async () => capabilities });
+  f.agent.handler = async (run) => {
+    seen.push(run.session.executionPolicy);
+    if (seen.length === 1)
+      await new Promise<void>((resolve) =>
+        run.signal.addEventListener('abort', () => resolve(), { once: true }),
+      );
+  };
+  try {
+    f.manager.submit(existing.id, '首轮');
+    await until(() => seen.length === 1);
+    await f.manager.setExecutionPolicy(
+      existing.id,
+      queuedPolicy,
+      f.manager.approvalPolicyInfo(existing.id).revision,
+    );
+    await f.manager.close();
+    reopened = new Store(f.config.dataDir);
+    assert.deepEqual(reopened.get(existing.id)?.pendingExecutionPolicy?.policy, queuedPolicy);
+    manager = new Manager(
+      f.config,
+      reopened,
+      {
+        codex: f.agent,
+        traecli: f.agent,
+        agy: f.agent,
+        claude: f.agent,
+        opencode: f.agent,
+        pi: f.agent,
+      },
+      new Map([[f.channel.id, f.channel]]),
+    );
+    manager.submit(existing.id, '重启后的新一轮');
+    await manager.idle();
+    assert.deepEqual(seen, [policy('quiet', 'workspace'), queuedPolicy]);
+    assert.equal(reopened.get(existing.id)?.pendingExecutionPolicy, undefined);
+    assert.equal(f.channel.sent.filter((m) => m.text.includes('已保存排队的执行策略')).length, 1);
+  } finally {
+    await manager?.close();
+    reopened?.close();
+    await f.cleanup();
+  }
+});
+
+test('a later explicit switch to manual supersedes an older queued no-approval policy', async () => {
+  const f = fixture();
+  const route = incoming('', 'alice', 'queue-superseded').route;
+  let finish: (() => void) | undefined;
+  Object.assign(f.agent, { executionCapabilities: async () => capabilities });
+  const session = f.store.create(route, 'traecli', f.dir);
+  session.approvalControl = { mode: 'risk-based', revision: 1 };
+  f.store.save(session);
+  f.agent.handler = async () =>
+    new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+  try {
+    await f.manager.receive({ ...incoming('当前工作'), route });
+    await until(() => !!finish);
+    const revision = () => f.manager.approvalPolicyInfo(session.id).revision;
+    await f.manager.setExecutionPolicy(session.id, policy('quiet', 'workspace'), revision());
+    await f.manager.setApprovalPolicy(session.id, 'on-request', revision(), false, 'manual');
+    finish!();
+    await f.manager.idle();
+    assert.equal(nativeApprovalPolicy(f.store.get(session.id)!), 'on-request');
+    assert.equal(approvalControlMode(f.store.get(session.id)!), 'manual');
+    assert.equal(
+      f.manager.approvalPolicyInfo(session.id).executionPolicyQueueResult?.state,
+      'superseded',
+    );
+  } finally {
+    finish?.();
+    await f.cleanup();
+  }
+});
+
 test('capability failure and a native worker race never commit a wider policy', async () => {
   const f = fixture();
   try {
@@ -209,6 +522,33 @@ test('capability failure and a native worker race never commit a wider policy', 
     );
     assert.equal(f.store.get(s.id)!.executionPolicy, undefined);
   } finally {
+    await f.cleanup();
+  }
+});
+
+test('new TRAE sessions send the default policy and do not start a turn if the receipt broadens the sandbox', async () => {
+  const f = fixture(),
+    command = join(f.dir, 'native');
+  copyFileSync(new URL('./fixtures/fake-traecli.mjs', import.meta.url), command);
+  chmodSync(command, 0o755);
+  const adapter = new TraecliAdapter(command);
+  const trace = () =>
+    readFileSync(join(f.dir, 'rpc-trace.jsonl'), 'utf8')
+      .trim()
+      .split('\n')
+      .map((s) => JSON.parse(s));
+  try {
+    const session = f.manager.createSession(incoming('', 'alice', 'new-trae'), 'traecli', f.dir);
+    await adapter.run(run(session));
+    const start = trace().find((e) => e.method === 'thread/start');
+    assert.equal(start.params.approvalPolicy, 'never');
+    assert.equal(start.params.sandbox, 'workspace-write');
+    await adapter.release(session.id);
+    writeFileSync(join(f.dir, 'execution-policy-mismatch'), '1');
+    await assert.rejects(adapter.run(run(session)), /未确认/);
+    assert.equal(trace().filter((e) => e.method === 'turn/start').length, 1);
+  } finally {
+    await adapter.close();
     await f.cleanup();
   }
 });

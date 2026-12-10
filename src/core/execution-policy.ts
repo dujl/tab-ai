@@ -11,6 +11,11 @@ export const executionPolicySchema = z
   })
   .strict();
 export type ExecutionPolicy = z.infer<typeof executionPolicySchema>;
+export const DEFAULT_TRAE_EXECUTION_POLICY = {
+  version: 1,
+  preset: 'quiet',
+  boundary: 'workspace',
+} as const satisfies ExecutionPolicy;
 export interface ExecutionCapabilities {
   presets: ExecutionPolicy['preset'][];
   boundaries: ExecutionPolicy['boundary'][];
