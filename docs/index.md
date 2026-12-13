@@ -4,7 +4,7 @@
 
 | 主题            | 文档                                                                                                                                                                                                          |
 | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 产品概念与入口  | [命名](branding.md)、[设计原则](design-principles.md)                                                                                                                                                         |
+| 产品概念与入口  | [命名、图标与机器人头像](branding.md)、[设计原则](design-principles.md)                                                                                                                                       |
 | 安装与接入      | [从源码或包开始](installation.md)、[配置](configuration.md)、[首次接入](onboarding.md)、[微信与企微](wechat-wecom.md)                                                                                         |
 | 任务与协作      | [任务编排](task-orchestration.md)、[Web/IM 双入口](dual-entry-tasks.md)、[交付与经验](session-reports.md)、[Agent 接力](agent-relay.md)                                                                       |
 | 界面            | [Dashboard](dashboard.md)、[任务结构](unified-tasks-and-structure.md)、[树形投影](session-tree-design.md)                                                                                                     |
@@ -29,3 +29,5 @@
 完整安装包包含本目录及根目录的贡献与安全说明；使用时结合 package.json 版本核对相应能力。
 
 - [会话执行策略](execution-policy.md)：各 Agent 的审批、执行范围、能力发现与生效核验。
+- [只有手机时怎样继续工作台任务](mobile-takeover.md)说明私聊接手、单项申请、连续对话和个人工作区设置。
+- [任务工作台操作](dashboard.md#任务工作台)介绍如何用 `tab-ai dashboard --work` 打开网页、设置首轮模型并从手机接续。

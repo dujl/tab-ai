@@ -120,7 +120,7 @@ test('ordinary legacy topics and new nested sessions form one tree, retaining de
   );
 });
 
-test('task roots retain their own acceptance hierarchy while navigation nests them under a persisted ordinary source', () => {
+test('a chat source is provenance, not a parent of an independent task', () => {
   const tree = buildSessionTree({
     sessions: [session('source'), session('root-session'), session('child-session')],
     tasks: [
@@ -128,14 +128,13 @@ test('task roots retain their own acceptance hierarchy while navigation nests th
       task('child', 'child-session', 'root'),
     ],
   });
-  assert.equal(tree.roots.length, 1);
-  assert.equal(tree.roots[0].key, 'session:source');
-  assert.equal(tree.nodes.get('task:root').parentKey, 'session:source');
+  assert.equal(tree.roots.length, 2);
+  assert.equal(tree.nodes.get('task:root').parentKey, undefined);
   assert.equal(tree.nodes.get('task:child').parentKey, 'task:root');
   assert.equal(tree.nodes.get('task:root').task.parentId, undefined);
   assert.deepEqual(
     [...filterSessionTree(tree, { query: 'child' }).visible],
-    ['task:child', 'task:root', 'session:source'],
+    ['task:child', 'task:root'],
   );
 });
 
@@ -154,4 +153,19 @@ test('bad ordinary links remain inspectable as roots and cannot forge cross-chat
   assert.equal(new Set(visit(tree.roots)).size, 4);
   assert.ok(tree.nodes.get('session:orphan').anomaly);
   assert.ok(tree.nodes.get('session:foreign').anomaly);
+});
+
+test('history content hits keep their ancestor path, scope and status filters', () => {
+  const tree = buildSessionTree({
+    sessions: [session('a'), session('b', 'closed'), session('plain')],
+    tasks: [task('parent', 'a'), task('child', 'b', 'parent')],
+  });
+  const search = { query: '旧的业务需求', hits: new Map([['task:child', {}]]) };
+  const filtered = filterSessionTree(tree, { ...search, status: 'closed' });
+  assert.deepEqual([...filtered.matches], ['task:child']);
+  assert.deepEqual([...filtered.visible], ['task:child', 'task:parent']);
+  assert.equal(filterSessionTree(tree, { ...search, status: 'idle' }).matches.size, 0);
+  assert.equal(filterSessionTree(tree, { ...search, bot: 'other' }).matches.size, 0);
+  tree.nodes.get('session:plain').record = { objective: '会话首条消息' };
+  assert.deepEqual([...filterSessionTree(tree, { query: '首条消息' }).matches], ['session:plain']);
 });

@@ -4,26 +4,33 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>tab-ai · Agent 工作台</title>
+    <link rel="icon" type="image/png" href="/tab-ai.png" />
+    <link rel="apple-touch-icon" href="/tab-ai.png" />
+    <script src="/theme.js"></script>
     <link rel="stylesheet" href="/style.css" />
+    <link rel="stylesheet" href="/workbench.css" />
   </head>
   <body>
+    <div class="appbar">
+      <a class="brand" href="/"
+        ><img class="mark" src="/tab-ai.png" width="32" height="32" alt="" />tab-ai</a
+      >
+      <nav id="navigation" aria-label="主导航"></nav>
+      <a class="setup-link" id="switch-client" href="/work">任务工作台 ↗</a
+      ><a class="setup-link" href="/setup">接入机器人 ↗</a>
+    </div>
     <div class="shell">
       <aside>
-        <a class="brand" href="/"
-          ><span class="mark">T/</span><span>tab-ai<small>TASK · AGENT · BOT</small></span></a
-        >
-        <nav id="navigation" aria-label="Main navigation"></nav>
         <div class="new-actions"><button id="new" class="primary wide">＋ 新建任务</button></div>
-        <a class="setup-link" href="/setup">接入机器人 ↗</a>
         <button
           id="toggle-browser"
           class="mobile-browser-toggle"
-          aria-expanded="true"
+          aria-expanded="false"
           aria-controls="session-browser"
         >
           切换任务 ▾
         </button>
-        <section id="session-browser" class="session-browser">
+        <section id="session-browser" class="session-browser mobile-collapsed">
           <div class="section-label">任务 <span id="count">0</span></div>
           <div id="session-filters" class="session-filters"></div>
           <div id="sessions" class="session-list" role="list" aria-label="任务列表"></div>
@@ -33,18 +40,23 @@
       <main>
         <header>
           <div>
-            <div id="page-eyebrow" class="eyebrow">TAB-AI / OVERVIEW</div>
-            <h1 id="title">你的 Agent，原生运行。</h1>
-            <p id="subtitle">从终端到团队聊天，让工作保持连续。</p>
+            <h1 id="title">工作总览</h1>
+            <p id="subtitle">查看任务进度，处理审批和提问。</p>
           </div>
-          <div class="connection">
-            <i id="connection-dot"></i><span id="connection-label">连接中</span>
-          </div>
+          <details class="connection">
+            <summary>
+              <i id="connection-dot" class="pending"></i>
+              <span
+                ><span id="connection-label">正在连接服务器</span
+                ><small id="connection-host"></small
+              ></span>
+            </summary>
+            <div class="connection-details">
+              <div id="connection-sync">等待首次同步</div>
+              <div id="connection-bots"></div>
+            </div>
+          </details>
         </header>
-        <p class="brand-slogan">
-          Every task evolves. Any agent runs it (Codex, OpenCode, Claude Code…); any bot drives it
-          (Feishu, WeCom, DingTalk, WeChat…).
-        </p>
         <div id="error" class="error" role="alert" hidden></div>
         <section id="overview-page">
           <div id="metrics" class="metrics"></div>
@@ -60,19 +72,19 @@
           <div id="attention"></div>
         </section>
         <section id="task-context" hidden>
-          <div id="task-breadcrumbs" class="breadcrumbs" aria-label="任务路径"></div>
           <div class="session-hierarchy-actions">
-            <button id="create-child-session" class="primary" type="button">＋ 新增子任务</button>
+            <div id="task-breadcrumbs" class="breadcrumbs" aria-label="任务路径"></div>
+            <button id="create-child-session" type="button">＋ 新增子任务</button>
           </div>
           <div class="task-context-bar">
             <div id="task-states"></div>
             <div id="task-tabs" class="task-tabs" aria-label="任务视图"></div>
           </div>
         </section>
-        <section id="token-usage-panel" class="usage-panel" hidden>
+        <details id="token-usage-panel" class="usage-panel" hidden>
+          <summary>Token 用量 <span id="token-usage-context" class="usage-context"></span></summary>
           <div class="usage-header">
             <div class="usage-title-group">
-              <h2>Token 用量</h2>
               <span id="token-usage-scope" class="usage-badge" hidden></span>
               <span id="token-usage-lifecycle" class="usage-badge is-muted" hidden></span>
             </div>
@@ -82,10 +94,7 @@
             </div>
           </div>
           <div class="usage-context-strip">
-            <div class="usage-context-row">
-              <p id="token-usage-context" class="usage-context"></p>
-              <span id="token-usage-context-meta" class="footnote usage-context-meta"></span>
-            </div>
+            <span id="token-usage-context-meta" class="footnote usage-context-meta"></span>
             <div id="token-usage-progress" class="usage-bar" hidden></div>
           </div>
           <div id="token-usage-summary"></div>
@@ -97,7 +106,7 @@
             <div id="token-usage-runs"></div>
             <button id="token-usage-more" type="button" hidden>加载更早轮次</button>
           </details>
-        </section>
+        </details>
         <section id="task-detail" class="task-detail" hidden></section>
         <section id="records-panel" class="records-panel" hidden>
           <div class="panel-heading">
@@ -137,8 +146,7 @@
         </section>
         <section id="agents-page" hidden>
           <div class="panel-heading">
-            <h2>原生 Agents</h2>
-            <span class="muted">执行者、原生配置与能力</span>
+            <h2>可用执行者</h2>
           </div>
           <div id="agents" class="bot-grid"></div>
         </section>
@@ -150,16 +158,11 @@
           <div id="channels" class="bot-grid"></div>
         </section>
         <section id="empty" class="empty">
-          <div class="large-mark">T/</div>
-          <h2>从一个任务开始，逐层推进。</h2>
+          <h2>选择或新建任务</h2>
           <p>
-            启动 Codex、Claude Code 或 OpenCode，会话、工具与配置仍留在本机。<br />需要完整终端交互时，随时交回原生
-            CLI。
+            从任务列表恢复会话，或创建独立任务并指定执行者。<br />如需跨端协作，请在创建时选择手机入口。
           </p>
-          <button id="empty-new" class="primary">创建第一个任务 ↗</button>
-          <div class="principles">
-            <span>01 / 原文透传</span><span>02 / 原生审批</span><span>03 / 会话可恢复</span>
-          </div>
+          <button id="empty-new" class="primary">＋ 新建任务</button>
         </section>
         <section id="workspace" hidden>
           <div class="toolbar">
@@ -168,29 +171,27 @@
               ><span id="source" class="source"></span>
             </div>
             <div class="actions">
-              <button id="native">交回终端 ↗</button
-              ><button id="attach" hidden>已退出终端，交回</button
-              ><button id="open-session" hidden>恢复对话</button
-              ><button id="close-session">关闭对话</button
-              ><button id="stop" class="danger" disabled>停止</button>
+              <button id="attach" hidden>已退出终端，交回</button>
+              <button id="open-session" hidden>恢复对话</button>
+              <button id="stop" class="danger" disabled>停止</button>
             </div>
           </div>
-          <div class="toolbar">
-            <span id="session-settings-summary">沿用原生配置</span>
+          <details class="session-tools">
+            <summary>会话管理 · 目录、审批、上下文与终端</summary>
             <div class="actions">
-              <button id="approval-policy-quick">审批策略</button
-              ><button id="workspace-settings">切换工作目录</button
-              ><button id="session-settings">模型 / 思考</button
-              ><button id="agent-relay">Agent 接力与阶段</button
-              ><button id="reset-session">重置上下文</button
-              ><button id="compact-session">压缩会话</button
-              ><button id="session-loops">循环管理</button>
+              <button id="approval-policy-quick">审批策略</button>
+              <button id="workspace-settings">切换工作目录</button>
+              <button id="reset-session">重置上下文</button>
+              <button id="compact-session">压缩会话</button>
+              <button id="session-loops">循环管理</button>
+              <button id="native">交回终端 ↗</button>
+              <button id="close-session">关闭对话</button>
             </div>
-          </div>
-          <details id="session-instructions">
-            <summary>执行附加指令</summary>
-            <p class="footnote">首次任务开始后固定，恢复后继续使用；不属于对话消息。</p>
-            <pre id="instructions-text"></pre>
+            <details id="session-instructions">
+              <summary>执行附加指令</summary>
+              <p class="footnote">首次任务开始后固定，恢复后继续使用；不属于对话消息。</p>
+              <pre id="instructions-text"></pre>
+            </details>
           </details>
           <div id="native-info" class="native-info" hidden></div>
           <aside id="initial-task" class="initial-task" hidden>
@@ -213,12 +214,18 @@
           <div id="messages" class="messages" aria-live="polite"></div>
           <div id="conversation-interactions"><div id="interactions"></div></div>
           <form id="composer">
-            <div id="compose-target" class="compose-target"></div>
-            <label for="prompt" class="sr-only">发送给 Agent 的原文</label
-            ><textarea id="prompt" placeholder="告诉 Agent 你想做什么…" rows="3"></textarea>
+            <div class="compose-info">
+              <div id="compose-target" class="compose-target"></div>
+              <span id="compose-hint">原文发送 · 不附加管理提示词</span>
+            </div>
+            <label for="prompt" class="sr-only">发送给 Agent 的原文</label>
+            <textarea id="prompt" placeholder="输入任务要求或后续指令…" rows="2"></textarea>
             <div class="composer-bottom">
-              <span id="compose-hint">原文发送 · 不附加管理提示词</span
-              ><button id="send" class="primary" type="submit">发送 ↗</button>
+              <button id="agent-relay" type="button">Agent 接力</button>
+              <button id="session-settings" type="button">
+                模型 / 思考 <span id="session-settings-summary">沿用原生配置</span>
+              </button>
+              <button id="send" class="primary" type="submit">发送 ↗</button>
             </div>
           </form>
         </section>
@@ -360,26 +367,107 @@
         </div>
       </form>
     </dialog>
-    <dialog id="task-dialog">
+    <dialog id="work-create" aria-labelledby="work-create-title">
+      <form id="work-form">
+        <div class="work-head">
+          <h2 id="work-create-title">新建任务</h2>
+          <button type="button" id="work-cancel" aria-label="关闭新建任务">关闭</button>
+        </div>
+        <p id="work-context" class="footnote"></p>
+        <div class="work-fields">
+          <label
+            >工作目录或别名<input
+              id="work-dir"
+              required
+              list="work-dirs"
+              maxlength="4096"
+              autocomplete="off"
+          /></label>
+          <datalist id="work-dirs"></datalist>
+          <label>手机入口<select id="work-source"></select></label>
+        </div>
+        <p class="work-note" id="work-visibility"></p>
+        <label id="work-pin-label" hidden
+          ><input type="checkbox" id="work-pin" />将此私聊设为本机常用入口</label
+        >
+        <div class="work-presets" aria-label="执行预设">
+          <button type="button" data-preset="quick">快速问答</button>
+          <button type="button" data-preset="deep">深入分析</button>
+          <button type="button" data-preset="review">独立评审</button>
+        </div>
+        <label for="work-goal">任务目标</label>
+        <div class="work-box">
+          <textarea
+            id="work-goal"
+            rows="4"
+            maxlength="8000"
+            placeholder="输入要完成的工作，Shift + Enter 换行…"
+            autofocus
+          ></textarea>
+          <div class="work-selectors">
+            <select id="work-agent" aria-label="执行者"></select>
+            <button type="button" id="work-load">选择模型 ▾</button>
+            <select id="work-model" aria-label="模型" hidden></select>
+            <select id="work-effort" aria-label="思考深度" hidden></select>
+          </div>
+        </div>
+        <p class="work-note" id="work-model-info" role="status"></p>
+        <details id="work-extra">
+          <summary>标题与验收条件</summary>
+          <label
+            >任务标题<input id="work-name" maxlength="60" placeholder="默认取首行内容"
+          /></label>
+          <label
+            >验收条件<textarea
+              id="work-criteria"
+              maxlength="4000"
+              rows="2"
+              placeholder="按目标完成并提供可核验成果"
+            ></textarea>
+          </label>
+        </details>
+        <p id="work-error" class="form-error" role="alert"></p>
+        <div class="dialog-actions">
+          <button id="work-save" type="submit" value="defer">仅创建</button>
+          <button id="work-next" type="submit" value="next">发送并新建</button>
+          <button id="work-start" class="primary" type="submit" value="start">创建并发送 ↗</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="task-dialog" aria-labelledby="task-form-title">
       <form id="task-form">
-        <div class="eyebrow">TASK ORCHESTRATION</div>
         <h2 id="task-form-title">新建任务</h2>
         <p id="task-form-note"></p>
-        <label>标题<input id="task-title-input" required maxlength="60" /></label
-        ><label id="task-source-label">IM 入口来源<select id="task-source"></select></label
-        ><label
-          >Agent<select id="task-agent">
-            <option value="codex">Codex</option>
-            <option value="traecli">TRAE CLI</option>
-            <option value="agy">Antigravity CLI</option>
-            <option value="claude">Claude Code</option>
-            <option value="opencode">OpenCode</option>
-            <option value="pi">Pi</option>
-          </select></label
-        ><label id="task-workspace-label"
-          >工作目录或别名<input id="task-workspace-input" maxlength="4096" /></label
-        ><label
-          >任务目标<textarea id="task-objective-input" rows="4" maxlength="8000"></textarea></label
+        <div class="task-fields">
+          <label
+            >标题<input
+              id="task-title-input"
+              required
+              maxlength="60"
+              placeholder="例如，重构订单模块"
+          /></label>
+          <label
+            >执行者 · Agent<select id="task-agent">
+              <option value="codex">Codex</option>
+              <option value="traecli">TRAE CLI</option>
+              <option value="agy">Antigravity CLI</option>
+              <option value="claude">Claude Code</option>
+              <option value="opencode">OpenCode</option>
+              <option value="pi">Pi</option>
+            </select></label
+          >
+          <label id="task-source-label">手机入口<select id="task-source"></select></label>
+          <label id="task-workspace-label"
+            >工作目录或别名<input id="task-workspace-input" maxlength="4096"
+          /></label>
+        </div>
+        <label
+          >任务目标<textarea
+            id="task-objective-input"
+            rows="3"
+            maxlength="8000"
+            placeholder="希望执行者完成什么？"
+          ></textarea></label
         ><label
           >验收标准<textarea
             id="task-criteria-input"
@@ -396,7 +484,7 @@
         ><label class="task-start-option"
           ><input id="task-start-now" type="checkbox" />创建后立即执行</label
         >
-        <p class="footnote">未勾选时只建立任务，等待补充目标或发送第一条要求。</p>
+        <p class="footnote">不勾选时，创建后等待你发送第一条要求。</p>
         <p id="task-form-error" class="form-error" role="alert"></p>
         <div class="dialog-actions">
           <button id="task-cancel-form" type="button">取消</button

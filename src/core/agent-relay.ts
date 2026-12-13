@@ -26,6 +26,8 @@ export const relayInput = z
   .object({
     agent: agentKindSchema,
     settings: agentSettingsSchema.optional(),
+    expectedStageId: z.string().uuid().optional(),
+    expectedRevision: z.number().int().nonnegative().optional(),
     key: z.string().min(1).max(200),
     continueTask: z.boolean().default(false),
     instructions: z.string().trim().max(8000).default(''),
@@ -135,6 +137,141 @@ export class AgentRelay {
     );
     this.host.refresh(id);
   }
+  private async validateTarget(session: Session, input: AgentStage) {
+    const transferredPolicy = input.executionPolicy;
+    const adapter = this.agents[input.agent];
+    if (!adapter) throw Error('目标 Agent 未配置');
+    if (transferredPolicy) {
+      if (!adapter.executionCapabilities) throw Error('目标 Agent 无法核验接续的执行策略');
+      validateExecutionPolicy(
+        transferredPolicy,
+        await adapter.executionCapabilities(
+          { ...session, agent: input.agent, nativeId: undefined },
+          AbortSignal.timeout(15_000),
+        ),
+      );
+    }
+    if (adapter.models) {
+      const probe = {
+        ...session,
+        agent: input.agent,
+        nativeId: undefined,
+        settings: input.settings,
+        approvalPolicy: input.approvalPolicy,
+        executionPolicy: transferredPolicy,
+        codexDeveloperInstructions: undefined,
+        traecliDeveloperInstructions: undefined,
+      };
+      const models = await adapter.models(probe, AbortSignal.timeout(20_000));
+      if (!models.length) throw Error('目标 Agent 没有可用模型');
+      if (input.settings) {
+        const model = models.find(
+          (m) =>
+            m.id === input.settings!.model &&
+            (input.settings!.provider === undefined || m.provider === input.settings!.provider),
+        );
+        if (
+          !model ||
+          (input.settings.effort && !model.efforts.some((e) => e.id === input.settings!.effort))
+        )
+          throw Error('目标模型或思考深度不可用');
+      }
+    } else if (input.settings) throw Error('目标 Agent 无法校验模型设置');
+  }
+  private bindStage(session: Session, stage: AgentStage) {
+    const id = session.id;
+    session.currentStageId = stage.id;
+    session.agent = stage.agent;
+    session.executionRevision = (session.executionRevision ?? 0) + 1;
+    session.settings = stage.settings;
+    session.settingsRevision = (session.settingsRevision ?? 0) + 1;
+    for (const key of [
+      'nativeId',
+      'tokenUsage',
+      'tokenLedger',
+      'contextUsageInvalidated',
+      'lastCompactionTokens',
+      'codexDeveloperInstructions',
+      'traecliDeveloperInstructions',
+      'codexTaskTools',
+      'traecliTaskTools',
+    ] as const)
+      delete session[key];
+    // Native policy names belong to the target backend. Pin the app-server
+    // default so legacy preference recovery cannot restore a source policy.
+    this.store.approvals.revoke(id);
+    session.executionPolicy = stage.executionPolicy;
+    if (session.approvalControl)
+      session.approvalControl = {
+        mode: stage.executionPolicy
+          ? executionControl(stage.executionPolicy)
+          : stage.approvalPolicy
+            ? 'native'
+            : session.approvalControl.mode,
+        revision: session.approvalControl.revision + 1,
+      };
+    delete session.nativeApprovalState;
+    session.approvalPolicy = stage.executionPolicy
+      ? undefined
+      : (stage.approvalPolicy ?? nativeApprovalPolicy({ agent: stage.agent }));
+    session.status = 'idle';
+    this.store.save(session);
+    if (session.taskId) {
+      const task = this.store.taskRecord(session.taskId)!;
+      task.agent = stage.agent;
+      this.store.saveTask(task);
+    }
+  }
+  // A deferred first turn has no context to hand off. Never use this for a
+  // reset, a reopened session or a draft that gained work during the probe.
+  async switchDraft(id: string, agent: AgentKind, stageId: string, revision: number) {
+    const check = () => {
+      this.host.assertIdle(id);
+      const session = this.store.get(id)!;
+      const task = session.taskId && this.store.taskRecord(session.taskId);
+      const stages = this.store.stages.list(id);
+      const stage = stages.find((s) => s.id === stageId);
+      if (
+        !task ||
+        task.sessionId !== id ||
+        !task.deferred ||
+        task.state !== 'waiting' ||
+        session.nativeId ||
+        session.currentStageId !== stageId ||
+        (session.settingsRevision ?? 0) !== revision ||
+        !stage ||
+        stage.state !== 'active' ||
+        stage.reason !== 'initial' ||
+        stage.transition ||
+        stage.nativeId ||
+        this.store.relayEvidenceId(id) ||
+        stages.some((s) => s.state === 'preparing' || s.transition?.queue.length)
+      )
+        throw Error('任务已有执行记录或配置已变化，请刷新后重新选择 Agent。');
+      return { session, stage };
+    };
+    const { session, stage } = check();
+    if (agent === session.agent) return;
+    const fingerprint = this.fingerprint(session);
+    await this.validateTarget(session, {
+      ...stage,
+      agent,
+      settings: undefined,
+      approvalPolicy: undefined,
+    });
+    this.store.atomic(() => {
+      const { session, stage } = check();
+      if (this.fingerprint(session) !== fingerprint) throw Error('任务已变化，请重新选择 Agent。');
+      stage.agent = agent;
+      stage.settings = undefined;
+      stage.approvalPolicy = undefined;
+      stage.executionPolicy = session.executionPolicy;
+      this.store.stages.save(stage);
+      this.bindStage(session, stage);
+    });
+    this.host.changed(id);
+    this.host.refresh(id);
+  }
   async prepare(id: string, raw: unknown): Promise<AgentStage> {
     const input = relayInput.parse(raw),
       session = this.store.get(id);
@@ -156,6 +293,12 @@ export class AgentRelay {
         throw Error('此请求 key 已用于不同的接力设置');
       return existing;
     }
+    if (
+      (input.expectedStageId !== undefined && session.currentStageId !== input.expectedStageId) ||
+      (input.expectedRevision !== undefined &&
+        (session.settingsRevision ?? 0) !== input.expectedRevision)
+    )
+      throw Error('其他端已更改执行配置，请刷新后重新选择。');
     this.host.assertIdle(id);
     if (
       input.approvalPolicy &&
@@ -200,44 +343,7 @@ export class AgentRelay {
       };
     this.store.stages.save(stage);
     try {
-      const adapter = this.agents[input.agent];
-      if (!adapter) throw Error('目标 Agent 未配置');
-      if (transferredPolicy) {
-        if (!adapter.executionCapabilities) throw Error('目标 Agent 无法核验接续的执行策略');
-        validateExecutionPolicy(
-          transferredPolicy,
-          await adapter.executionCapabilities(
-            { ...session, agent: input.agent, nativeId: undefined },
-            AbortSignal.timeout(15_000),
-          ),
-        );
-      }
-      if (adapter.models) {
-        const probe = {
-          ...session,
-          agent: input.agent,
-          nativeId: undefined,
-          settings: input.settings,
-          approvalPolicy: input.approvalPolicy,
-          executionPolicy: transferredPolicy,
-          codexDeveloperInstructions: undefined,
-          traecliDeveloperInstructions: undefined,
-        };
-        const models = await adapter.models(probe, AbortSignal.timeout(20_000));
-        if (!models.length) throw Error('目标 Agent 没有可用模型');
-        if (input.settings) {
-          const model = models.find(
-            (m) =>
-              m.id === input.settings!.model &&
-              (input.settings!.provider === undefined || m.provider === input.settings!.provider),
-          );
-          if (
-            !model ||
-            (input.settings.effort && !model.efforts.some((e) => e.id === input.settings!.effort))
-          )
-            throw Error('目标模型或思考深度不可用');
-        }
-      } else if (input.settings) throw Error('目标 Agent 无法校验模型设置');
+      await this.validateTarget(session, stage);
       this.host.assertIdle(id);
       if (
         this.store.stages.get(stage.id)?.state !== 'preparing' ||
@@ -320,47 +426,7 @@ export class AgentRelay {
         stage!.transition!.phase = 'awaiting_input';
         this.store.stages.save(stage!);
         session!.archivedTokenUsage = archiveSessionUsage(this.host.usage(session!), 'relay');
-        session!.currentStageId = stageId;
-        session!.agent = stage!.agent;
-        session!.executionRevision = (session!.executionRevision ?? 0) + 1;
-        session!.settings = stage!.settings;
-        session!.settingsRevision = (session!.settingsRevision ?? 0) + 1;
-        for (const key of [
-          'nativeId',
-          'tokenUsage',
-          'tokenLedger',
-          'contextUsageInvalidated',
-          'lastCompactionTokens',
-          'codexDeveloperInstructions',
-          'traecliDeveloperInstructions',
-          'codexTaskTools',
-          'traecliTaskTools',
-        ] as const)
-          delete session![key];
-        // Native policy names belong to the target backend. Pin the app-server
-        // default so legacy preference recovery cannot restore a source policy.
-        this.store.approvals.revoke(id);
-        session!.executionPolicy = stage!.executionPolicy;
-        if (session!.approvalControl)
-          session!.approvalControl = {
-            mode: stage!.executionPolicy
-              ? executionControl(stage!.executionPolicy)
-              : stage!.approvalPolicy
-                ? 'native'
-                : session!.approvalControl.mode,
-            revision: session!.approvalControl.revision + 1,
-          };
-        delete session!.nativeApprovalState;
-        session!.approvalPolicy = stage!.executionPolicy
-          ? undefined
-          : (stage!.approvalPolicy ?? nativeApprovalPolicy({ agent: stage!.agent }));
-        session!.status = 'idle';
-        this.store.save(session!);
-        if (session!.taskId) {
-          const task = this.store.taskRecord(session!.taskId)!;
-          task.agent = stage!.agent;
-          this.store.saveTask(task);
-        }
+        this.bindStage(session!, stage!);
         this.store.reports.use(report.id, 'agent_handoff', stageId);
         const changed = this.store.event(
           id,

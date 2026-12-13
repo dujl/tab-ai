@@ -1,0 +1,807 @@
+import { createWorkNavigation, doneCount, recentAt, byProgress } from './work-navigation.js';
+import { createWorkSettings } from './work-settings.js';
+import { taskPath } from './task-structure.js';
+import { createContinuity, chatLabel } from './continuity.js';
+// /work shares the dashboard's authenticated state, transcript and task actions.
+const $ = (id) => document.getElementById(id);
+const read = (key) => {
+  try {
+    return localStorage.getItem('tab-ai-work-' + key) || '';
+  } catch {
+    return '';
+  }
+};
+const save = (key, value) => {
+  try {
+    localStorage.setItem('tab-ai-work-' + key, value);
+  } catch {}
+};
+const shortTime = (time) =>
+  new Date(time).toLocaleString(
+    'zh-CN',
+    new Date(time).toDateString() === new Date().toDateString()
+      ? { hour: '2-digit', minute: '2-digit' }
+      : { month: 'short', day: 'numeric' },
+  );
+const dirName = (path) => path?.split(/[/\\]/).filter(Boolean).at(-1) || path;
+const effortNames = {
+  minimal: '最低',
+  low: '低',
+  medium: '中',
+  high: '高',
+  xhigh: '极高',
+  max: '最高',
+};
+
+export function createWorkbench({
+  api,
+  refresh,
+  selectSession,
+  openTaskForm,
+  taskCreationKey,
+  sessionDisplayTitle,
+  platforms,
+  current,
+  search,
+  historySearch,
+  filters,
+  clearFilters,
+  buttons: { el, button },
+  choose,
+}) {
+  document.body.classList.add('workbench');
+  document.title = '工作台 · tab-ai';
+  const empty = $('empty');
+  const badge = el('img', 'work-badge');
+  badge.src = '/tab-ai.png';
+  badge.alt = '';
+  empty.prepend(badge);
+  empty.querySelector('h2').textContent = '开始第一项任务';
+  empty.querySelector('p').textContent = '选择工作目录和执行者。关联手机入口后，离开电脑也能继续。';
+  const setup = el('a', 'button-link', '接入机器人 ↗');
+  setup.href = '/setup';
+  const welcome = el('div', 'work-presets');
+  welcome.append($('empty-new'), setup);
+  empty.append(welcome);
+  const brand = document.querySelector('.brand');
+  brand.href = '/work';
+  $('switch-client').textContent = '管理页 ↗';
+  const bar = document.querySelector('.appbar');
+  const lookup = el('label', 'work-lookup');
+  search.placeholder = '用一句话搜任务目标或历史对话';
+  lookup.append(search, el('kbd', '', '⌘ K'));
+  bar.insertBefore(lookup, $('switch-client'));
+  const phone = createContinuity({ api, refresh, current, selectSession, platforms, el, button });
+  bar.insertBefore(phone.launch, $('switch-client'));
+  const filter = el('details', 'work-filter');
+  filters.before(filter);
+  filter.append(el('summary', '', '筛选'), filters);
+  filters.querySelector('.task-list-scope').remove();
+  filters.querySelector('.task-scope-label').remove();
+  const rail = document.querySelector('.aside-bottom');
+  rail.replaceChildren(document.querySelector('.connection'));
+  $('new').append(el('kbd', '', '⌥ N'));
+  const context = $('task-context'),
+    info = el('details', 'work-info'),
+    graph = el('div', 'work-children');
+  const heading = el('div', 'work-path'),
+    trail = el('div', 'work-trail');
+  const foldedChildren = new Set();
+  const title = $('title'),
+    status = el('span', 'work-status'),
+    line = el('div', 'work-title');
+  title.before(line);
+  line.append(title, status);
+  $('subtitle').before(heading);
+  line.before(trail);
+  const meta = el('div', 'work-meta');
+  info.append(
+    el('summary', '', '任务详情'),
+    meta,
+    document.querySelector('.session-hierarchy-actions'),
+    $('token-usage-panel'),
+    document.querySelector('.session-tools'),
+  );
+  context.prepend(graph);
+  context.after(info);
+  const toolbar = document.querySelector('#workspace .toolbar');
+  const stop = $('stop');
+  stop.type = 'button';
+  $('send').before(stop);
+  info.append(toolbar);
+  const actions = el('div', 'work-actions');
+  const toggle = button(
+    '任务详情',
+    () => {
+      info.open = !info.open;
+    },
+    'work-toggle',
+  );
+  const add = button('＋ 子任务', () => $('create-child-session').click());
+  actions.append(add, toggle);
+  document.querySelector('.task-context-bar').append(actions);
+  info.ontoggle = () => toggle.setAttribute('aria-expanded', String(info.open));
+  $('session-settings').hidden = true;
+  $('agent-relay').textContent = '接力设置与记录…';
+  toolbar.append($('agent-relay'));
+  const sourceLabel = (n) =>
+    n.route.platform === 'local' ? '工作台' : platforms[n.route.platform] || n.route.platform;
+  const name = (id) => current().agentCatalog.find((a) => a.id === id)?.name || id;
+  const drafts = new Map();
+  let selected, lastSummary, lastView;
+  $('prompt').addEventListener('input', () => {
+    if (!selected) return;
+    drafts.set(selected, $('prompt').value.trim().length > 0);
+    markDrafts();
+  });
+  function markDrafts() {
+    for (const entry of $('sessions').querySelectorAll('[data-node-key]')) {
+      entry.classList.toggle('has-draft', !!drafts.get(entry.dataset.nodeKey));
+    }
+  }
+  function unfold() {
+    $('session-browser').classList.remove('mobile-collapsed');
+    $('toggle-browser').setAttribute('aria-expanded', 'true');
+  }
+  search.addEventListener('input', unfold);
+  search.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Enter' || e.key === 'ArrowDown') {
+      e.preventDefault();
+      historySearch.whenReady(() => {
+        if (document.activeElement !== search) return;
+        const first = $('sessions').querySelector('[data-node-key]');
+        if (e.key === 'Enter') first?.click();
+        else first?.focus();
+      });
+    }
+    if (e.key === 'Escape') {
+      search.value = '';
+      search.oninput();
+      search.blur();
+    }
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.repeat || document.querySelector('dialog[open]')) return;
+    if ((e.metaKey || e.ctrlKey) && e.code === 'KeyK') {
+      e.preventDefault();
+      unfold();
+      search.select();
+    } else if (e.altKey && e.code === 'KeyN') {
+      e.preventDefault();
+      openTaskForm();
+    } else if (e.target === $('prompt') && e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      if (!$('send').disabled) $('composer').requestSubmit();
+    }
+  });
+  const navigation = createWorkNavigation({
+    el,
+    button,
+    filter,
+    choose,
+    read,
+    save,
+    clearFilters,
+    markDrafts,
+    shortTime,
+    unfold,
+  });
+  const settings = createWorkSettings({ api, refresh, el, button, name, effortNames });
+  const { sidebar } = navigation;
+  line.append(navigation.pin, navigation.locate);
+  function displayOrigin(n) {
+    const s = n.session;
+    const channel = current().channels.find((c) => c.id === n.route.account);
+    if (n.route.platform === 'local') {
+      meta.append(button('查看手机接续入口', phone.open));
+      return;
+    }
+    meta.append(
+      el(
+        'p',
+        '',
+        [sourceLabel(n), channel?.displayName, s?.imEntry?.detail].filter(Boolean).join(' · '),
+      ),
+    );
+    if (n.task?.link && /^https:\/\/applink\.(feishu\.cn|larksuite\.com)\//.test(n.task.link)) {
+      const a = el('a', 'button-link', '进入飞书话题 ↗');
+      a.href = n.task.link;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      meta.append(a);
+    } else if (s && ['wechat', 'dingtalk', 'wecom'].includes(n.route.platform)) {
+      const cmd = '/tab to ' + s.id.slice(0, 8) + ' ';
+      const command = el('code', '', cmd + '补充要求');
+      const copy = button('复制定向命令', async () => {
+        try {
+          await navigator.clipboard.writeText(cmd);
+          copy.textContent = '已复制';
+        } catch {
+          copy.textContent = '请选择左侧命令复制';
+        }
+      });
+      meta.append(command, copy);
+    }
+  }
+  function render({ tree, view, tab, node: n, nodeState, inbox }) {
+    phone.update(view === 'tasks' ? n : undefined);
+    const state = current(),
+      show = view === 'tasks' && !!n;
+    settings(show && tab === 'conversation' ? n : undefined, state);
+    trail.hidden = navigation.pin.hidden = !show;
+    if (!show) navigation.locate.hidden = true;
+    else navigation.locate.hidden = navigation.inTree();
+    document.body.dataset.view = view;
+    $('navigation').querySelector('[data-view="overview"]').textContent =
+      '动态' + (inbox.attention.length ? ' · ' + inbox.attention.length : '');
+    if (view === 'overview') {
+      title.textContent = '任务动态';
+      $('subtitle').textContent = '按最近推进时间查看任务，处理待审批和待回答的请求。';
+      const recent = $('recent-tasks');
+      recent.previousElementSibling.querySelector('h2').textContent = '最近推进';
+      recent.replaceChildren(
+        ...[...tree.nodes.values()]
+          .sort(byProgress)
+          .slice(0, 30)
+          .map((item) => {
+            const row = button('', () => choose(item), 'work-update');
+            row.append(
+              el('strong', '', item.title),
+              el(
+                'span',
+                '',
+                [
+                  name(item.agent),
+                  sourceLabel(item),
+                  nodeState(item),
+                  shortTime(recentAt(item)),
+                ].join(' · '),
+              ),
+            );
+            return row;
+          }),
+      );
+    }
+    info.hidden = heading.hidden = status.hidden = !show;
+    if (!show && view === 'tasks') title.textContent = '任务工作台';
+    if (!show) {
+      lastSummary = undefined;
+      lastView = view;
+      return;
+    }
+    if (n.key !== selected || lastView !== view) {
+      info.open = false;
+      selected = n.key;
+      save('last', n.key);
+      lastView = view;
+    }
+    drafts.set(n.key, !!$('prompt').value.trim());
+    markDrafts();
+    const s = n.session;
+    const signature = JSON.stringify([
+      n.key,
+      tab,
+      n.record,
+      taskPath(tree, n.key).map((p) => p.title),
+      s?.settings,
+      s?.status,
+      s?.imEntry,
+      n.task?.link,
+      n.children.map((c) => [c.key, c.record, c.agent]),
+      state.interactions,
+      state.channels,
+      state.agentStageStates?.[s?.id],
+    ]);
+    if (signature === lastSummary) return;
+    lastSummary = signature;
+    status.textContent =
+      s?.status === 'closed' ? '会话已关闭' : s?.status === 'running' ? '执行中' : nodeState(n);
+    trail.replaceChildren();
+    const ancestors = taskPath(tree, n.key).slice(0, -1);
+    for (const p of ancestors) {
+      const jump = button(p.title, () => choose(p));
+      jump.title = p.title;
+      trail.append(jump, el('span', '', '›'));
+    }
+    trail.append(el('span', '', ancestors.length ? '子任务' : '主任务'));
+    heading.replaceChildren();
+    const directory = n.record.workspace || s?.workspace;
+    const folder = button(dirName(directory) || '工作目录', () => {
+      if (s) $('workspace-settings').click();
+      else info.open = true;
+    });
+    folder.title = directory || '工作目录';
+    const channel = state.channels.find((c) => c.id === n.route.account);
+    const origin = button(
+      [sourceLabel(n), channel?.displayName].filter(Boolean).join(' · '),
+      () => {
+        info.open = !info.open;
+      },
+    );
+    heading.append(folder, el('span', '', '来源'), origin);
+    const stage = state.agentStageStates?.[s?.id]?.find((t) => t.id === s?.currentStageId);
+    if (stage?.ordinal > 1) heading.append(el('span', '', '第 ' + stage.ordinal + ' 阶段'));
+    const total = n.children.length;
+    add.hidden = !s;
+    add.disabled = !!n.anomaly || n.task?.state === 'cancelled';
+    $('task-tabs').querySelector('[data-tab="structure"]').textContent =
+      '子任务' + (total ? '  ' + total : '');
+    graph.hidden = tab !== 'conversation' || !total;
+    graph.replaceChildren();
+    if (!graph.hidden) {
+      const list = el('div', 'direct-children');
+      const collapse = button(
+        '',
+        () => {
+          if (foldedChildren.has(n.key)) foldedChildren.delete(n.key);
+          else foldedChildren.add(n.key);
+          draw();
+        },
+        'work-child-toggle',
+      );
+      const draw = () => {
+        const open = !foldedChildren.has(n.key);
+        collapse.textContent = (open ? '⌄' : '›') + '  直接子任务 ' + total;
+        collapse.setAttribute('aria-expanded', String(open));
+        list.hidden = !open;
+      };
+      draw();
+      const head = el('div', 'work-child-head');
+      head.append(collapse, el('span', '', '已完成 ' + doneCount(n) + ' 项'));
+      if (total > 3)
+        head.append(
+          button(
+            '查看全部 ' + total + ' 项',
+            () => $('task-tabs').querySelector('[data-tab="structure"]').click(),
+            'work-more',
+          ),
+        );
+      const requests = new Map(inbox.attention.map((e) => [e.node.key, e.label]));
+      for (const child of n.children.slice(0, 3)) {
+        const reason = requests.get(child.key);
+        const label =
+          reason ||
+          (child.session?.status === 'closed'
+            ? '会话已关闭'
+            : child.session?.status === 'running'
+              ? '执行中'
+              : child.task?.deferred
+                ? '待执行'
+                : nodeState(child));
+        const row = button('', () => choose(child), 'direct-child');
+        row.append(
+          el('strong', '', child.title),
+          el('span', reason ? 'flow-pending' : '', label),
+          el('span', '', '›'),
+        );
+        list.append(row);
+      }
+      graph.append(head, list);
+    }
+    meta.replaceChildren(
+      el('p', '', n.record.objective || '目标待明确，可在对话中补充。'),
+      el('p', '', '工作目录 · ' + (directory || '未指定')),
+    );
+    displayOrigin(n);
+    toolbar.hidden = !s;
+    document.querySelector('.session-tools').hidden = !s;
+  }
+  const create = setupCreation({
+    api,
+    current,
+    selectSession,
+    refresh,
+    platforms,
+    sessionDisplayTitle,
+    taskCreationKey,
+    sourceLabel,
+    revealSelected: navigation.revealSelected,
+  });
+  return { sidebar, render, create, lastKey: () => read('last') };
+}
+
+export function taskTitle(text) {
+  const first = text.trim().split(/\r?\n/)[0];
+  return first.slice(0, 60).replace(/[\uD800-\uDBFF]$/, '');
+}
+
+function setupCreation({
+  api,
+  current,
+  selectSession,
+  refresh,
+  platforms,
+  sessionDisplayTitle,
+  taskCreationKey,
+  sourceLabel,
+  revealSelected,
+}) {
+  const dialog = $('work-create'),
+    form = $('work-form'),
+    dir = $('work-dir'),
+    agent = $('work-agent'),
+    source = $('work-source'),
+    pin = $('work-pin'),
+    model = $('work-model'),
+    effort = $('work-effort'),
+    goal = $('work-goal'),
+    title = $('work-name'),
+    load = $('work-load'),
+    message = $('work-model-info'),
+    error = $('work-error');
+  const presets = form.querySelectorAll('[data-preset]');
+  const fields = [...form.querySelectorAll('input, select, button, textarea')];
+  let parent,
+    key,
+    models = [],
+    generation = 0,
+    saving = false;
+  function origin() {
+    return current().sessions.find((s) => s.id === source.value);
+  }
+  function direct(s) {
+    return (
+      s?.channelContext?.conversationType === 'direct' &&
+      s.route.platform !== 'local' &&
+      s.status !== 'closed'
+    );
+  }
+  function pinState() {
+    const s = origin(),
+      discover = source.value.startsWith('discover:');
+    const label = $('work-pin-label');
+    label.hidden = !!parent || (!direct(s) && !discover);
+    label.lastChild.textContent = discover
+      ? ' 将此目录新任务默认设为允许该私聊查找'
+      : ' 将此私聊设为本机常用入口';
+    pin.checked = discover
+      ? read('discover-' + dir.value.trim()) === source.value.slice(9)
+      : direct(s) && read('source') === s.id;
+  }
+  function personalEntries(dir) {
+    const c = current().continuity;
+    const workspace = c?.workspaces?.[dir] || dir;
+    return (c?.links || []).filter((l) => l.personal?.workspace === workspace);
+  }
+  function warn() {
+    const s = origin(),
+      workspace = dir.value.trim();
+    const busy = current().sessions.some(
+      (s) => s.workspace === workspace && ['running', 'waiting'].includes(s.status),
+    );
+    const owners = personalEntries(workspace);
+    if (!parent)
+      source.options[0].textContent = owners.length ? '本人可从手机接续' : '仅网页 · 可单独授权';
+    const text = parent
+      ? '子任务沿用父任务的接续范围，跨目录不会自动开放。'
+      : source.value === 'private'
+        ? '禁止手机接续，当前任务和下级均不可从私聊查找或接手。'
+        : !source.value && owners.length
+          ? '本人入口 · ' +
+            owners.map((l) => chatLabel(l, current().channels, platforms)).join('、') +
+            '。手机确认接手前不会推送消息。'
+          : source.value.startsWith('discover:')
+            ? '本人可在已验证的私聊中查找本分支，确认接手后可补充、拆分和回传。不会立即发送消息。'
+            : !s
+              ? '仅网页可见。选择已有聊天后可从手机接续。'
+              : direct(s)
+                ? '将关联所选私聊。'
+                : '标题、目标和目录可能发送到群聊，请确认可见范围。';
+    $('work-visibility').textContent = text + (busy ? ' 同目录有任务执行中，请留意文件冲突。' : '');
+  }
+  function clearPreset() {
+    for (const b of presets) b.setAttribute('aria-pressed', 'false');
+  }
+  function resetModels() {
+    generation++;
+    models = [];
+    effort.hidden = model.hidden = true;
+    effort.replaceChildren();
+    model.replaceChildren();
+    load.hidden = false;
+    load.disabled = false;
+    load.textContent = '选择模型 ▾';
+    message.textContent = '默认沿用执行者的原生配置。';
+    clearPreset();
+  }
+  function changeOrigin() {
+    const s = origin();
+    if (!parent && s && !source.value.startsWith('discover:'))
+      dir.value = s?.workspace || current().defaultWorkspace;
+    pinState();
+    resetModels();
+    warn();
+  }
+  function updateEfforts(value) {
+    const m = models.find((m) => m.id === model.value);
+    const options = m?.efforts || [];
+    effort.replaceChildren(
+      ...options.map((e) => new Option('思考 · ' + (effortNames[e.id] || e.label || e.id), e.id)),
+    );
+    effort.hidden = !options.length;
+    effort.value =
+      [value, m?.defaultEffort, options[0]?.id].find((id) => options.some((e) => e.id === id)) ||
+      '';
+  }
+  async function catalog(preset, previous) {
+    const request = ++generation;
+    const workspace = dir.value.trim();
+    if (!workspace) {
+      dir.reportValidity();
+      return;
+    }
+    const initiator = agent.value;
+    load.disabled = true;
+    message.textContent = '正在读取可用模型…';
+    try {
+      const result = await api('/task-nodes/models', { agent: initiator, workspace });
+      if (request !== generation || !dialog.open) return;
+      models = result.models;
+      model.replaceChildren(
+        new Option('原生配置', ''),
+        ...models.map((m) => new Option(m.label + (m.provider ? ' · ' + m.provider : ''), m.id)),
+      );
+      model.hidden = false;
+      load.hidden = true;
+      const last =
+        previous && models.find((m) => m.id === previous.model && m.provider === previous.provider);
+      if (last) model.value = last.id;
+      updateEfforts(last ? previous.effort : undefined);
+      message.textContent =
+        previous && !last ? '此前的模型不可用，已恢复原生配置。' : '仅影响这项任务，发送前可调整。';
+      if (preset) applyPreset(preset);
+    } catch (e) {
+      if (request !== generation) return;
+      message.textContent = e.message;
+      load.textContent = '重试读取模型';
+    } finally {
+      if (request === generation) load.disabled = false;
+    }
+  }
+  function applyPreset(type) {
+    const quick = type === 'quick';
+    const levels = quick ? ['low', 'minimal', 'medium'] : ['high', 'xhigh', 'max', 'medium'];
+    const selected = models.find((m) => m.id === model.value);
+    const m =
+      selected || models.find((m) => m.efforts.some((e) => levels.includes(e.id))) || models[0];
+    model.value = m.id;
+    updateEfforts(levels.find((level) => m.efforts.some((e) => e.id === level)));
+    for (const b of presets) b.setAttribute('aria-pressed', String(b.dataset.preset === type));
+    message.textContent =
+      (type === 'review' ? '另起独立会话，请在目标中写明评审范围。' : '') +
+      (effort.hidden ? '此模型没有可选思考档位。' : '将使用上面显示的模型和思考档位。');
+  }
+  for (const b of presets)
+    b.onclick = () => {
+      const type = b.dataset.preset;
+      if (type === 'review') {
+        const other = current().agentCatalog.find(
+          (a) => a.id !== (parent?.agent || current().defaultAgent),
+        );
+        if (other && agent.value !== other.id) {
+          agent.value = other.id;
+          resetModels();
+        }
+      }
+      if (!models.length) void catalog(type);
+      else applyPreset(type);
+    };
+  load.onclick = () => void catalog();
+  model.onchange = () => {
+    clearPreset();
+    updateEfforts();
+  };
+  effort.onchange = clearPreset;
+  dir.oninput = () => {
+    if (!parent && (!source.value || source.value.startsWith('discover:'))) {
+      const key = read('discover-' + dir.value.trim());
+      source.value =
+        key && current().continuity?.links.some((l) => l.id === key) ? 'discover:' + key : '';
+      pinState();
+    }
+    resetModels();
+    warn();
+  };
+  agent.onchange = resetModels;
+  source.onchange = changeOrigin;
+  goal.oninput = () => {
+    title.placeholder = taskTitle(goal.value) || '默认取首行内容';
+  };
+  goal.onkeydown = (e) => {
+    if (e.key !== 'Enter' || e.isComposing || e.shiftKey || e.repeat) return;
+    e.preventDefault();
+    if (!saving) form.requestSubmit(e.ctrlKey || e.metaKey ? $('work-next') : $('work-start'));
+  };
+  dialog.oncancel = (e) => {
+    if (saving) e.preventDefault();
+  };
+  $('work-cancel').onclick = () => dialog.close();
+  function create(target, preferredAgent, previous) {
+    if (dialog.open) return;
+    const state = current();
+    parent = target;
+    try {
+      key = taskCreationKey();
+    } catch (e) {
+      alert(e.message);
+      return;
+    }
+    form.reset();
+    const pinned = state.sessions.find((s) => s.id === read('source') && direct(s));
+    $('work-create-title').textContent = parent ? '新增子任务' : '新建任务';
+    $('work-context').textContent = parent
+      ? '直接父任务 · ' + parent.title
+      : '每个任务拥有独立会话，可在网页和原聊天中继续。';
+    agent.replaceChildren(...state.agentCatalog.map((a) => new Option(a.name, a.id)));
+    agent.value = preferredAgent || parent?.agent || state.defaultAgent;
+    $('work-dirs').replaceChildren(
+      ...[
+        ...new Set([
+          state.defaultWorkspace,
+          ...state.workspaces,
+          ...state.sessions.map((s) => s.workspace),
+        ]),
+      ].map((v) => new Option(v, v)),
+    );
+    function entry(s) {
+      const bot = state.channels.find((c) => c.id === s.route.account);
+      const type = direct(s)
+        ? '私聊'
+        : s.channelContext?.conversationType === 'group'
+          ? '群聊'
+          : '聊天';
+      return new Option(
+        [
+          platforms[s.route.platform],
+          bot?.displayName,
+          type,
+          sessionDisplayTitle(s),
+          '聊天尾号 ' + s.route.conversation.slice(-6),
+        ]
+          .filter(Boolean)
+          .join(' · '),
+        s.id,
+      );
+    }
+    source.disabled = !!parent;
+    if (parent)
+      source.replaceChildren(
+        new Option([sourceLabel(parent), parent.title].join(' · '), parent.session?.id || ''),
+      );
+    else {
+      source.replaceChildren(
+        new Option('仅网页 · 可单独授权', ''),
+        new Option('仅网页 · 禁止手机接续', 'private'),
+        ...(state.continuity?.links || []).map(
+          (l) =>
+            new Option(
+              '允许手机查找 · ' + chatLabel(l, state.channels, platforms),
+              'discover:' + l.id,
+            ),
+        ),
+        ...state.sessions
+          .filter((s) => s.route.platform !== 'local' && s.status !== 'closed')
+          .map(entry),
+      );
+      const preferred = read('discover-' + (previous?.workspace || state.defaultWorkspace));
+      source.value =
+        preferred && state.continuity?.links.some((l) => l.id === preferred)
+          ? 'discover:' + preferred
+          : pinned?.id || '';
+    }
+    changeOrigin();
+    dir.value =
+      previous?.workspace ||
+      parent?.record.workspace ||
+      parent?.session?.workspace ||
+      dir.value ||
+      state.defaultWorkspace;
+    pinState();
+    warn();
+    title.placeholder = '默认取首行内容';
+    $('work-extra').open = false;
+    $('work-next').hidden = !!parent;
+    error.textContent = '';
+    dialog.showModal();
+    goal.focus();
+    if (previous?.settings) void catalog(null, previous.settings);
+  }
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    if (saving) return;
+    const start = e.submitter?.value !== 'defer',
+      next = e.submitter?.value === 'next' && !parent;
+    error.textContent = '';
+    if (!load.hidden && load.disabled) {
+      error.textContent = '正在读取可用模型，请稍候。';
+      return;
+    }
+    if (start && !goal.value.trim()) {
+      error.textContent = '请先填写任务目标。';
+      goal.focus();
+      return;
+    }
+    const name = title.value.trim() || taskTitle(goal.value);
+    if (!name) {
+      error.textContent = '请填写任务标题或目标。';
+      $('work-extra').open = true;
+      title.focus();
+      return;
+    }
+    const selected = models.find((m) => m.id === model.value);
+    const settings = selected
+      ? {
+          model: selected.id,
+          provider: selected.provider,
+          ...(effort.hidden ? {} : { effort: effort.value }),
+        }
+      : undefined;
+    const input = {
+      key,
+      title: name,
+      agent: agent.value,
+      objective: goal.value,
+      workspace: dir.value.trim(),
+      start,
+      criteria: $('work-criteria').value.trim() || undefined,
+      settings,
+      sourceSessionId:
+        parent || source.value === 'private' || source.value.startsWith('discover:')
+          ? undefined
+          : source.value || undefined,
+      mobile: parent
+        ? undefined
+        : source.value === 'private'
+          ? 'private'
+          : !source.value
+            ? personalEntries(dir.value.trim()).length
+              ? 'personal'
+              : 'manual'
+            : undefined,
+      discoverLink:
+        !parent && source.value.startsWith('discover:') ? source.value.slice(9) : undefined,
+    };
+    if (
+      !parent &&
+      source.value &&
+      source.value !== 'private' &&
+      !source.value.startsWith('discover:') &&
+      (!origin() || origin().status === 'closed')
+    ) {
+      error.textContent = '所选手机入口已不可用，请重新选择。';
+      return;
+    }
+    const disabled = fields.map((f) => f.disabled);
+    saving = true;
+    fields.forEach((f) => (f.disabled = true));
+    try {
+      const created = await api(
+        parent ? '/task-nodes/' + parent.key + '/children' : '/task-nodes',
+        input,
+      );
+      if (!parent && input.discoverLink)
+        save('discover-' + input.workspace, pin.checked ? input.discoverLink : '');
+      if (!parent && direct(origin())) {
+        if (pin.checked) save('source', source.value);
+        else if (source.value === read('source')) save('source', '');
+      }
+      dialog.close();
+      await refresh();
+      selectSession(created.sessionId, created.taskId, {
+        tab: created.sessionId ? 'conversation' : 'structure',
+        focus: parent?.key || created.key,
+      });
+      revealSelected();
+      if (!next) $('prompt').focus();
+    } catch (e) {
+      error.textContent = e.message;
+      return;
+    } finally {
+      fields.forEach((f, i) => (f.disabled = disabled[i]));
+      saving = false;
+    }
+    if (next) create(undefined, input.agent, input);
+  };
+  return create;
+}

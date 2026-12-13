@@ -1,3 +1,6 @@
+import { byProgress, compareCreated } from './work-navigation.js';
+import { appendMatch, compareMatches, createHistorySearch } from './history-search.js';
+import { createWorkbench } from './workbench.js';
 import { showAgentRelay } from './agent-relay.js';
 export function showReportDocument(doc) {
   const element = (tag, text) => {
@@ -30,7 +33,7 @@ export function showReportDocument(doc) {
   dialog.showModal();
 }
 // Rank actionable native requests, independently of tree ancestry/execution state.
-export function taskInbox(tree, interactions = [], opened = {}, now = Date.now()) {
+export function taskInbox(tree, interactions = [], now = Date.now()) {
   const pending = new Map();
   for (const r of interactions) {
     if (Number.isFinite(r.expiresAt) && r.expiresAt <= now) continue;
@@ -86,35 +89,10 @@ export function taskInbox(tree, interactions = [], opened = {}, now = Date.now()
   }
   const recent = [...tree.nodes.values()]
     .filter((n) => n.session?.status !== 'closed' && n.task?.state !== 'cancelled')
-    .sort((a, b) => recentAt(b, opened) - recentAt(a, opened) || a.key.localeCompare(b.key));
-  preparation.sort(
-    (a, b) =>
-      recentAt(b.node, opened) - recentAt(a.node, opened) || a.node.key.localeCompare(b.node.key),
-  );
+    .sort(byProgress);
+  preparation.sort((a, b) => byProgress(a.node, b.node));
   return { attention, preparation, recent };
 }
-export function recentAt(n, opened = {}) {
-  return Math.max(
-    Number(n.record?.lastUserAt) || 0,
-    Number(opened[n.key]) || 0,
-    Number(n.session?.createdAt || n.task?.createdAt) || 0,
-  );
-}
-export function readRecentOpened(raw, now = Date.now()) {
-  try {
-    return Object.fromEntries(
-      Object.entries(JSON.parse(raw) || {})
-        .filter(
-          ([key, at]) => /^(session|task):/.test(key) && Number.isFinite(at) && at > 0 && at <= now,
-        )
-        .sort((a, b) => b[1] - a[1])
-        .slice(0, 100),
-    );
-  } catch {
-    return {};
-  }
-}
-
 import { taskPath, taskRoot, isInBranch, taskColumns, outlineRows } from './task-structure.js';
 const $ = (id) => document.getElementById(id);
 const taskLabels = {
@@ -181,14 +159,11 @@ export function buildSessionTree(state) {
     if (task.sessionId) bound.add(task.sessionId);
     const session = sessions.get(task.sessionId),
       key = taskKey(task);
-    const source = task.sourceSessionId && sessions.get(task.sourceSessionId);
     const parentKey = task.parentId
       ? byTask.has(task.parentId)
         ? taskKey(byTask.get(task.parentId))
         : `task:${task.parentId}`
-      : source && !source.taskId && sameScope(source, task)
-        ? `session:${source.id}`
-        : undefined;
+      : undefined;
     nodes.set(key, {
       key,
       task,
@@ -242,13 +217,20 @@ export function buildSessionTree(state) {
     else roots.push(n);
   }
   const sort = (items) => {
-    items.sort((a, b) => b.updatedAt - a.updatedAt || a.key.localeCompare(b.key));
+    items.sort(
+      items === roots
+        ? (a, b) => b.updatedAt - a.updatedAt || a.key.localeCompare(b.key)
+        : compareCreated,
+    );
     for (const n of items) sort(n.children);
   };
   sort(roots);
   return { nodes, roots };
 }
-export function filterSessionTree(tree, { query = '', kind = '', bot = '', status = '' } = {}) {
+export function filterSessionTree(
+  tree,
+  { query = '', kind = '', bot = '', status = '', hits } = {},
+) {
   const visible = new Set(),
     matches = new Set();
   query = query.trim().toLowerCase();
@@ -264,9 +246,15 @@ export function filterSessionTree(tree, { query = '', kind = '', bot = '', statu
       continue;
     if (
       query &&
-      !`${n.title} ${n.task?.objective || n.session?.topicObjective || ''} ${n.task?.id || ''} ${n.session?.id || ''}`
+      !hits?.has(n.key) &&
+      !`${n.title} ${taskPath(tree, n.key)
+        .map((p) => p.title)
+        .join(
+          ' / ',
+        )} ${n.agent} ${n.record?.workspace || n.session?.workspace || ''} ${n.route?.account || ''} ${n.route?.platform || ''} ${n.record?.objective || n.task?.objective || n.session?.topicObjective || ''} ${n.task?.id || ''} ${n.session?.id || ''}`
         .toLowerCase()
-        .includes(query)
+        .includes(query) &&
+      ![n.task?.id, n.session?.id].some((id) => id && ('#' + id).toLowerCase().includes(query))
     )
       continue;
     matches.add(n.key);
@@ -280,7 +268,7 @@ export function filterSessionTree(tree, { query = '', kind = '', bot = '', statu
 }
 
 // LAN HTTP pages have getRandomValues but may not expose randomUUID.
-function taskCreationKey() {
+export function taskCreationKey() {
   const crypto = globalThis.crypto;
   if (crypto?.randomUUID) return crypto.randomUUID();
   if (!crypto?.getRandomValues)
@@ -293,20 +281,24 @@ function taskCreationKey() {
 }
 
 export function createConsole({ api, refresh, selectSession, showError }) {
+  const daily = location.pathname === '/work';
   const initial = new URLSearchParams(location.search),
+    treeMode = (value) => (['outline', 'columns'].includes(value) ? value : 'flow'),
     normalizeTab = (value) =>
       value === 'children'
         ? 'structure'
         : ['conversation', 'results', 'structure', 'records', 'todos', 'stages'].includes(value)
           ? value
-          : 'structure';
+          : daily
+            ? 'conversation'
+            : 'structure';
   let state,
     tree = { nodes: new Map(), roots: [] },
     view = initial.get('view') || 'tasks',
     selectedKey = initial.get('node') || '',
     focusKey = initial.get('focus') || '',
     tab = normalizeTab(initial.get('tab')),
-    mode = initial.get('tree') === 'outline' ? 'outline' : 'columns';
+    mode = treeMode(initial.get('tree'));
   if (view === 'sessions') view = 'tasks';
   if (!['tasks', 'overview', 'agents', 'bots'].includes(view)) view = 'tasks';
   let pendingKey = '',
@@ -321,10 +313,6 @@ export function createConsole({ api, refresh, selectSession, showError }) {
   try {
     if (localStorage.getItem('tab-ai-task-list-scope') === 'roots') listScope = 'roots';
   } catch {}
-  let opened = {};
-  try {
-    opened = readRecentOpened(localStorage.getItem('tab-ai-recent-opened'));
-  } catch {}
   const collapsed = new Set(),
     run = (fn) => async () => {
       try {
@@ -336,15 +324,14 @@ export function createConsole({ api, refresh, selectSession, showError }) {
     };
   const goalLabels = { needs_goal: '待明确目标', active: '进行中', ...taskLabels };
   const nav = [
-    ['tasks', 'Tasks · 任务', '01'],
-    ['agents', 'Agents', '02'],
-    ['bots', 'Bots', '03'],
-    ['overview', '总览', '04'],
+    ['tasks', daily ? '工作台' : '任务'],
+    ['overview', daily ? '动态' : '总览'],
+    ['agents', '执行者'],
+    ['bots', '手机入口'],
   ];
-  for (const [key, label, number] of nav) {
+  for (const [key, label] of nav) {
     const b = button(label, () => show(key));
     b.dataset.view = key;
-    b.prepend(el('span', 'nav-number', number));
     $('navigation').append(b);
   }
   const filters = $('session-filters'),
@@ -352,7 +339,9 @@ export function createConsole({ api, refresh, selectSession, showError }) {
     bot = el('select'),
     status = el('select');
   search.type = 'search';
-  search.placeholder = '搜索任务、目标或 ID';
+  search.placeholder = '搜任务目标或对话内容';
+  search.maxLength = 4096;
+  search.title = '输入一句话描述任务目标，也可搜索对话、名称或编号，含历史会话';
   search.setAttribute('aria-label', '搜索任务');
   bot.setAttribute('aria-label', '按 BOT 筛选');
   status.setAttribute('aria-label', '按状态筛选');
@@ -361,10 +350,16 @@ export function createConsole({ api, refresh, selectSession, showError }) {
     ...Object.entries(goalLabels).map(([k, v]) => new Option(`目标 · ${v}`, 'goal:' + k)),
     ...Object.entries(sessionLabels).map(([k, v]) => new Option(`执行 · ${v}`, k)),
   );
-  search.oninput = () => {
-    query = search.value;
+  const historySearch = createHistorySearch(api, () => {
+    treeSignature = detailSignature = '';
+    search.setAttribute('aria-busy', String(historySearch.pending));
     render();
+  });
+  search.oninput = (event) => {
+    query = search.value.trim();
+    historySearch.update(query, event?.isComposing);
   };
+  search.oncompositionend = () => search.oninput();
   bot.onchange = () => {
     botFilter = bot.value;
     render();
@@ -406,11 +401,19 @@ export function createConsole({ api, refresh, selectSession, showError }) {
     $('toggle-browser').setAttribute('aria-expanded', String(!closed));
   };
   for (const [key, label] of [
-    ['structure', '任务结构'],
-    ['conversation', '对话'],
+    ...(daily
+      ? [
+          ['conversation', '进展'],
+          ['structure', '子任务'],
+          ['results', '交付物'],
+        ]
+      : [
+          ['structure', '任务结构'],
+          ['conversation', '对话'],
+          ['results', '交付与经验'],
+        ]),
     ['todos', 'Agent 待办'],
     ['records', '审批与执行'],
-    ['results', '交付与经验'],
     ['stages', '执行阶段'],
   ]) {
     const b = button(label, () => {
@@ -422,6 +425,28 @@ export function createConsole({ api, refresh, selectSession, showError }) {
     b.dataset.tab = key;
     $('task-tabs').append(b);
   }
+  const work = daily
+    ? createWorkbench({
+        api,
+        refresh,
+        selectSession,
+        openTaskForm,
+        taskCreationKey,
+        sessionDisplayTitle,
+        platforms,
+        current: () => state,
+        search,
+        historySearch,
+        filters,
+        buttons: { el, button },
+        clearFilters: () => {
+          botFilter = bot.value = statusFilter = status.value = search.value = '';
+          search.oninput();
+        },
+        choose: (n) => choose(n, true),
+      })
+    : null;
+  if (work && !selectedKey) selectedKey = work.lastKey();
   function remember(push = false) {
     const url = new URL(location.href);
     url.searchParams.set('view', view);
@@ -443,10 +468,6 @@ export function createConsole({ api, refresh, selectSession, showError }) {
       ? [...tree.nodes.values()].find((n) => n.task?.id === taskId)
       : [...tree.nodes.values()].find((n) => n.session?.id === id);
     selectedKey = n?.key || (taskId ? `task:${taskId}` : `session:${id}`);
-    opened = readRecentOpened(JSON.stringify({ ...opened, [selectedKey]: Date.now() }));
-    try {
-      localStorage.setItem('tab-ai-recent-opened', JSON.stringify(opened));
-    } catch {}
     pendingKey = n ? '' : selectedKey;
     tab = normalizeTab(options.tab || 'conversation');
     focusKey =
@@ -494,9 +515,19 @@ export function createConsole({ api, refresh, selectSession, showError }) {
               : 'active'),
       };
       n.title = n.record.title || n.title;
+      n.agent = n.session?.agent || n.agent;
     }
     if (tree.nodes.has(pendingKey)) pendingKey = '';
-    if (!tree.nodes.has(selectedKey) && !pendingKey) selectedKey = tree.roots[0]?.key || '';
+    if (!tree.nodes.has(selectedKey) && !pendingKey)
+      selectedKey =
+        (work && taskInbox(tree, state.interactions).recent[0]?.key) || tree.roots[0]?.key || '';
+    if (
+      work &&
+      !tree.nodes.get(selectedKey)?.session &&
+      tree.nodes.has(selectedKey) &&
+      tab === 'conversation'
+    )
+      tab = 'structure';
     if (!tree.nodes.has(focusKey) || !isInBranch(tree, selectedKey, focusKey))
       focusKey = taskRoot(tree, selectedKey)?.key || selectedKey;
     return tree.nodes.get(selectedKey)?.session?.id;
@@ -504,6 +535,7 @@ export function createConsole({ api, refresh, selectSession, showError }) {
   function filtered() {
     const result = filterSessionTree(tree, {
       query,
+      hits: historySearch.hits,
       bot: botFilter,
       status: statusFilter.startsWith('goal:') ? '' : statusFilter,
     });
@@ -541,8 +573,9 @@ export function createConsole({ api, refresh, selectSession, showError }) {
       !isTaskView || !n || ['conversation', 'records', 'todos'].includes(tab);
     $('records-panel').hidden = !isTaskView || !n?.session || tab !== 'records';
     $('token-usage-panel').hidden = !isTaskView || !n?.session || !state.tokenUsage;
-    $('session-pending').hidden = !isTaskView || tab !== 'conversation' || !!n?.session;
-    $('create-child-session').hidden = !n?.session;
+    $('session-pending').hidden = !isTaskView || !n || tab !== 'conversation' || !!n.session;
+    $('create-child-session').hidden =
+      !n?.session || (tab === 'structure' && mode === 'flow' && !n.children.length);
     $('create-child-session').disabled = !!n?.anomaly || n?.task?.state === 'cancelled';
     $('create-child-session').textContent = '＋ 新增子任务';
     $('create-child-session').onclick = () => openTaskForm(n);
@@ -558,25 +591,26 @@ export function createConsole({ api, refresh, selectSession, showError }) {
       $('subtitle').textContent = n.record.objective || '目标待明确，可在对话中补充。';
     } else {
       $('title').textContent = {
-        tasks: '所有任务，一个入口。',
-        agents: 'Agents · 原生执行者',
-        bots: 'Bots · 连接与投递',
-        overview: '工作全貌，一目了然。',
+        tasks: '全部任务',
+        agents: '执行者 · Agent',
+        bots: '手机入口 · Bot',
+        overview: '工作总览',
       }[view];
       $('subtitle').textContent =
         view === 'agents'
-          ? '保留各 Agent 的原生配置、模型与上下文。'
+          ? '沿用本机登录和配置，工具审批以实际执行请求为准。'
           : view === 'bots'
             ? '管理机器人接入、授权与群行为模式。'
-            : '统一任务，独立对话，逐层推进。';
+            : view === 'overview'
+              ? '查看任务进度，处理审批和提问。'
+              : '管理会话、执行状态和交付记录。';
     }
-    $('page-eyebrow').textContent = `TAB-AI / ${view.toUpperCase()}`;
     const options = JSON.stringify(state.channels.map((c) => [c.id, c.displayName]));
     if (bot.dataset.signature !== options) {
       bot.dataset.signature = options;
       bot.replaceChildren(
         new Option('全部 BOT', ''),
-        new Option('本地', 'dashboard'),
+        new Option('仅网页', 'dashboard'),
         ...state.channels.map((c) => new Option(c.displayName || c.id, c.id)),
       );
       bot.value = botFilter;
@@ -587,6 +621,18 @@ export function createConsole({ api, refresh, selectSession, showError }) {
     renderAgents();
     renderBots();
     if (n) renderDetails(n);
+    const other = new URL(daily ? '/' : '/work', location.origin);
+    if (n) other.searchParams.set('node', n.key);
+    $('switch-client').href = other.pathname + other.search;
+    if (work)
+      work.render({
+        tree,
+        view,
+        tab,
+        node: n,
+        nodeState,
+        inbox: taskInbox(tree, state.interactions),
+      });
   }
   function nodeState(n) {
     return goalLabels[n.record.goalState] || n.record.goalState || '进行中';
@@ -684,7 +730,7 @@ export function createConsole({ api, refresh, selectSession, showError }) {
   function renderSidebar() {
     const { matches } = filtered(),
       filtering = !!query || !!botFilter || !!statusFilter,
-      inbox = taskInbox(tree, state.interactions, opened),
+      inbox = taskInbox(tree, state.interactions),
       used = new Set(),
       rootsOnly = listScope === 'roots';
     for (const b of scopeSwitch.children)
@@ -699,7 +745,6 @@ export function createConsole({ api, refresh, selectSession, showError }) {
       query,
       botFilter,
       statusFilter,
-      opened,
       listScope,
       inbox.attention.map((e) => e.node.key),
     ]);
@@ -707,6 +752,19 @@ export function createConsole({ api, refresh, selectSession, showError }) {
     treeSignature = signature;
     const scroll = $('sessions').scrollTop,
       list = [];
+    if (work) {
+      work.sidebar({
+        tree,
+        inbox,
+        matches,
+        selectedKey,
+        filtering,
+        query,
+        historySearch,
+        nodeState,
+      });
+      return;
+    }
     const project = (entries) => {
       const groups = new Map();
       for (const e of entries) {
@@ -772,15 +830,26 @@ export function createConsole({ api, refresh, selectSession, showError }) {
           .map((p) => p.title)
           .join(' / ');
         if (path) pick.append(el('small', 'task-list-path', path));
+        appendMatch(pick, historySearch.hits.get(target.key), el);
         list.push(pick);
       }
     };
-    add('待你处理', inbox.attention);
-    add('待补充 / 初始化', inbox.preparation);
+    if (historySearch.pending || historySearch.error)
+      list.push(el('p', 'task-list-label', historySearch.error || '正在搜索历史对话…'));
+    if (!query) {
+      add('待你处理', inbox.attention);
+      add('待补充 / 初始化', inbox.preparation);
+    }
     if (filtering)
       add(
         '搜索与筛选结果',
-        inbox.recent.concat([...tree.nodes.values()]).map((node) => ({ node })),
+        [...tree.nodes.values()]
+          .sort(
+            (a, b) =>
+              (query && compareMatches(a, b, query.toLowerCase(), historySearch.hits)) ||
+              byProgress(a, b),
+          )
+          .map((node) => ({ node })),
       );
     else {
       add(
@@ -846,6 +915,8 @@ export function createConsole({ api, refresh, selectSession, showError }) {
     );
     const signature = JSON.stringify([
       state.taskNodes,
+      state.channels,
+      state.agentCatalog,
       state.tasks,
       state.sessions,
       state.sessionReportStates,
@@ -884,14 +955,44 @@ export function createConsole({ api, refresh, selectSession, showError }) {
       }
     } else if (tab === 'results') renderResults(panel, n);
   }
+  function directChildren(n, children) {
+    const list = el('div', 'direct-children');
+    list.setAttribute('aria-label', '直接子任务');
+    for (const child of children) {
+      const jump = button(
+        '',
+        () => (daily && child.session ? choose(child, true) : focus(child)),
+        'direct-child',
+      );
+      const pending =
+        child.session && state.interactions.some((r) => r.sessionId === child.session.id);
+      jump.append(
+        el('strong', '', child.title),
+        el(
+          'span',
+          pending ? 'flow-pending' : '',
+          pending ? '待处理' : child.session?.status === 'closed' ? '会话已关闭' : nodeState(child),
+        ),
+        el('span', '', '›'),
+      );
+      list.append(jump);
+    }
+    if (!children.length) {
+      const add = button('＋ 新增子任务', () => openTaskForm(n));
+      add.disabled = !n.session || !!n.anomaly || n.task?.state === 'cancelled';
+      list.append(n.children.length ? el('span', 'muted', '没有符合筛选条件的子任务') : add);
+    }
+    return list;
+  }
   function renderStructure(panel, n) {
-    const scope = tree.nodes.get(focusKey) || taskRoot(tree, n.key) || n,
+    const scope = mode === 'flow' ? n : tree.nodes.get(focusKey) || taskRoot(tree, n.key) || n,
       { visible } = filtered(),
       filtering = !!query || !!botFilter || !!statusFilter;
     const toolbar = el('div', 'structure-toolbar'),
       modes = el('div', 'structure-modes'),
       actions = el('div', 'task-actions');
     for (const [key, label] of [
+      ['flow', '直接子任务'],
       ['columns', '分层导航'],
       ['outline', '可折叠大纲'],
     ]) {
@@ -908,11 +1009,28 @@ export function createConsole({ api, refresh, selectSession, showError }) {
     back.disabled = !scope.parentKey;
     actions.append(
       back,
-      button('查看整棵树', () => focus(taskRoot(tree, n.key))),
+      button('查看整棵树', () => {
+        if (mode === 'flow') mode = 'outline';
+        focus(taskRoot(tree, n.key));
+      }),
     );
     toolbar.append(modes, actions);
+    panel.append(toolbar);
+    if (mode === 'flow') {
+      const branches = n.children.filter((child) => !filtering || visible.has(child.key));
+      const total = filtering ? `${branches.length} / ${n.children.length}` : n.children.length;
+      const workspace = n.session?.workspace || n.task?.workspace;
+      panel.append(
+        el(
+          'p',
+          'structure-scope',
+          [workspace, `${total} 个直接子任务`].filter(Boolean).join(' · '),
+        ),
+        directChildren(n, branches),
+      );
+      return;
+    }
     panel.append(
-      toolbar,
       el(
         'p',
         'structure-scope',
@@ -1313,7 +1431,7 @@ export function createConsole({ api, refresh, selectSession, showError }) {
           })
         : [el('p', 'empty-inline', '还没有任务，创建后可以直接对话或逐层拆分。')]),
     );
-    const inbox = taskInbox(tree, state.interactions, opened);
+    const inbox = taskInbox(tree, state.interactions);
     $('attention').replaceChildren(
       ...(inbox.attention.length
         ? inbox.attention.map((e) => {
@@ -1359,14 +1477,12 @@ export function createConsole({ api, refresh, selectSession, showError }) {
         const card = el('article', 'bot-card'),
           sessions = state.sessions.filter((s) => s.agent === a.id);
         card.append(
-          el('span', 'eyebrow', 'NATIVE AGENT'),
           el('h2', '', a.name),
           el(
             'p',
             '',
             `${sessions.length} 个任务对话 · ${sessions.filter((s) => s.status === 'running').length} 个执行中${a.default ? ' · 默认 Agent' : ''}`,
           ),
-          el('p', 'muted', '使用本机原生登录和配置，工具审批仍由实际执行请求决定。'),
         );
         const capabilities = [
           a.canCompact ? '原生压缩' : null,
@@ -1375,9 +1491,7 @@ export function createConsole({ api, refresh, selectSession, showError }) {
         ].filter(Boolean);
         if (capabilities.length) card.append(el('small', 'muted', capabilities.join(' · ')));
         const actions = el('div', 'task-actions');
-        actions.append(
-          button('用此 Agent 新建任务', () => openTaskForm(undefined, a.id), 'primary'),
-        );
+        actions.append(button(`用 ${a.name} 新建任务`, () => openTaskForm(undefined, a.id)));
         card.append(actions);
         return card;
       }),
@@ -1388,6 +1502,7 @@ export function createConsole({ api, refresh, selectSession, showError }) {
       showError(Error('页面尚未连接，请稍后重试。'));
       return;
     }
+    if (work) return work.create(parent, agent);
     let key;
     try {
       key = taskCreationKey();
@@ -1414,10 +1529,11 @@ export function createConsole({ api, refresh, selectSession, showError }) {
     };
     $('task-start-now').onchange = () => {
       $('task-objective-input').required = $('task-start-now').checked;
+      $('task-save').textContent = $('task-start-now').checked ? '创建并执行' : '创建任务';
     };
     $('task-form-note').textContent = parent
       ? `直接父任务：${parent.title} · ${parent.record.id || parent.key}。新任务具有独立对话，默认等待输入。工作目录默认继承当前父任务，也可显式修改。`
-      : '任务可以先建立、后补充目标。选择 IM 来源后网页与该 IM 共用会话；仅网页任务不自动关联 IM。勾选立即执行后才开始推进。';
+      : '选择手机入口后，可在网页和原聊天中继续同一任务。选群聊时，请确认群成员可以看到任务内容。';
     $('task-source').replaceChildren(
       new Option('仅网页（不关联 IM）', ''),
       ...state.sessions
@@ -1476,7 +1592,7 @@ export function createConsole({ api, refresh, selectSession, showError }) {
     selectedKey = url.get('node') || '';
     focusKey = url.get('focus') || '';
     tab = normalizeTab(url.get('tab'));
-    mode = url.get('tree') === 'outline' ? 'outline' : 'columns';
+    mode = treeMode(url.get('tree'));
     treeSignature = '';
     detailSignature = '';
     void refresh();
@@ -1496,7 +1612,11 @@ export function createConsole({ api, refresh, selectSession, showError }) {
             const card = el('article', 'bot-card'),
               sessions = state.sessions.filter((s) => s.route.account === c.id),
               tasks = (state.tasks || []).filter((t) => t.route.account === c.id);
+            const avatar = el('img', 'bot-icon');
+            avatar.src = '/tab-ai.png';
+            avatar.alt = '';
             card.append(
+              avatar,
               el('span', 'eyebrow', platforms[c.type]),
               el('h2', '', c.displayName || c.id),
               el('code', '', c.id),

@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { routeKey } from './types.js';
 import { z } from 'zod';
 import { type Store } from './store.js';
 import {
@@ -27,7 +29,74 @@ const modelsSchema = z
   .max(500);
 const TTL = 5 * 60_000;
 
+export function resolveAgentSettings(
+  settings: AgentSettings,
+  models: SettingsView['models'],
+): AgentSettings {
+  const model = models.find((m) => m.id === settings.model);
+  if (!model) throw new Error('模型不在当前 Agent 返回的列表中。');
+  if (
+    model.efforts.length
+      ? !model.efforts.some((e) => e.id === settings.effort)
+      : settings.effort !== undefined
+  )
+    throw new Error('请选择该模型支持的思考深度。');
+  if (settings.provider !== undefined && settings.provider !== model.provider)
+    throw new Error('模型 Provider 不属于当前原生目录选项。');
+  return { ...settings, ...(model.provider ? { provider: model.provider } : {}) };
+}
+
 export class SessionSettings {
+  private drafts = new Map<string, Promise<SettingsView['models']>>();
+  // A draft can query the adapter without allocating a task, a route binding or a native conversation.
+  draftModels(agent: AgentKind, workspace: string): Promise<SettingsView['models']> {
+    const key = JSON.stringify([agent, workspace]);
+    const prior = this.drafts.get(key);
+    if (prior) return prior;
+    if (this.abort.signal.aborted) throw Error('服务正在关闭');
+    if (this.drafts.size + this.jobs.size >= 4) throw Error('模型列表正在加载，请稍后重试。');
+    const adapter = this.agents[agent];
+    if (!adapter?.models) throw Error('执行者不支持读取模型列表，可沿用原生配置。');
+    const id = randomUUID(),
+      now = Date.now();
+    const route = {
+      platform: 'local' as const,
+      account: 'dashboard',
+      conversation: id,
+      thread: '',
+      sender: 'local-owner',
+    };
+    const signal = AbortSignal.any([this.abort.signal, AbortSignal.timeout(20_000)]);
+    const job = Promise.resolve()
+      .then(() =>
+        adapter.models!(
+          {
+            id,
+            route,
+            routeKey: routeKey(route),
+            agent,
+            workspace,
+            status: 'idle',
+            createdAt: now,
+            updatedAt: now,
+          },
+          signal,
+        ),
+      )
+      .then((result) => {
+        signal.throwIfAborted();
+        const models = modelsSchema.parse(result);
+        if (!models.length || new Set(models.map((m) => m.id)).size !== models.length)
+          throw Error();
+        return models;
+      })
+      .catch(() => {
+        throw Error('无法读取可用模型，请检查执行者登录状态，或沿用原生配置。');
+      })
+      .finally(() => this.drafts.delete(key));
+    this.drafts.set(key, job);
+    return job;
+  }
   private cache = new Map<string, { view: SettingsView; at: number }>();
   private jobs = new Map<string, Promise<void>>();
   private abort = new AbortController();
@@ -101,17 +170,7 @@ export class SessionSettings {
     const settings = agentSettingsSchema.parse(value),
       catalog = this.snapshot(id);
     if (catalog.state !== 'ready') throw new Error('请先刷新模型列表再保存。');
-    const model = catalog.models.find((m) => m.id === settings.model);
-    if (!model) throw new Error('模型不在当前 Agent 返回的列表中。');
-    if (
-      model.efforts.length
-        ? !model.efforts.some((e) => e.id === settings.effort)
-        : settings.effort !== undefined
-    )
-      throw new Error('请选择该模型支持的思考深度。');
-    if (settings.provider !== undefined && settings.provider !== model.provider)
-      throw new Error('模型 Provider 不属于当前原生目录选项。');
-    session.settings = { ...settings, ...(model.provider ? { provider: model.provider } : {}) };
+    session.settings = resolveAgentSettings(settings, catalog.models);
     session.settingsRevision = revision + 1;
     this.store.save(session);
     // Settings are not conversation events and never become user/assistant input.
@@ -119,6 +178,6 @@ export class SessionSettings {
   }
   async close(): Promise<void> {
     this.abort.abort();
-    await Promise.allSettled(this.jobs.values());
+    await Promise.allSettled([...this.jobs.values(), ...this.drafts.values()]);
   }
 }

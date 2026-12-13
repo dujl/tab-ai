@@ -154,6 +154,7 @@ export class WechatChannel implements Channel {
             item.ref_msg ? [item.ref_msg] : [],
           );
           if (refs.length) {
+            message.quoted = true;
             const threads = refs.map((ref) => {
               const id = ref.svr_id || ref.message_item?.msg_id;
               return id ? this.state.routes[JSON.stringify([message.route.sender, id])] : undefined;

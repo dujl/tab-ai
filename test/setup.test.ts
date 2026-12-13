@@ -8,7 +8,8 @@ import { SetupService, type SetupView } from '../src/setup/service.js';
 import { loadConfig, type ChannelConfig } from '../src/config.js';
 import { type Channel, type Incoming } from '../src/core/types.js';
 import { credentialResolver, readCredentials, SetupStorage } from '../src/setup/storage.js';
-import { type SetupProviders, SetupError } from '../src/setup/providers.js';
+import { larkAppPreset, type SetupProviders, SetupError } from '../src/setup/providers.js';
+import { BOT_ICON_FILE, BOT_ICON_URL } from '../src/brand.js';
 import { fixture, until } from './helpers.js';
 import { createDashboard } from '../src/web/server.js';
 
@@ -49,7 +50,12 @@ class PairChannel implements Channel {
   }
 }
 function setupFixture(
-  overrides: { providers?: Partial<SetupProviders>; timeoutMs?: number; live?: boolean } = {},
+  overrides: {
+    providers?: Partial<SetupProviders>;
+    timeoutMs?: number;
+    live?: boolean;
+    onAdopt?: (config: ChannelConfig) => void;
+  } = {},
 ) {
   const dir = mkdtempSync(join(tmpdir(), 'tab-ai-setup-')),
     file = join(dir, 'config.json');
@@ -94,6 +100,7 @@ function setupFixture(
           },
           adopt: (config: ChannelConfig) => {
             adopted.push(config);
+            overrides.onAdopt?.(config);
           },
         }
       : {}),
@@ -151,6 +158,75 @@ test('QR accepts official launcher URLs and rejects lookalikes, other paths and 
   }
 });
 
+test('new Lark apps use the project icon or a public HTTPS mirror without credentials', () => {
+  const name = 'tab-ai-bot1';
+  const preset = larkAppPreset(name, '');
+  assert.equal(preset.name, name);
+  assert.equal(preset.avatar, BOT_ICON_URL);
+  const mirror = 'https://static.example.org/tab-ai.png';
+  assert.equal(larkAppPreset(name, mirror).avatar, mirror);
+  for (const value of [
+    '/tab-ai.png',
+    'http://static.example.org/icon.png',
+    'https://user:pass@static.example.org/icon.png',
+    mirror + '?token=secret',
+    mirror + '#private',
+  ])
+    assert.throws(() => larkAppPreset(name, value), SetupError);
+});
+
+test('onboarding can enroll only the verified DM and retries never re-enable revoked access', async () => {
+  const runtime = fixture();
+  const f = setupFixture({
+    live: true,
+    onAdopt: (config) => runtime.manager.config.channels.push(config),
+  });
+  const server = createDashboard(runtime.manager, 't', f.service);
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  try {
+    const start = f.service.start({
+      type: 'wecom',
+      mode: 'manual',
+      credentialId: 'mobile',
+      credentialSecret: 'test',
+    });
+    const ready = await pairing(f.service, start.id);
+    await f.channels[0]!.emit(ready.pairCommand!);
+    const confirm = (sender = 'alice') =>
+      fetch(
+        'http://127.0.0.1:' +
+          (server.address() as { port: number }).port +
+          '/api/setup/' +
+          start.id +
+          '/confirm',
+        {
+          method: 'POST',
+          headers: { Authorization: 'Bearer t' },
+          body: JSON.stringify({
+            personal: { workspace: 'default', sender, conversation: 'dm-1' },
+          }),
+        },
+      );
+    const c = runtime.manager.continuity;
+    assert.equal((await confirm('other')).status, 400);
+    assert.equal(c.state().links.length, 0);
+    assert.equal((await confirm()).status, 200);
+    const l = c.state().links[0]!;
+    assert.equal(l.personal?.workspace, runtime.dir);
+    assert.equal(l.personal?.approve, false);
+    assert.equal(l.route.platform, 'wecom');
+    const n = await runtime.manager.createDashboardTask({ key: 'new', title: '库存计划' });
+    assert.deepEqual(c.entries(n.key).personal, [l.id]);
+    c.unlink(l.id);
+    assert.equal((await confirm()).status, 200);
+    assert.equal(c.state().links.length, 0);
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()));
+    await f.cleanup();
+    await runtime.cleanup();
+  }
+});
+
 test('web onboarding requires local authentication and persists only a paired confirmation', async () => {
   const f = setupFixture(),
     runtime = fixture(),
@@ -166,7 +242,22 @@ test('web onboarding requires local authentication and persists only a paired co
   try {
     const page = await fetch(`${base}/setup`);
     assert.equal(page.status, 200);
-    assert.match(await page.text(), /接入机器人/);
+    const html = await page.text();
+    assert.match(html, /接入机器人/);
+    assert.match(html, /href="\/tab-ai\.png" download="tab-ai\.png"/);
+    const dashboard = await (await fetch(`${base}/`)).text();
+    for (const source of [html, dashboard]) {
+      assert.match(source, /rel="icon"[^>]*href="\/tab-ai\.png"/);
+      assert.match(source, /class="mark"[^>]*src="\/tab-ai\.png"/);
+    }
+    const icon = await fetch(`${base}/tab-ai.png`);
+    assert.equal(icon.status, 200);
+    assert.equal(icon.headers.get('content-type'), 'image/png');
+    const bytes = Buffer.from(await icon.arrayBuffer());
+    assert.deepEqual(bytes, readFileSync(BOT_ICON_FILE));
+    assert.equal(bytes.toString('hex', 0, 8), '89504e470d0a1a0a');
+    assert.equal(bytes.readUInt32BE(16), 512);
+    assert.equal(bytes.readUInt32BE(20), 512);
     assert.equal((await fetch(`${base}/setup.js`)).status, 200);
     assert.equal(
       (await fetch(`${base}/api/setup/start`, { method: 'POST', body: '{}' })).status,

@@ -36,10 +36,19 @@ async function api(path = '', data) {
   if (!response.ok) throw new Error(value.error || '连接失败');
   return value;
 }
+function avatar(type, creating) {
+  $('bot-avatar').hidden = type === 'wechat';
+  $('avatar-help').textContent = !creating
+    ? '已有机器人的头像保持不变。可下载图标，在平台后台设置。'
+    : type === 'lark'
+      ? '扫码创建时预填此头像。若图片未加载，可下载后手动上传。'
+      : '如平台提供头像设置，请下载图片并在创建页或机器人后台上传。';
+}
 function form() {
   const type = $('platform').value,
     mode = $('method').value,
     manual = mode === 'manual';
+  avatar(type, mode === 'qr');
   $('domain-label').hidden = type !== 'lark' || mode.startsWith('draft:');
   $('manual-fields').hidden = !manual;
   $('qr-intro').hidden = mode !== 'qr';
@@ -98,6 +107,7 @@ function methods() {
 }
 function render() {
   if (!current) return;
+  avatar(current.type, current.phase === 'authorizing');
   const finished = done.has(current.phase),
     pairing = ['pairing', 'testing', 'paired', 'saving', 'complete'].includes(current.phase);
   $('setup-form-section').hidden = true;
@@ -141,6 +151,14 @@ function render() {
   $('pairing').hidden = current.phase !== 'pairing' || !current.pairCommand;
   $('pair-command').textContent = current.pairCommand || '';
   $('identity').hidden = current.phase !== 'paired';
+  if ($('setup-personal').dataset.attempt !== current.id) {
+    $('setup-personal').dataset.attempt = current.id;
+    $('setup-personal').checked = false;
+  }
+  $('personal-note').textContent =
+    '仅供个人工作区使用。允许从此私聊查找「' +
+    info.workspace +
+    '」今后新建的工作台任务，确认接手后可查看和补充。不会开放旧任务或授予验证其他入口的权限。';
   $('paired-user').textContent = current.candidate
     ? `机器人：${current.name || current.type}\n绑定账号：${current.candidate.sender}`
     : '';
@@ -215,7 +233,10 @@ $('verify-form').onsubmit = (event) => {
 $('confirm-pair').onclick = safe(async () => {
   $('confirm-pair').disabled = true;
   try {
-    current = await api(`/${current.id}/confirm`, {});
+    const personal = $('setup-personal').checked
+      ? { ...current.candidate, workspace: info.workspace }
+      : undefined;
+    current = await api(`/${current.id}/confirm`, { personal });
     render();
   } finally {
     $('confirm-pair').disabled = false;

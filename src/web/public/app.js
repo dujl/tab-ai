@@ -1,5 +1,6 @@
 import {
   createConsole,
+  taskCreationKey,
   sessionDisplayTitle,
   createExecutionRecords,
   createAgentPlans,
@@ -8,6 +9,31 @@ import {
 } from '/dashboard.js';
 import { showAgentRelay } from '/agent-relay.js';
 const $ = (id) => document.getElementById(id);
+const daily = location.pathname === '/work';
+$('connection-host').textContent = location.host;
+const connection = document.querySelector('.connection');
+document.addEventListener('pointerdown', (e) => {
+  if (!connection.contains(e.target)) connection.open = false;
+});
+connection.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') connection.open = false;
+});
+function syncConnection(channels) {
+  $('connection-dot').className = '';
+  $('connection-label').textContent = '已连接服务器';
+  $('connection-sync').textContent = '最近同步 · ' + new Date().toLocaleTimeString('zh-CN');
+  $('connection-bots').replaceChildren(
+    ...channels.map((c) => {
+      const status =
+        { starting: '连接中', ready: '连接已启动', error: '连接异常' }[c.connection?.state] ||
+        '状态未知';
+      const row = document.createElement('div');
+      row.textContent = (c.displayName || c.id) + ' · ' + status;
+      return row;
+    }),
+  );
+  if (!channels.length) $('connection-bots').textContent = '未配置 Bot';
+}
 const labels = {
   idle: '空闲',
   running: '运行中',
@@ -58,6 +84,7 @@ $('transcript-stage').onchange = () => {
 };
 const drafts = new Map(),
   sending = new Set();
+const unconfirmedInputs = new Map();
 let shownError, pollingError;
 
 function node(tag, className, text) {
@@ -72,7 +99,7 @@ function showError(error) {
   $('error').hidden = false;
 }
 let stateCache;
-async function api(path, data) {
+async function api(path, data, signal) {
   try {
     const response = await fetch(`/api${path}`, {
       method: data === undefined ? 'GET' : 'POST',
@@ -84,7 +111,7 @@ async function api(path, data) {
           : {}),
       },
       ...(data === undefined ? {} : { body: JSON.stringify(data) }),
-      ...(data === undefined ? { signal: AbortSignal.timeout(15_000) } : {}),
+      signal: signal ?? (data === undefined ? AbortSignal.timeout(15_000) : undefined),
     });
     if (response.status === 401) {
       if (!$('auth-dialog').open) $('auth-dialog').showModal();
@@ -217,6 +244,30 @@ function renderState() {
             ? '原文发送 · 不附加管理提示词'
             : `原文发送 · 结果将回传${platformNames[session.route.platform]}会话`;
 }
+function transcriptMessage(kind, author, event, text) {
+  const message = node('article', 'message ' + kind),
+    content = node('div', 'message-content'),
+    meta = node('div', 'meta'),
+    at = new Date(event.at),
+    timestamp = node('time', '', at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
+  timestamp.dateTime = at.toISOString();
+  timestamp.title = at.toLocaleString();
+  meta.append(node('span', 'role', author), timestamp);
+  content.append(meta, node('div', 'body', text));
+  message.append(content);
+  return message;
+}
+// Keep the raw input in the expanded record. Reserve the one-line preview for the command.
+function toolPreview(tool) {
+  const input = tool.input;
+  let preview = input.slice(0, 320);
+  if (tool.name === '执行命令') {
+    preview = preview.replace(/\r?\n工作目录：[^\n]*$/, '');
+    const shell = /^\/(?:usr\/)?bin\/(?:zsh|bash|sh) -lc (['"])([\s\S]+)\1$/.exec(preview);
+    if (shell) preview = shell[2];
+  }
+  return preview.replace(/\s+/g, ' ').trim() + (input.length > 320 ? '…' : '');
+}
 function renderEvents(events) {
   const signature = JSON.stringify(events);
   if (signature === eventSignature) return;
@@ -298,7 +349,10 @@ function renderEvents(events) {
     ];
   });
   container.replaceChildren(
-    ...withBoundaries.map((event) => {
+    ...(daily && stages.length === 1 && visible.every((e) => e.stageId === stages[0].id)
+      ? visible
+      : withBoundaries
+    ).map((event) => {
       if (event.type === 'stage-boundary') return node('div', 'stage-boundary', event.label);
       if (event.type === 'tools') {
         const names = {
@@ -313,39 +367,44 @@ function renderEvents(events) {
         const group = node('details', 'tool-run');
         group.dataset.key = event.id;
         group.open = expanded.has(event.id);
-        const tools = [...event.tools.values()],
-          running = tools.filter((t) => t.status === 'running').length;
-        group.append(
-          node(
-            'summary',
-            '',
-            `tab-ai 执行记录 · 已调用 ${tools.length} 次工具${running ? ' · ' + running + ' 项执行中' : ''}`,
-          ),
-        );
+        const tools = [...event.tools.values()];
+        const heading = node('summary', 'tool-heading', '工具调用 · ' + tools.length + ' 次');
+        for (const state of ['failed', 'waiting', 'running', 'interrupted', 'blocked', 'unknown']) {
+          const count = tools.filter((tool) => tool.status === state).length;
+          if (!count) continue;
+          const flag = node('span', 'tool-status', count + ' 项' + names[state]);
+          flag.dataset.status = state;
+          heading.append(flag);
+        }
+        group.append(heading);
         for (const tool of tools) {
           const item = node('details', 'tool-item');
           item.dataset.key = event.id + ':' + tool.id;
           item.open = expanded.has(item.dataset.key);
-          item.append(
-            node(
-              'summary',
-              '',
-              `${names[tool.status] || tool.status} · ${tool.name} · ${(tool.input || '').replace(/\s+/g, ' ').slice(0, 100)}`,
-            ),
-          );
-          if (tool.input) item.append(node('strong', '', '调用内容'), node('pre', '', tool.input));
+          const row = node('summary', 'tool-row');
+          const status = node('span', 'tool-status', names[tool.status] || tool.status);
+          status.dataset.status = tool.status;
+          const name = node('span', 'tool-name', tool.name);
+          name.title = tool.name;
+          row.append(status, name);
+          if (tool.input) row.append(node('span', 'tool-preview', toolPreview(tool)));
+          if (tool.durationMs !== undefined) {
+            const duration =
+              tool.durationMs < 1000
+                ? Math.round(tool.durationMs) + ' ms'
+                : (tool.durationMs / 1000).toFixed(1) + ' 秒';
+            row.append(node('span', 'tool-duration', duration));
+          }
+          const detail = node('div', 'tool-detail');
+          if (tool.name?.length > 6 || (!tool.input && !tool.output && tool.exitCode === undefined))
+            detail.append(node('div', '', tool.name));
+          if (tool.input)
+            detail.append(node('strong', '', '调用内容'), node('pre', '', tool.input));
           if (tool.output)
-            item.append(node('strong', '', '执行结果'), node('pre', '', tool.output));
+            detail.append(node('strong', '', '执行结果'), node('pre', '', tool.output));
           if (tool.exitCode !== undefined)
-            item.append(node('small', '', `退出码：${tool.exitCode}`));
-          if (tool.durationMs !== undefined)
-            item.append(
-              node(
-                'small',
-                '',
-                `${tool.durationMs < 1000 ? Math.round(tool.durationMs) + ' ms' : (tool.durationMs / 1000).toFixed(1) + ' 秒'}`,
-              ),
-            );
+            detail.append(node('span', '', '退出码 ' + tool.exitCode));
+          item.append(row, detail);
           group.append(item);
         }
         return group;
@@ -364,15 +423,32 @@ function renderEvents(events) {
         }
       }
       if (event.type === 'agent_input') {
-        const input = event.input,
-          message = node('article', 'message user');
-        message.append(
-          node(
-            'div',
-            'meta',
-            `${input.origin === 'child-report' ? 'FRAMEWORK' : 'YOU'} · ${new Date(event.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`,
-          ),
-          node('div', 'body', input.userText),
+        const input = event.input;
+        const task = state.tasks?.find((t) => t.sessionId === selected);
+        const initial =
+          task &&
+          input.userText?.startsWith(
+            '任务：' +
+              task.title +
+              '\n目标：' +
+              task.objective +
+              '\n验收条件：' +
+              task.criteria +
+              '\n',
+          ) &&
+          input.userText.includes('这是一个独立任务 session');
+        const author =
+          input.origin === 'child-report' ? '子任务报告' : initial ? '任务目标' : '用户';
+        const explicit = '\n\n用户本次要求：\n';
+        const extra = initial && input.userText.indexOf(explicit);
+        const summary = initial
+          ? task.objective + (extra >= 0 ? input.userText.slice(extra) : '')
+          : input.userText;
+        const message = transcriptMessage(
+          input.origin === 'child-report' ? 'report' : 'user',
+          author,
+          event,
+          summary,
         );
         const details = node('details', 'agent-input');
         details.dataset.key = `input:${input.runId}`;
@@ -381,7 +457,7 @@ function renderEvents(events) {
           node(
             'summary',
             '',
-            `${input.status === 'submitted' && input.receipt ? '原生 Agent 已受理' : input.status === 'submitted' ? '已记录提交，历史记录没有受理回执' : input.status === 'sending' ? '正在发送，尚未确认原生受理' : '输入已准备，尚未发送'} · 查看完整输入与附加背景`,
+            `${input.status === 'submitted' && input.receipt ? '原生 Agent 已受理' : input.status === 'submitted' ? '已记录提交，历史记录没有受理回执' : input.status === 'sending' ? '正在发送，尚未确认原生受理' : '输入已准备，尚未发送'} · 输入详情`,
           ),
           node(
             'p',
@@ -420,28 +496,18 @@ function renderEvents(events) {
         message.append(details);
         return message;
       }
-      const message = node('article', `message ${event.type}`),
-        meta = node('div', 'meta');
-      meta.append(
-        node(
-          'span',
-          'role',
-          event.type === 'user'
-            ? 'YOU'
-            : event.type === 'assistant'
-              ? 'AGENT'
-              : event.type === 'decision'
-                ? 'DECISION'
-                : 'SYSTEM',
-        ),
-        node(
-          'span',
-          '',
-          new Date(event.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-        ),
-      );
-      message.append(meta, node('div', 'body', event.text));
-      return message;
+      // Resolve authors from this event's stage. The current agent may have taken over later.
+      const agent = stages.find((s) => s.id === event.stageId)?.agent;
+      const author =
+        {
+          user: '用户',
+          assistant: state.agentCatalog?.find((a) => a.id === agent)?.name || agent || 'Agent',
+          decision: '审批决定',
+          topic_summary_input: '子任务报告',
+          error: '执行异常',
+          delivery_error: '投递异常',
+        }[event.type] || '系统';
+      return transcriptMessage(event.type, author, event, event.text);
     }),
   );
   const coverage = node(
@@ -449,7 +515,7 @@ function renderEvents(events) {
     'footnote',
     '展示框架实际提交的输入、公开回复和工具事件；原生未暴露的内部上下文不在此列，旧轮次可能缺少输入快照。',
   );
-  container.prepend(coverage);
+  if (!daily) container.prepend(coverage);
   if (transcriptCursor) {
     const more = node('button', '', '加载更早的对话'),
       caller = selected;
@@ -867,6 +933,7 @@ async function refresh() {
   polling = true;
   try {
     state = await api('/state');
+    syncConnection(state.channels);
     setSelected(consoleUI.sync(state));
     renderState();
     renderInteractions();
@@ -918,16 +985,18 @@ async function refresh() {
         renderEvents([...transcriptRows.values()].sort((a, b) => a.id - b.id));
       }
     }
-    $('connection-dot').className = '';
-    $('connection-label').textContent = '本地已连接';
     if (pollingError && shownError === pollingError) {
       $('error').hidden = true;
       shownError = undefined;
     }
     pollingError = undefined;
   } catch (error) {
-    $('connection-dot').className = error.network ? 'off' : '';
-    $('connection-label').textContent = error.network ? '连接断开，正在重连' : '数据读取失败';
+    $('connection-dot').className = error.network ? 'off' : 'pending';
+    $('connection-label').textContent = error.network
+      ? '服务器断开，正在重连'
+      : $('auth-dialog').open
+        ? '等待服务器认证'
+        : '服务器数据同步异常';
     pollingError = error.network
       ? new Error('暂时无法连接服务，正在自动重连。已显示的内容和未发送的输入会保留。')
       : error;
@@ -946,6 +1015,7 @@ $('auth-form').onsubmit = (event) => {
 };
 $('composer').onsubmit = (event) => {
   event.preventDefault();
+  if ($('composer').dataset.configLocked === 'true') return;
   void safe(async () => {
     const id = selected,
       text = $('prompt').value;
@@ -953,7 +1023,11 @@ $('composer').onsubmit = (event) => {
     sending.add(id);
     renderState();
     try {
-      await api(`/sessions/${id}/messages`, { text });
+      const previous = unconfirmedInputs.get(id);
+      const key = previous?.text === text ? previous.key : taskCreationKey();
+      unconfirmedInputs.set(id, { text, key });
+      await api(`/sessions/${id}/messages`, { text, key });
+      unconfirmedInputs.delete(id);
       if (selected === id && $('prompt').value === text) {
         $('prompt').value = '';
         drafts.delete(id);

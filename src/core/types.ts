@@ -35,6 +35,7 @@ export interface Incoming {
   receivedAt?: number;
   // Server-issued navigation context; never accepted from transport payloads.
   managementOrigin?: string;
+  notifyEntry?: string;
   // Metadata for a historical resource, relative to this request's history snapshot.
   attachmentContext?: { sentAt: number; messagesBefore: number };
   // Transport metadata is used for routing, not automatically injected.
@@ -42,6 +43,9 @@ export interface Incoming {
   replyTo?: string;
   direct?: boolean;
   unresolvedQuote?: boolean;
+  quoted?: boolean;
+  // Direct reply to a native Lark thread root. Does not clear quoted.
+  topicReply?: boolean;
   sessionAnchor?: boolean;
   topicUpdateId?: string;
   topicReportRequested?: boolean;
@@ -401,6 +405,9 @@ export interface GroupReference {
 }
 export interface ManagementButton {
   label: string;
+  /** Server-resolved Lark thread link, never taken from user-supplied text. */
+  topicUrl?: string;
+  draft?: string;
   command: string;
   mutation?: boolean;
   group?: 'urgent' | 'secondary';
@@ -471,6 +478,11 @@ export interface Channel {
   createTopic?(message: Incoming, title?: string): Promise<Incoming>;
   renameTopic?(session: Session, title: string): Promise<void>;
   topicLink?(session: Session): Promise<string | undefined>;
+  larkTopicUrl?(route: Route): Promise<string | undefined>;
+  larkChat?(conversation: string): Promise<{
+    name?: string;
+    members?: { id: string; name: string }[];
+  }>;
   sendInteraction?(
     message: Incoming,
     request: Interaction,

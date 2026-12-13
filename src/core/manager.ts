@@ -62,6 +62,7 @@ import {
 } from './approval-decisions.js';
 import QRCode from 'qrcode';
 import { Tasks, type TaskTurnOutcome } from './tasks.js';
+import { TaskContinuity } from './continuity.js';
 import { taskBridge } from './task-bridge.js';
 import { Topics } from './topics.js';
 import {
@@ -75,7 +76,7 @@ import {
 import { sessionParentId } from './session-hierarchy.js';
 import { taskCatalog } from './task-catalog.js';
 import { z } from 'zod';
-import { rootTaskSchema, type TaskRecord } from './task-model.js';
+import { rootTaskSchema, type TaskRecord, type TaskJob } from './task-model.js';
 import {
   groupModeInput,
   groupModeNames,
@@ -92,6 +93,7 @@ import {
   type AgentAdapter,
   type AgentUsage,
   type AgentKind,
+  type AgentSettings,
   type Answer,
   type Channel,
   type Incoming,
@@ -125,7 +127,7 @@ import {
 } from './topic-router.js';
 import { sessionWorkspace } from './session-workspace.js';
 import { sessionIdentity } from './session-identity.js';
-import { SessionSettings } from './session-settings.js';
+import { SessionSettings, agentSettingsSchema, resolveAgentSettings } from './session-settings.js';
 import { creationOptions, sessionInstructions } from './session-instructions.js';
 import { agentInstructions } from './channel-instructions.js';
 import { instructionsText } from './instructions-view.js';
@@ -171,6 +173,7 @@ const HELP = `tab-ai 管理命令（不会发送给 agent）：
 /tab loops [stop <ID>] — 查看或停止已接通的自动循环 / 持续目标
 /tab task <目标> — 新建独立主任务，自动拆分和验收子任务
 /tab tasks — 查看本任务树或本聊天的主任务
+/tab work — 我的任务、手机接续、分支与待办
 /tab task-to <任务短ID> 内容 — 定向补充要求
 /tab task-pause|task-resume|task-cancel [任务ID] — 暂停、继续或取消任务树
 /tab new [codex|claude|opencode|traecli|agy|pi] [工作区别名] — 飞书新建独立话题与会话
@@ -258,6 +261,7 @@ export class Manager {
   private usage: SessionUsage;
   readonly controls: SessionControls;
   readonly settings: SessionSettings;
+  readonly continuity: TaskContinuity;
   constructor(
     readonly config: Config,
     readonly store: Store,
@@ -270,11 +274,37 @@ export class Manager {
     reportWriter?: ReportWriter,
   ) {
     this.approvals = new ApprovalService(store);
+    this.continuity = new TaskContinuity(
+      this,
+      (route) => this.authorized({ id: '', text: '', route }),
+      (msg, text) => this.taskFromMessage(msg, text),
+      async (target, card) => {
+        const channel = this.channels.get(target.route.account);
+        if (!channel || this.channelStates.get(channel.id)?.state === 'error')
+          throw Error('offline');
+        const view = managementView('work', card.text, undefined, card.buttons, false);
+        if (target.groupMessage || target.route.thread) delete view.navigation;
+        await deliveryDeadline(
+          (signal) =>
+            channel.sendManagement
+              ? channel.sendManagement(target, view, signal)
+              : channel.send(
+                  target,
+                  card.text + '\n' + card.buttons.map((b) => b.label + ' ' + b.command).join('\n'),
+                  signal,
+                ),
+          Math.min(15000, this.config.turnTimeoutMs),
+          this.routingAbort.signal,
+        );
+      },
+      (account) => this.channels.get(account),
+    );
     // Each session-scoped MCP endpoint has one shutdown listener, released on close.
     setMaxListeners(0, this.routingAbort.signal);
     for (const session of store.list())
       if (session.status === 'closed') this.closedSessions.add(session.id);
     this.tasks = new Tasks(store, {
+      authorizedEntry: (sid, entry) => this.continuity.authorizedJob(sid, entry),
       authorized: (message) => this.authorized(message),
       readReport: (id, reportId) => this.reports.readForTask(id, reportId),
       progress: (id, progress, eventId) =>
@@ -286,8 +316,9 @@ export class Manager {
       },
       waitingForUser: (id) => this.interactions().some((r) => r.sessionId === id),
       resolveWorkspace: (value) => sessionWorkspace(value, this.config.workspaces),
-      provision: (task, message) => this.provisionTask(task, message),
-      run: (session, text) => this.start(session, { id: randomUUID(), text, route: session.route }),
+      provision: (task, message, settings) => this.provisionTask(task, message, settings),
+      run: (session, text, notifyEntry) =>
+        this.start(session, { id: randomUUID(), text, route: session.route, notifyEntry }),
       active: (id) =>
         this.active.has(id) || this.publishingTaskEntries.has(id) || !!this.relay?.locked(id),
       capacity: () => !this.closing && this.active.size < this.config.maxConcurrentRuns,
@@ -490,7 +521,11 @@ export class Manager {
       this.relayQueueJobs.set(session.id, job);
     }
   }
-  private async provisionTask(task: TaskRecord, source: Incoming): Promise<Session> {
+  private async provisionTask(
+    task: TaskRecord,
+    source: Incoming,
+    settings?: AgentSettings,
+  ): Promise<Session> {
     const channel = this.channels.get(source.route.account);
     let destination: Incoming, imEntry: Session['imEntry'];
     if (source.route.platform === 'lark') {
@@ -537,6 +572,10 @@ export class Manager {
       destination,
       this.store.current(source.route)?.channelContext,
     );
+    if (settings) {
+      session.settings = settings;
+      session.settingsRevision = 1;
+    }
     session.title = task.title;
     session.taskId = task.id;
     session.ownedTopicRoot = destination.ownedTopicRoot;
@@ -654,6 +693,7 @@ export class Manager {
       this.store.taskRecords(),
       (id) => this.store.task(id, 'first'),
       (id) => this.store.latestEvent(id, 'user')?.at,
+      (id) => this.store.lastProgressAt(id),
     );
   }
   agentCatalog() {
@@ -699,6 +739,16 @@ export class Manager {
       this.store.list().map((s) => [s.id, { plans: this.agentPlansSupported(s.id) }]),
     );
   }
+  async dashboardModels(raw: unknown) {
+    const input = z
+      .object({ agent: agentKindSchema, workspace: z.string().max(4096).optional() })
+      .strict()
+      .parse(raw);
+    return this.settings.draftModels(
+      input.agent,
+      sessionWorkspace(input.workspace || this.config.defaultWorkspace, this.config.workspaces),
+    );
+  }
   async createDashboardTask(raw: unknown, parentKey?: string) {
     const input = z
       .object({
@@ -709,11 +759,20 @@ export class Manager {
         agent: agentKindSchema.optional(),
         workspace: z.string().max(4096).optional(),
         sourceSessionId: z.string().uuid().optional(),
+        discoverLink: z.string().uuid().optional(),
+        mobile: z.enum(['private', 'personal', 'manual']).optional(),
+        settings: agentSettingsSchema.optional(),
         start: z.boolean().default(false),
       })
       .strict()
       .parse(raw);
     if (input.start && !input.objective.trim()) throw Error('立即执行时请先填写任务目标');
+    if (input.mobile && (parentKey || input.sourceSessionId || input.discoverLink))
+      throw Error('只可为独立网页任务选择接续策略。');
+    if (input.discoverLink) {
+      if (parentKey || input.sourceSessionId) throw Error('只可为独立网页任务设置手机查找。');
+      this.continuity.checkLink(input.discoverLink);
+    }
     if (parentKey) {
       const parent = this.taskCatalog().find((n) => n.key === parentKey);
       if (!parent?.sessionId) throw Error('父任务不存在或尚未建立对话');
@@ -721,16 +780,26 @@ export class Manager {
       const workspace = input.workspace
         ? sessionWorkspace(input.workspace, this.config.workspaces)
         : undefined;
+      const session = this.store.get(parent.sessionId)!;
+      const agent = input.agent ?? session.agent;
+      const directory = workspace ?? session.workspace;
+      const settings = input.settings
+        ? resolveAgentSettings(input.settings, await this.settings.draftModels(agent, directory))
+        : undefined;
       this.tasks.adoptSession(parent.sessionId);
-      const task = await this.tasks.createChild(parent.sessionId, {
-        key: input.key,
-        title: input.title,
-        objective: input.objective,
-        criteria: input.criteria || '按目标完成并提供可核验成果',
-        agent: input.agent,
-        ...(workspace ? { workspace } : {}),
-        start: input.start,
-      });
+      const task = await this.tasks.createChild(
+        parent.sessionId,
+        {
+          key: input.key,
+          title: input.title,
+          objective: input.objective,
+          criteria: input.criteria || '按目标完成并提供可核验成果',
+          agent: settings ? agent : input.agent,
+          ...(settings ? { workspace: directory } : workspace ? { workspace } : {}),
+          start: input.start,
+        },
+        settings,
+      );
       return this.taskCatalog().find((n) => n.taskId === task.id)!;
     }
     const source = input.sourceSessionId ? this.store.get(input.sourceSessionId) : undefined;
@@ -742,6 +811,14 @@ export class Manager {
       thread: '',
       sender: 'local-owner',
     };
+    const agent = input.agent ?? this.config.defaultAgent;
+    const workspace = sessionWorkspace(
+      input.workspace || source?.workspace || this.config.defaultWorkspace,
+      this.config.workspaces,
+    );
+    const settings = input.settings
+      ? resolveAgentSettings(input.settings, await this.settings.draftModels(agent, workspace))
+      : undefined;
     const task = await this.tasks.createRoot(
       { id: input.key, text: '', route },
       {
@@ -749,15 +826,20 @@ export class Manager {
         title: input.title,
         objective: input.objective,
         criteria: input.criteria || '按目标完成并提供可核验成果',
-        agent: input.agent ?? this.config.defaultAgent,
-        workspace: sessionWorkspace(
-          input.workspace || source?.workspace || this.config.defaultWorkspace,
-          this.config.workspaces,
-        ),
+        agent,
+        workspace,
+        settings,
         start: input.start,
-        ...(source ? { sourceSessionId: source.id } : {}),
+        ...(source
+          ? { sourceSessionId: source.id }
+          : {
+              onCreate: (root: TaskRecord) =>
+                this.continuity.stamp(root, input.discoverLink ? 'manual' : input.mobile),
+            }),
       },
     );
+    if (input.discoverLink && task.sessionId)
+      this.continuity.discover(task.sessionId, input.discoverLink);
     return this.taskCatalog().find((n) => n.taskId === task.id)!;
   }
   private async taskFromMessage(
@@ -1669,18 +1751,23 @@ export class Manager {
       .finally(() => this.interactionJobs.delete(settled));
     this.interactionJobs.add(settled);
   }
-  submit(sessionId: string, text: string): void {
+  submit(
+    sessionId: string,
+    text: string,
+    key: string = randomUUID(),
+    entry?: TaskJob['entry'],
+  ): void {
     if (this.closing) throw new Error('服务正在关闭');
     const session = this.store.get(sessionId);
     if (!session) throw new Error('会话不存在');
     if (!text.trim() || Buffer.byteLength(text) > 256_000)
       throw new Error('请输入 256 KB 以内的文本');
     if (this.relay.locked(sessionId)) {
-      this.relay.enqueue(sessionId, { id: randomUUID(), route: session.route, text });
+      this.relay.enqueue(sessionId, { id: key, route: session.route, text });
       return;
     }
-    if (session.taskId) this.tasks.enqueueUser(session.id, text, randomUUID());
-    else this.start(session, { id: randomUUID(), route: session.route, text });
+    if (session.taskId) this.tasks.enqueueUser(session.id, text, key, entry);
+    else this.start(session, { id: key, route: session.route, text });
   }
   private authorized(message: Incoming): boolean {
     if (message.route.platform === 'local')
@@ -1834,11 +1921,24 @@ export class Manager {
       });
     return this.inboxRecovery;
   }
+  private sendWorkView(message: Incoming, result: { text: string; buttons: ManagementButton[] }) {
+    if (!this.channels.get(message.route.account)?.sendManagement)
+      return this.send(
+        message,
+        [result.text, ...result.buttons.map((b) => b.label + ' ' + b.command)].join('\n'),
+      );
+    return this.sendManagement(message, result.text, undefined, 'work', result.buttons);
+  }
   private async handleMessage(message: Incoming): Promise<void> {
     if (this.closing) return;
     let current = this.store.current(message.route);
     try {
       if (message.requiresExistingSession && !current) return;
+      if (message.route.platform === 'lark') {
+        const view = await this.continuity.larkBindings.handle(message);
+        if (view === null) return;
+        if (view) return this.sendWorkView(message, view);
+      }
       if (
         message.unresolvedQuote &&
         !/^\/tab\s+(?:to|list|sessions|main|help|admin|manage|bots|bot-role|group-mode|new|topic|task|tasks)(?:\s|$)/.test(
@@ -1856,6 +1956,20 @@ export class Manager {
         await this.command(message, current);
         return;
       }
+      const selection = this.continuity.selectionInput(message);
+      if (selection)
+        return await this.command({ ...message, text: '/tab work ' + selection }, current);
+      if (
+        current &&
+        message.route.platform === 'lark' &&
+        !message.attachments?.length &&
+        this.answerAsyncText(current, message.text)
+      ) {
+        await this.send(message, '回答已提交到原会话。', current.id);
+        return;
+      }
+      const mobile = this.continuity.routeInput(message);
+      if (mobile) return await this.command({ ...message, text: '/tab work ' + mobile }, current);
       if (current && this.relay.locked(current.id)) {
         this.relay.enqueue(current.id, message);
         await this.send(
@@ -1922,16 +2036,6 @@ export class Manager {
         return this.sendManagement(message, this.topics.describe(current), current.id, 'topics', [
           { label: '刷新话题', command: '/tab topics' },
         ]);
-      if (
-        !requestsTopicOverview &&
-        current &&
-        message.route.platform === 'lark' &&
-        !message.attachments?.length &&
-        this.answerAsyncText(current, message.text)
-      ) {
-        await this.send(message, '回答已提交到原会话。', current.id);
-        return;
-      }
       const choice =
         !requestsTopicOverview && current && !message.attachments?.length
           ? attachmentChoice(message, current.pendingAttachmentRequest)
@@ -2264,6 +2368,7 @@ export class Manager {
             session.id,
           );
       } else this.start(session, message);
+      this.continuity.record(session.id, message.route.platform, '在原聊天中补充了要求');
     } catch (error) {
       current ??= this.store.current(message.route);
       if (current) this.store.event(current.id, 'routing_error', errorMessage(error));
@@ -2987,6 +3092,13 @@ export class Manager {
           ? '本轮已结束，可在提问卡片中补充回答。'
           : '本轮已结束，agent 没有返回文本。');
       this.store.event(session.id, 'response', response);
+      this.continuity.notice(
+        session.id,
+        '有新的执行结果。打开任务查看进展。',
+        undefined,
+        undefined,
+        message.notifyEntry,
+      );
       await delivery;
       if (topicDraft && !controller.signal.aborted) {
         try {
@@ -3242,6 +3354,12 @@ export class Manager {
       choices,
       adminAvailable,
     );
+    if (
+      action === 'work' &&
+      message.route.platform === 'lark' &&
+      (message.groupMessage || message.route.thread)
+    )
+      delete view.navigation;
     if (scope === 'session' && viewSession && action !== 'inspect')
       view.information = sessionInformation(
         this.usage.enrich(viewSession),
@@ -3697,6 +3815,11 @@ export class Manager {
         settle: (answer) => finish(answer),
         cancel: () => finish(undefined, new Error('交互已取消')),
       });
+      this.continuity.notice(
+        session.id,
+        interaction.kind === 'approval' ? '需要你审批。' : '有一个问题等待回答。',
+        interaction.id,
+      );
       signal.addEventListener('abort', abort, { once: true });
       const channel = this.channels.get(interactionMessage.route.account);
       let openingPolicy = false;
@@ -4689,6 +4812,10 @@ export class Manager {
             ? 'compact'
             : rawAction;
     if (adminOnlyAction(action) && !this.canAdmin(message)) return this.adminDenied(message);
+    if (action === 'work') {
+      const result = await this.continuity.handle(message);
+      return this.sendWorkView(message, result);
+    }
     const reply = (text: string, buttons?: ManagementButton[]) =>
       this.sendManagement(message, text, current?.id, action, buttons);
     if (action === 'inbox') {
@@ -4813,6 +4940,8 @@ export class Manager {
             message.route.platform === 'lark',
             this.interactions().filter((r) => r.sessionId === current?.id).length,
           );
+      if (!args[0] && message.route.platform === 'lark')
+        buttons.push({ label: '我的任务与接续', command: '/tab work', group: 'secondary' });
       if (args[0] === 'research' && message.route.platform === 'lark' && message.direct !== true)
         buttons.unshift({ label: '话题与成果', command: '/tab topics' });
       if (args[0] === 'more' && current)
@@ -5001,8 +5130,8 @@ export class Manager {
         const target = this.store.get(task.sessionId)!;
         if (/^\/tab(?:\s|$)/.test(text))
           return this.handleMessage({ ...message, text, replyTo: undefined, route: target.route });
-        if (task.executionMode === 'interactive') this.submit(target.id, text);
-        else this.tasks.enqueueUser(target.id, text, message.id);
+        this.submit(target.id, text, message.id);
+        this.continuity.record(target.id, message.route.platform, '定向补充了要求');
         return taskReply(`已发送给任务「${task.title}」`);
       }
       if (action === 'task-cancel') this.tasks.cancel(task.id);
@@ -5905,6 +6034,7 @@ export class Manager {
     this.topics.close();
     await this.tasks.close();
     this.routingAbort.abort(new Error('服务正在关闭'));
+    await this.continuity.close();
     for (const id of this.active.keys()) this.interruptRun(id, new Error('服务正在关闭'));
     await this.settings.close();
     await Promise.allSettled([...this.receiving.values()]);
