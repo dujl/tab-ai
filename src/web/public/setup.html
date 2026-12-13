@@ -4,30 +4,36 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>接入机器人 · tab-ai</title>
+    <link rel="icon" type="image/png" href="/tab-ai.png" />
+    <link rel="apple-touch-icon" href="/tab-ai.png" />
+    <script src="/theme.js"></script>
     <link rel="stylesheet" href="/style.css" />
   </head>
   <body>
+    <div class="appbar">
+      <a class="brand" href="/"
+        ><img class="mark" src="/tab-ai.png" width="32" height="32" alt="" />tab-ai</a
+      ><a class="setup-link" href="/">返回工作台 ↗</a>
+    </div>
     <main class="setup-page">
-      <header>
-        <a class="brand" href="/"
-          ><span class="mark">T/</span><span>tab-ai<small>TASK · AGENT · BOT</small></span></a
-        ><a class="setup-link" href="/">返回工作台 ↗</a>
-      </header>
-      <p class="brand-slogan">
-        Every task evolves. Any agent runs it (Codex, OpenCode, Claude Code…); any bot drives it
-        (Feishu, WeCom, DingTalk, WeChat…).
-      </p>
-      <div class="eyebrow">CONNECT YOUR CHAT</div>
-      <h1>把 Agent 接到你的聊天工具。</h1>
-      <p class="setup-intro">
-        选择平台，按提示授权和配对。凭证与用户 ID 由向导保存，无需编辑配置文件。
-      </p>
+      <div class="setup-intro">
+        <h1>接入机器人</h1>
+        <p>选择聊天平台，完成授权与账号配对。接入后可从原聊天查看任务进度、提交指令和处理审批。</p>
+      </div>
       <ol class="setup-steps">
         <li id="step-one" class="current">01 选择平台</li>
         <li id="step-two">02 授权与连接</li>
         <li id="step-three">03 配对与确认</li>
       </ol>
       <div id="setup-error" class="error" role="alert" hidden></div>
+      <div id="bot-avatar" class="bot-avatar" hidden>
+        <img src="/tab-ai.png" alt="" width="44" height="44" />
+        <div>
+          <strong>tab-ai 机器人头像</strong>
+          <p id="avatar-help"></p>
+        </div>
+        <a href="/tab-ai.png" download="tab-ai.png">下载头像</a>
+      </div>
       <section id="setup-form-section" class="setup-panel">
         <form id="setup-form">
           <div class="setup-grid">
@@ -136,6 +142,10 @@
         <div id="identity" class="setup-note" hidden>
           <p id="paired-user"></p>
           <p>确认绑定后，该用户可以通过此机器人操作本机 agent。请核对机器人和配对账号。</p>
+          <label class="setup-personal"
+            ><input type="checkbox" id="setup-personal" /> 允许此私聊查找个人目录中新建的任务</label
+          >
+          <p class="footnote" id="personal-note"></p>
           <button id="confirm-pair" class="primary">确认绑定并启用</button>
         </div>
         <p id="deadline" class="footnote"></p>

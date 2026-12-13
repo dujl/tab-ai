@@ -1,9 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { fixture, incoming } from './helpers.js';
-const { taskInbox, readRecentOpened } = await import(
-  new URL('../src/web/public/dashboard.js', import.meta.url).href
-);
+const { taskInbox } = await import(new URL('../src/web/public/dashboard.js', import.meta.url).href);
 const { buildSessionTree } = await import(
   new URL('../src/web/public/dashboard.js', import.meta.url).href
 );
@@ -50,7 +48,7 @@ test('inbox groups actual requests, orders deadlines, includes async questions o
     req('old', 'idle', 'question', 99),
     req('c', 'closed', 'approval', 120),
   ];
-  const inbox = taskInbox(tree, requests, {}, 100);
+  const inbox = taskInbox(tree, requests, 100);
   assert.deepEqual(
     inbox.attention.map((e: any) => [e.node.session.id, e.label, e.tab]),
     [
@@ -60,10 +58,10 @@ test('inbox groups actual requests, orders deadlines, includes async questions o
   );
   assert.equal(tree.nodes.get('session:child').parentKey, 'session:main');
   assert.equal(inbox.preparation.length, 0);
-  assert.equal(taskInbox(tree, [], {}, 100).attention.length, 0);
+  assert.equal(taskInbox(tree, [], 100).attention.length, 0);
 });
 
-test('recent prioritizes user messages and actual opens, never background tool activity', () => {
+test('recent prioritizes progress, never browser opens or background tool activity', () => {
   const tree = buildSessionTree({
     sessions: [
       s('tool', { updatedAt: 999 }),
@@ -75,24 +73,11 @@ test('recent prioritizes user messages and actual opens, never background tool a
   });
   tree.nodes.get('session:user').record = { lastUserAt: 50 };
   assert.deepEqual(
-    taskInbox(tree, [], { 'session:opened': 70 }, 100).recent.map((n: any) => n.session.id),
-    ['opened', 'user', 'tool'],
+    taskInbox(tree, [], 100).recent.map((n: any) => n.session.id),
+    ['user', 'opened', 'tool'],
   );
-  assert.equal(readRecentOpened('{broken')['session:a'], undefined);
-  assert.deepEqual(readRecentOpened('{"session:a":10,"task:b":200,"x":9,"session:c":"11"}', 100), {
-    'session:a': 10,
-  });
-  assert.equal(
-    Object.keys(
-      readRecentOpened(
-        JSON.stringify(
-          Object.fromEntries(Array.from({ length: 110 }, (_, i) => ['session:' + i, i + 1])),
-        ),
-        200,
-      ),
-    ).length,
-    100,
-  );
+  tree.nodes.get('session:tool').record = { lastProgressAt: 60 };
+  assert.equal(taskInbox(tree, [], 100).recent[0].session.id, 'tool');
 });
 
 test('preparation identifies drafts and saved first tasks without flagging all idle histories', () => {
@@ -106,7 +91,7 @@ test('preparation identifies drafts and saved first tasks without flagging all i
     ],
     tasks: [],
   });
-  const inbox = taskInbox(tree, [], {}, 100);
+  const inbox = taskInbox(tree, [], 100);
   assert.deepEqual(inbox.preparation.map((e: any) => e.node.session.id).sort(), ['draft', 'init']);
 });
 

@@ -56,7 +56,7 @@ export class ManagementCards {
     id: string,
     key: string,
     actor: { sender: string; conversation: string; messageId?: string },
-    input?: { workspace: string } | { name: string },
+    input?: { workspace: string } | { name: string } | { work: string },
   ): { ok: boolean; message: string; run?: () => Promise<void> } {
     const card = this.entries.get(id);
     if (!card || card.expires <= Date.now())
@@ -102,7 +102,13 @@ export class ManagementCards {
         card.view.renameEditor &&
         button.command === '/tab rename' &&
         button.mutation;
-      if (!validWorkspace && !validName) return { ok: false, message: '无效表单操作。' };
+      const work =
+        'work' in input &&
+        card.view.action === 'work' &&
+        /^\/tab work compose [a-f0-9]{16}$/.test(button.command) &&
+        input.work.trim().length > 0 &&
+        input.work.length <= 2000;
+      if (!validWorkspace && !validName && !work) return { ok: false, message: '无效表单操作。' };
       if (
         'name' in input &&
         (!input.name.trim() ||
@@ -113,18 +119,20 @@ export class ManagementCards {
     }
     if (button.disabledReason) return { ok: false, message: button.disabledReason };
     if (card.busy) return { ok: false, message: '正在处理上一次操作，请稍后。' };
-    if (button.mutation && card.used.has(index))
+    if ((button.mutation || (input && 'work' in input)) && card.used.has(index))
       return { ok: false, message: '此操作已提交，请刷新菜单查看状态。' };
-    if (button.mutation) card.used.add(index);
+    if (button.mutation || (input && 'work' in input)) card.used.add(index);
     // Generate a fresh receipt and drop original attachments/quotes. The route,
     // owner and expected session remain those captured when the card was sent.
     const message: Incoming = {
       id: randomUUID(),
       managementOrigin: card.id,
       text: input
-        ? 'workspace' in input
-          ? '/tab workspace ' + (input.workspace.trim() || card.view.workspaceEditor!.current)
-          : '/tab rename ' + input.name.trim()
+        ? 'work' in input
+          ? button.command + ' ' + input.work.trim()
+          : 'workspace' in input
+            ? '/tab workspace ' + (input.workspace.trim() || card.view.workspaceEditor!.current)
+            : '/tab rename ' + input.name.trim()
         : button.command,
       direct: card.message.direct,
       route: { ...card.message.route },
@@ -169,13 +177,26 @@ export function larkManagementCard(
       ? { disabled: true, disabled_tips: plain(button.disabledReason) }
       : {}),
     behaviors: [
-      { type: 'callback', value: { kind: 'management', id: card.id, key: String(index) } },
+      button.topicUrl &&
+      /^https:\/\/applink\.(?:feishu\.cn|larksuite\.com)\/client\/thread\/open\?/.test(
+        button.topicUrl,
+      )
+        ? { type: 'open_url', default_url: button.topicUrl }
+        : { type: 'callback', value: { kind: 'management', id: card.id, key: String(index) } },
     ],
   });
   const elements: CardElement[] = [];
   if (buttons && card.view.information)
     elements.push(...informationElements(card.view.information), { tag: 'hr' });
-  elements.push(heading(card.view.scope === 'admin' ? '管理操作' : '会话管理'));
+  elements.push(
+    heading(
+      card.view.action === 'work'
+        ? '任务与接续'
+        : card.view.scope === 'admin'
+          ? '管理操作'
+          : '会话管理',
+    ),
+  );
   if (text) elements.push(textBlock(text));
   if (buttons && card.view.authorization?.url && card.view.authorization.status !== 'ready') {
     elements.push({
@@ -195,7 +216,37 @@ export function larkManagementCard(
     const renameSave = card.view.renameEditor
       ? actions.find((a) => a.button.command === '/tab rename' && a.button.mutation)
       : undefined;
+    const work =
+      card.view.action === 'work'
+        ? actions.find((a) => /^\/tab work compose [a-f0-9]{16}$/.test(a.button.command))
+        : undefined;
+    if (work)
+      elements.push({
+        tag: 'form',
+        name: 'task_compose',
+        elements: [
+          {
+            tag: 'input',
+            name: 'work_input',
+            ...(work.button.draft ? { default_value: work.button.draft } : {}),
+            label: plain(work.button.label),
+            label_position: 'top',
+            input_type: 'text',
+            required: true,
+            max_length: 2000,
+            placeholder: plain('输入任务要求'),
+          },
+          {
+            tag: 'button',
+            name: `management:${card.id}:work-save`,
+            text: plain(work.button.label),
+            type: 'primary_filled',
+            form_action_type: 'submit',
+          },
+        ],
+      });
     const special = new Set([
+      ...(work ? [work] : []),
       ...models,
       ...efforts,
       ...(workspaceSave ? [workspaceSave] : []),
@@ -321,10 +372,21 @@ export function larkManagementCard(
     ];
     reasons.forEach((reason) => elements.push(textBlock(reason, true)));
   }
-  const root = card.view.scope === 'admin' ? '/tab admin' : '/tab menu';
+  const workCard = card.view.action === 'work';
+  const root = workCard ? '/tab work' : card.view.scope === 'admin' ? '/tab admin' : '/tab menu';
   elements.push(
     textBlock(
-      `${card.view.scope === 'admin' ? '跨会话管理 · 须明确选择目标' : '仅当前会话'} · 仅发起人可操作 · 菜单 15 分钟内有效\n更新于 ${new Date().toLocaleTimeString('zh-CN', { hour12: false })} · 按钮不可用时发送 ${root}`,
+      workCard
+        ? card.message.groupMessage
+          ? '群内请 @机器人 · 在本人私聊中核对接管申请与权限'
+          : card.message.route.thread
+            ? '直接在本话题发文字 · 回私聊主窗口发送「我的接管入口」管理绑定'
+            : card.view.buttons.some((b) => b.command.startsWith('/tab work group-review '))
+              ? '请核对群内的核对码 · 发「查看群接管申请」重新打开'
+              : card.view.buttons.some((b) => b.command.startsWith('/tab work take '))
+                ? '仅本人可操作 · 本次确认 5 分钟内有效'
+                : '发「我的任务」查看列表 · 发「接管 任务名」切换对话'
+        : `${card.view.scope === 'admin' ? '跨会话管理 · 须明确选择目标' : '仅当前会话'} · 仅发起人可操作 · 菜单 15 分钟内有效\n更新于 ${new Date().toLocaleTimeString('zh-CN', { hour12: false })} · 按钮不可用时发送 ${root}`,
       true,
     ),
     projectLink(),
@@ -388,13 +450,20 @@ export function wecomManagementCard(card: ManagementCard): TemplateCard {
     main_title: {
       title: Array.from(card.view.title).slice(0, 26).join(''),
       desc:
-        card.view.scope === 'admin' ? '跨会话管理 · 须明确选择目标' : '仅当前会话 · 仅发起人可操作',
+        card.view.action === 'work'
+          ? '任务接续 · 仅发起人可操作'
+          : card.view.scope === 'admin'
+            ? '跨会话管理 · 须明确选择目标'
+            : '仅当前会话 · 仅发起人可操作',
     },
     quote_area: {
       title: '管理信息',
       quote_text: chars.slice(0, 280).join('') + (long ? '\n…点击查看全文' : ''),
     },
-    sub_title_text: `项目 GitHub：${PROJECT_URL}\n按钮不可用时发送 ${card.view.scope === 'admin' ? '/tab admin' : '/tab menu'}；填写参数请使用文字命令。`,
+    sub_title_text:
+      card.view.action === 'work'
+        ? '点「查看全文」获取可复制的命令，或发送 /tab work。'
+        : `项目 GitHub：${PROJECT_URL}\n按钮不可用时发送 ${card.view.scope === 'admin' ? '/tab admin' : '/tab menu'}；填写参数请使用文字命令。`,
     button_list: buttons,
     card_action: { type: 0 },
   };
@@ -409,6 +478,7 @@ const larkAction = z.object({
         decision: z.string().max(30).optional(),
         workspace: z.string().max(1000).nullish(),
         session_name: z.string().max(120).optional(),
+        work_input: z.string().max(2000).optional(),
       })
       .optional(),
     value: z.object({
@@ -424,6 +494,23 @@ export function larkManagementAction(cards: ManagementCards, raw: unknown) {
   const data = parsed.data;
   let key = data.action.value.key;
   const card = cards.get(data.action.value.id);
+  if (key === 'work-save') {
+    const index =
+      card?.view.buttons.findIndex((b) => /^\/tab work compose [a-f0-9]{16}$/.test(b.command)) ??
+      -1;
+    if (!card || index < 0 || card.view.action !== 'work')
+      return { ok: false, message: '任务面板已失效，请重开 /tab work。' };
+    return cards.submit(
+      card.id,
+      String(index),
+      {
+        sender: data.operator.open_id,
+        conversation: data.context.open_chat_id,
+        messageId: data.context.open_message_id,
+      },
+      { work: data.action.form_value?.work_input ?? '' },
+    );
+  }
   if (key === 'select' || key === 'settings-save') {
     const chosen = key === 'select' ? data.action.option : data.action.form_value?.decision;
     const command =

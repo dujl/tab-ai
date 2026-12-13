@@ -1,5 +1,6 @@
 import { loginWechat, WechatApiError, type WechatLogin } from '../channels/wechat-api.js';
 import { registerApp } from '@larksuiteoapi/node-sdk';
+import { BOT_ICON_URL } from '../brand.js';
 import { z } from 'zod';
 import { type Draft } from './storage.js';
 import {
@@ -70,6 +71,24 @@ export const GUIDES = {
 };
 
 export class SetupError extends Error {}
+
+export function larkAppPreset(name: string, mirror = process.env.TAB_AI_BOT_AVATAR_URL) {
+  // Public URLs get embedded in the QR code. Do not accept credentials or signed queries.
+  const avatar = z.string().trim().max(512).url().safeParse(mirror);
+  const url = avatar.success ? new URL(avatar.data) : undefined;
+  if (
+    mirror &&
+    (!url || url.protocol !== 'https:' || url.username || url.password || url.search || url.hash)
+  )
+    throw new SetupError(
+      'TAB_AI_BOT_AVATAR_URL 需要公开的 HTTPS 图片地址，不能含账号、查询参数或片段。',
+    );
+  return {
+    name,
+    desc: '连接本机 Codex / Claude Code 的开发助手',
+    avatar: url?.href ?? BOT_ICON_URL,
+  };
+}
 export type Registration = Awaited<ReturnType<typeof registerApp>>;
 export interface SetupProviders {
   dingtalkRegister?(
@@ -103,7 +122,7 @@ export const providers: SetupProviders = {
       source: 'tab-ai',
       signal,
       createOnly: true,
-      appPreset: { name, desc: '连接本机 Codex / Claude Code 的开发助手' },
+      appPreset: larkAppPreset(name),
       addons: {
         preset: false,
         scopes: { tenant: LARK_SCOPES },

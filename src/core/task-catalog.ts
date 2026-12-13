@@ -1,7 +1,7 @@
 import type { Session, Route, AgentKind } from './types.js';
 import type { TaskResult } from './task-model.js';
 import type { TopicReport } from './topic-control.js';
-interface TaskCatalogEntry {
+export interface TaskCatalogEntry {
   key: string;
   id: string;
   sessionId?: string;
@@ -17,6 +17,7 @@ interface TaskCatalogEntry {
   workspace: string;
   updatedAt: number;
   lastUserAt?: number;
+  lastProgressAt: number;
   report?: TaskResult | TopicReport;
   capabilities: { scheduled: boolean; canCreateChild: boolean; canQueueInput: boolean };
 }
@@ -30,6 +31,7 @@ export function taskCatalog(
   tasks: TaskRecord[],
   firstTask: (id: string) => string | undefined = () => undefined,
   lastUserAt: (id: string) => number | undefined = () => undefined,
+  progress: (id: string) => number | undefined = () => undefined,
 ) {
   const bySession = new Map(tasks.filter((t) => t.sessionId).map((t) => [t.sessionId!, t]));
   const byId = new Map(sessions.map((s) => [s.id, s]));
@@ -38,8 +40,7 @@ export function taskCatalog(
   const keyFor = (id: string) =>
     bySession.has(id) ? taskKey(bySession.get(id)!) : `session:${id}`;
   const entries: TaskCatalogEntry[] = tasks.map((t) => {
-    const s = t.sessionId ? byId.get(t.sessionId) : undefined,
-      source = t.sourceSessionId ? byId.get(t.sourceSessionId) : undefined;
+    const s = t.sessionId ? byId.get(t.sessionId) : undefined;
     return {
       key: taskKey(t),
       id: t.id,
@@ -49,9 +50,7 @@ export function taskCatalog(
         ? byTask.has(t.parentId)
           ? taskKey(byTask.get(t.parentId)!)
           : `task:${t.parentId}`
-        : source && !source.taskId && sameSessionScope(source, { route: t.route } as Session)
-          ? keyFor(source.id)
-          : undefined,
+        : undefined,
       title: t.title,
       objective: t.objective,
       criteria: t.criteria,
@@ -71,6 +70,7 @@ export function taskCatalog(
       workspace: t.workspace,
       updatedAt: Math.max(t.updatedAt, s?.updatedAt ?? 0),
       lastUserAt: s ? lastUserAt(s.id) : undefined,
+      lastProgressAt: Math.max(t.createdAt, t.lastActionAt ?? 0, (s && progress(s.id)) ?? 0),
       report:
         t.result ??
         (t.progress
@@ -107,6 +107,7 @@ export function taskCatalog(
       workspace: s.workspace,
       updatedAt: s.updatedAt,
       lastUserAt: lastUserAt(s.id),
+      lastProgressAt: progress(s.id) ?? s.createdAt,
       report: s.topicReport?.result,
       capabilities: { scheduled: false, canCreateChild: !s.taskId, canQueueInput: false },
     });

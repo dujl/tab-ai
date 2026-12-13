@@ -1,6 +1,8 @@
 import { input, password, select, confirm } from '@inquirer/prompts';
 import QRCode from 'qrcode';
 import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { BOT_ICON_FILE } from '../brand.js';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { loadConfig } from '../config.js';
@@ -136,6 +138,14 @@ export async function runWizard(configFile: string): Promise<void> {
         ...(type === 'wechat' ? [] : [{ name: '接入已有机器人，按提示填写凭证', value: 'manual' }]),
       ];
       const mode = await select({ message: '选择接入方式', choices }, context);
+      if (mode === 'qr' && type !== 'wechat') {
+        console.log(
+          type === 'lark'
+            ? '创建页会预填 tab-ai 头像。若图片未加载，请手动上传下方文件。'
+            : '如平台提供头像设置，请上传下方的 tab-ai 图标。',
+        );
+        console.log(fileURLToPath(BOT_ICON_FILE));
+      }
       const domain =
         type === 'lark' && !mode.startsWith('draft:')
           ? await select(

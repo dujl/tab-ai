@@ -103,11 +103,12 @@ program
   .command('dashboard')
   .description('显示带访问令牌的本地管理页面地址')
   .option('--setup', '打开机器人接入向导')
-  .action((options: { setup?: boolean }) => {
+  .option('--work', '打开任务工作台')
+  .action((options: { setup?: boolean; work?: boolean }) => {
     const c = config();
     const token = readFileSync(join(c.dataDir, 'token'), 'utf8').trim();
     console.log(
-      `http://${c.dashboardLanHost || '127.0.0.1'}:${c.port}/${options.setup || !c.channels.length ? 'setup' : ''}#token=${encodeURIComponent(token)}`,
+      `http://${c.dashboardLanHost || '127.0.0.1'}:${c.port}/${options.work ? 'work' : options.setup || !c.channels.length ? 'setup' : ''}#token=${encodeURIComponent(token)}`,
     );
   });
 program

@@ -1,4 +1,4 @@
-# tab-ai
+# <img src="src/web/public/tab-ai.png" width="44" height="44" alt="" /> tab-ai
 
 Every task evolves. Any agent runs it (Codex, OpenCode, Claude Code…); any bot drives it (Feishu, WeCom, DingTalk, WeChat…).
 
@@ -21,7 +21,9 @@ Every task evolves. Any agent runs it (Codex, OpenCode, Claude Code…); any bot
 - **Bot**：飞书/Lark、企业微信、钉钉、个人微信的连接实例，负责消息收发与交互。
 - **Session**：任务内部的原生对话上下文，保存原生 ID、目录、模型和审批状态。目标完成与会话空闲、关闭分别管理。
 
-Dashboard 保留 **Tasks / Agents / Bots / 总览**。网页与 IM 操作同一个任务及 Session，不复制上下文、不建立第二个执行轮。新子任务默认继承直接父级目录；修改本节点目录不自动迁移已有子节点，共享文件不等于共享对话或具备文件锁。
+日常使用[任务工作台](docs/dashboard.md#任务工作台)，在「进展」查看任务、切换执行者和模型，或通过「动态」查看待处理请求。管理页提供任务树、执行者、机器人和总览。网页与 IM 操作同一个任务及 Session，不复制上下文、不建立第二个执行轮。新子任务默认继承直接父级目录；修改本节点目录不自动迁移已有子节点，共享文件不等于共享对话或具备文件锁。
+
+在飞书、钉钉、微信或企业微信中，打开已授权的机器人聊天即可继续任务。换设备无需重新关联。例如，在飞书私聊发送「接管 任务名」，也可以用独立话题推进不同任务。要在群里协作，请先在本人私聊核对群和授权范围。详见[聊天接续指南](docs/chat-takeover.md)。
 
 ```mermaid
 flowchart TD
@@ -48,10 +50,10 @@ npm start -- doctor
 npm start -- serve
 ```
 
-另开终端获取网页登录地址：
+另开终端获取任务工作台的登录地址。
 
 ```sh
-npm start -- dashboard
+npm start -- dashboard --work
 ```
 
 只使用网页时，初始化可用 `npm start -- init --local`。之后运行 `npm start -- setup` 或在网页“接入机器人”中添加 Bot。`npm link` 后可直接使用 `tab-ai` 命令。
@@ -74,7 +76,7 @@ tab-ai init --local
 tab-ai serve
 ```
 
-另开终端执行 `tab-ai dashboard` 获取网页入口。包包含 CLI、网页、配置模板及使用文档，依赖仍通过 npm 安装。打包、个人安装前缀、独立配置与升级步骤见 [安装指南](docs/installation.md)。
+另开终端执行 `tab-ai dashboard --work` 获取任务工作台入口。包包含 CLI、网页、配置模板及使用文档，依赖仍通过 npm 安装。打包、个人安装前缀、独立配置与升级步骤见 [安装指南](docs/installation.md)。
 
 ### 第一个任务与接力
 

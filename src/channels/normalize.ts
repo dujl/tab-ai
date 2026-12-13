@@ -11,6 +11,7 @@ const larkEvent = z.object({
     message_type: z.string(),
     content: z.string(),
     root_id: z.string().optional(),
+    parent_id: z.string().optional(),
     thread_id: z.string().optional(),
     mentions: z
       .array(z.object({ key: z.string(), id: z.object({ open_id: z.string().optional() }) }))
@@ -91,6 +92,11 @@ export function normalizeLark(
   // root_id alone also appears on ordinary quoted replies. Only thread_id
   // identifies a platform topic; quoting in the main chat must keep its context.
   const root = message.thread_id ? message.root_id || message.message_id : '';
+  const topicReply =
+    message.thread_id?.trim() &&
+    message.root_id?.trim() &&
+    message.root_id !== message.message_id &&
+    (!message.parent_id || message.parent_id === message.root_id);
   return {
     id: message.message_id,
     text,
@@ -99,6 +105,8 @@ export function normalizeLark(
     ...(attachments.length ? { attachments } : {}),
     ...(requiresExistingSession ? { requiresExistingSession: true } : {}),
     ...(root ? { replyTo: root } : {}),
+    ...(message.parent_id || (!root && message.root_id) ? { quoted: true } : {}),
+    ...(topicReply ? { topicReply: true } : {}),
     route: {
       platform: 'lark',
       account,
@@ -219,6 +227,7 @@ export function normalizeWecom(
     id: data.msgid,
     text,
     direct: data.chattype === 'single',
+    ...(data.quote ? { quoted: true } : {}),
     route,
     ...(attachments.length ? { attachments } : {}),
     ...(data.chattype === 'group' && !text.trim() ? { requiresExistingSession: true } : {}),

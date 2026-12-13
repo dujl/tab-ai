@@ -15,6 +15,7 @@ import {
   type Interaction,
   type InteractionDelivery,
   type InteractionNavigation,
+  type Route,
   type Session,
   type SessionCardClick,
   type SessionCardView,
@@ -204,6 +205,50 @@ export class LarkChannel implements Channel {
       ),
     );
   }
+  async larkChat(conversation: string) {
+    const lookupName = async () => {
+      const result = await this.client.im.chat.get({ path: { chat_id: conversation } });
+      if (result.code === 0) return result.data?.name?.trim();
+    };
+    // Chat info and member lists require separate permissions. Do not surface
+    // SDK errors (which can include request headers) or discard the other result.
+    const [name, members] = await Promise.all([
+      permissionRequest(lookupName()).catch(() => undefined),
+      permissionRequest(this.larkMembers(conversation)).catch(() => undefined),
+    ]);
+    return { ...(name ? { name } : {}), ...(members ? { members } : {}) };
+  }
+  private async larkMembers(conversation: string) {
+    // Never infer a unique person from a partial roster.
+    const members = new Map<string, string>();
+    const tokens = new Set<string>();
+    let token: string | undefined;
+    const deadline = Date.now() + 5000;
+    for (let page = 0; page < 5 && Date.now() < deadline; page++) {
+      const { code, data } = await this.client.im.chatMembers.get({
+        path: { chat_id: conversation },
+        params: {
+          member_id_type: 'open_id',
+          page_size: 100,
+          ...(token ? { page_token: token } : {}),
+        },
+      });
+      if (code !== 0 || !data?.items || data.trigger_security_conf_limit) return;
+      for (const item of data.items) {
+        const name = item.name?.trim();
+        if (!item.member_id || !name || (item.member_id_type && item.member_id_type !== 'open_id'))
+          return;
+        members.set(item.member_id, name);
+      }
+      if (!data.has_more) {
+        if (data.member_total !== undefined && data.member_total > members.size) return;
+        return Array.from(members, ([id, name]) => ({ id, name }));
+      }
+      token = data.page_token;
+      if (!token || tokens.has(token)) return;
+      tokens.add(token);
+    }
+  }
   private connecting?: AbortController;
   private approvalDetails: ApprovalDetailsDelivery;
   private sessionAction?: (click: SessionCardClick) => SessionCardView;
@@ -232,17 +277,26 @@ export class LarkChannel implements Channel {
     };
   }
   async topicLink(session: Session): Promise<string | undefined> {
-    const result = await this.client.im.message.get({ path: { message_id: session.route.thread } });
-    if (result.code !== 0) return undefined;
-    const item = result.data?.items?.find((item) => item.message_id === session.route.thread);
+    return this.larkTopicUrl(session.route);
+  }
+  async larkTopicUrl(route: Route): Promise<string | undefined> {
+    if (route.platform !== this.platform || route.account !== this.id || !route.thread) return;
+    const result = await permissionRequest(
+      this.client.im.message.get({ path: { message_id: route.thread } }),
+    ).catch(() => undefined);
+    if (result?.code !== 0) return undefined;
+    const item = result.data?.items?.find(
+      (item) =>
+        item.message_id === route.thread && (!item.chat_id || item.chat_id === route.conversation),
+    );
     const thread = item?.thread_id;
     if (!thread) return undefined;
     const url = new URL(
       `https://${this.config.domain === 'lark' ? 'applink.larksuite.com' : 'applink.feishu.cn'}/client/thread/open`,
     );
-    url.searchParams.set('openchatid', session.route.conversation);
+    url.searchParams.set('openchatid', route.conversation);
     url.searchParams.set('openthreadid', thread);
-    url.searchParams.set('open_chat_id', session.route.conversation);
+    url.searchParams.set('open_chat_id', route.conversation);
     url.searchParams.set('open_thread_id', thread);
     url.searchParams.set('thread_position', '-1');
     return url.toString();
@@ -474,6 +528,7 @@ export class LarkChannel implements Channel {
                 message_type: item.msg_type,
                 content: item.body?.content,
                 root_id: item.root_id,
+                parent_id: item.parent_id,
                 thread_id: item.thread_id,
               },
             },

@@ -126,7 +126,9 @@ export async function serve(config: Config, configFile?: string): Promise<() => 
         ),
       ),
     );
-    manager.refreshSessionCards();
+    manager.continuity.kick();
+    // A quiet maintenance restart must not publish new cards into historical chats.
+    if (process.env.TAB_AI_SKIP_STARTUP_CARDS !== '1') manager.refreshSessionCards();
     manager.tasks.start();
     void manager.resumeInbox();
     console.log(`tab-ai listening on http://127.0.0.1:${config.port}`);

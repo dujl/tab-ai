@@ -4,13 +4,54 @@ API 与 Dashboard 使用同一服务，默认 `http://127.0.0.1:4317`。请求�
 
 令牌代表本机所有者的全局管理能力，不是聊天用户登录。未认证返回 401，非法 Host/Origin 返回 403；资源缺失通常 404，校验或状态拒绝返回 400，未知路径 404。具体返回以端点为准。创建与副作用请求结果未知时先查询，不盲目重试。
 
+登录页也会使用 `GET /tab-ai.png` 获取项目图标。该资源可作为机器人头像下载，仍校验 Host 和 Origin，无需 Bearer 令牌。
+
 ## 统一任务入口
+
+### 聊天接续
+
+以下接口只供已认证工作台调用。通道端使用 `/tab work`，不要把工作台令牌发给 Bot。
+
+| 方法与路径                                    | 行为                                                                                                                                                                      |
+| --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/continuity`                         | 查询私聊关联、有效邀请 `invitations`、待验证申请 `requests`、已有授权、活动和投递状态。每份待领取邀请返回 `id`、`route`、`title`、`expires`。                             |
+| `GET /api/continuity/invitations/options`     | 返回可选飞书私聊 `routes`（`id`、`route`、`name`）及工作台任务 `targets`（`sid`、`key`、`title`、`objective`、`createdAt`、`revision`）。                                 |
+| `POST /api/continuity/invitations`            | 传入 `route`（选中私聊的 `id` 字符串）、`key` 和 `revision`（选中任务的对应值），返回 201 和有效 24 小时的单任务邀请。不会投递消息、建立授权或启动执行。                  |
+| `POST /api/continuity/invitations/:id/revoke` | 撤销未领取邀请。领取后请改用授权撤销接口。                                                                                                                                |
+| `POST /api/continuity/pairings`               | 提交 `account` 获得一次性私聊命令，10 分钟有效                                                                                                                            |
+| `POST /api/continuity/pairings/:id/confirm`   | 核实已验证的 `sender`、`conversation` 后确认关联                                                                                                                          |
+| `GET /api/task-nodes/:key/entries`            | 查询当前节点的接续授权和可用性，每项授权包含私聊输入状态和已生效的话题、群聊                                                                                              |
+| `POST /api/task-nodes/:key/entries/preview`   | 提交 `link`、`scope`（node、branch、tree）、`future`、`discover`、`notify` 及 `rights` 数组（send、child、report、approve、settings、control），返回预览和 token          |
+| `POST /api/task-nodes/:key/entries`           | 用预览 token 登记授权，节点或绑定发生变化时需重新预览                                                                                                                     |
+| `POST /api/continuity/entries/:id/revoke`     | 提交 `version` 撤销授权，可用 `exclude` 指定只移除某个会话分支                                                                                                            |
+| `POST /api/continuity/links/:id/revoke`       | 解除本人私聊关联及相关授权                                                                                                                                                |
+| `POST /api/continuity/links/:id/policy`       | 提交 `workspace`（目录或别名，传 `null` 关闭）、`approve`（默认关闭）、`version`（来自 `link.personal.version`，尚未启用传 `null`）。个人策略只覆盖此后创建的工作台任务。 |
+| `GET /api/continuity/requests/:id`            | 按 `GET /api/continuity` 中的 `requests` 取得待验证申请的可选节点，仅限管理端。                                                                                           |
+| `POST /api/continuity/requests/:id/decision`  | 核对 `sender`、`conversation`、`phrase`。批准须另传上述列表中的节点 `key`，不传 `key` 即拒绝。10 分钟内有效。批准后仅可查找该节点，申请人还需确认接手。                   |
+
+**读取入口**　私聊的 `input` 取值为 `direct`（直接发送，截止时间为 `focusUntil`）、`resume`（重新进入对话）、`confirm`（发送前核对）、`discover`（仅可查找）、`read`（不能补充）或 `unavailable`（已失效）。`locations` 仅列出依赖此授权的有效绑定，返回名称 `label`、操作范围 `scope`、是否为群聊 `group` 和接管时间 `since`。不返回群成员名单、话题路由和操作令牌。机器人连接状态需另行核对。
+
+**准备邀请**　先读取 `options`，核对机器人、用户及私聊，选定一个允许接续的工作台节点。将该私聊的 `routes[i].id` 原样作为 `route`，连同 `targets[j].key` 和 `targets[j].revision` 一起提交。请勿传入完整路由对象、用户 ID 或自行构造的版本号。相同有效请求返回原邀请。每个私聊只允许一份待领取邀请，改换目标前先撤销。任务或私聊已变化时重新读取列表并核对。
+
+**在私聊领取邀请**　本人在原飞书私聊主窗口单独发送「关联工作台」，核对指定任务后点「确认关联并继续」。确认卡最多有效 5 分钟，失效后在邀请有效期内重新发送「关联工作台」。领取只授予当前节点查看和补充权限，不开放其他任务、未来下级、审批或推送。看到「当前对话」后直接发文字，15 分钟无输入时自动退出。
+
+**在私聊申请接续**　无邀请时在本人私聊发「接管 任务名」，点「申请关联」或「申请接续」。管理员使用 `requests` 和 `decision` 接口核对身份与单个目标。申请方点「查看申请状态」或发「查看申请」，获准后核对任务并点「继续对话」。申请和邀请各自有独立有效期。
+
+创建独立工作台任务时可指定 `chatAccess`。省略时使用服务端个人策略，`personal` 要求目标目录有有效个人入口，`manual` 仅供后续单独授权，`private` 禁止当前任务及其下级通过聊天接续。与 `discoverLink`、`sourceSessionId` 互斥。子任务继承所属根的策略，跨目录不自动开放。旧客户端仍可使用 `mobile` 字段。两个字段取值不一致时，服务端拒绝创建。
+
+网页接入向导 `POST /api/setup/:id/confirm` 可选传 `personal` 对象，含已验证的 `sender`、`conversation` 和默认工作区 `workspace`。省略时仅接入机器人。
+
+会话消息可带 UUID `key` 去重。原始路由和逻辑会话保持不变。操作路径见[聊天接续](dashboard.md#从已有任务接手)。
+
+工作台 `/work` 与管理页 `/` 使用同一份任务数据和认证。读取 `POST /api/task-nodes/models` 时传入 `agent` 和可选的 `workspace`，返回 `{models}`。服务在指定目录查询已安装的原生执行者，不创建任务或会话。
 
 | 方法与路径                           | 行为                                          |
 | ------------------------------------ | --------------------------------------------- |
 | `GET /api/task-nodes`                | 返回统一目录 `{tasks}`，不启动模型或迁移      |
 | `POST /api/task-nodes`               | 新建产品根任务，返回 201 目录节点             |
 | `POST /api/task-nodes/:key/children` | 在指定目录节点下创建编排子任务，返回 201 节点 |
+
+`POST /api/task-nodes/search` 需要与工作台相同的认证。提交 `{"query":"之前检查支付回调有没有重复扣款的任务"}`，去除首尾空白后长度为 1 到 4096。只读检索任务名称、目标、验收条件、交付摘要、用户消息和助手回复，返回按相关度排序的 `{hits}`。每个节点最多一条，包含 `key`、`source`（`title`、`objective`、`criteria`、`summary`、`user` 或 `assistant`）、`score`、`snippet` 和 `ranges`。高亮范围为片段内的 UTF-16 左闭右开区间。片段按纯文本处理。检索不恢复会话、不执行 Agent、不向聊天入口转发。
 
 统一创建参数：
 
@@ -26,9 +67,11 @@ API 与 Dashboard 使用同一服务，默认 `http://127.0.0.1:4317`。请求�
 }
 ```
 
+新建根任务和子任务都可传 `settings`，包含 `model`、可选的 `provider` 和 `effort`。有可选思考档位时必须传入其中一个，没有档位时省略。服务再次查询执行者的模型列表并校验，成功后在首轮运行前写入本节点。省略 `settings` 时沿用原生配置。
+
 `key` 为 1–64 位字母、数字、下划线或短横线，重试同一创建使用同一个 key。title 必填、最长 60；objective 最长 8000、默认空；criteria 最长 4000、有默认值。agent、workspace 可选；workspace 接受已配置别名或已存在的绝对/`~/` 路径。
 
-根节点可选 `sourceSessionId`；省略时为仅网页任务，提供时沿用该会话的 IM 来源，不复制历史。子节点 `:key` 为 `session:<UUID>` 或 `task:<UUID>`，固定父级，不能更换来源；workspace 未填或必须与直接父级一致，不能用创建参数悄悄迁移父级。
+根节点可选 `sourceSessionId`；省略时按工作台任务的聊天接续策略处理，提供时沿用该会话的 IM 来源，不复制历史。子节点 `:key` 为 `session:<UUID>` 或 `task:<UUID>`，固定父级，不能更换来源；workspace 未填或必须与直接父级一致，不能用创建参数悄悄迁移父级。
 
 `start` 默认 false，仅建立、等待输入；true 需要明确目标。延迟任务首次收到要求时登记缺失目标并开始，不因下级结果提前唤醒。
 
@@ -55,7 +98,7 @@ API 与 Dashboard 使用同一服务，默认 `http://127.0.0.1:4317`。请求�
 `GET /api/state` 返回 sessions、tasks、taskNodes、interactions、channels、workspaces、默认配置、agentCatalog、sessionCapabilities、sessionReportStates 和能力标记。
 
 - `sessions` 保存执行与原生上下文；`tasks` 保存目标与调度状态。
-- `taskNodes` 以稳定 key/parentKey 投影一个产品目录；lastUserAt 取真实用户事件，不取后台工具更新时间。
+- `taskNodes` 以稳定 key/parentKey 表达任务层级。独立任务的 sourceSessionId 只记录聊天来源。lastUserAt 取用户发言时间，lastProgressAt 取最近一次任务推进时间，忽略浏览、工具输出与常规同步。
 - `channels[].connection` 为 starting/ready/error，表示启动状态，不是持续健康检测；不返回凭证。
 - `sessionCapabilities[id].plans` 决定原生待办入口，不能只看 Agent 名称。
 - `sessionReportStates` 只含报告更新时间索引，正文单独分页读取。
@@ -142,6 +185,8 @@ API 与 Dashboard 使用同一服务，默认 `http://127.0.0.1:4317`。请求�
 可选 settings 与模型设置接口同结构，按目标 Agent 目录校验。返回 202 和 stage；报告后台生成，不启动目标任务。重复 key 和相同参数复用原阶段，不同参数拒绝。
 
 确认请求：`{"action":"confirm","stageId":"目标阶段UUID","acceptFacts":false}`。报告 ready 且快照有效才激活；事实版必须明确 acceptFacts。原生上下文延迟至首次业务轮次建立；重复确认已激活阶段不重复执行。
+
+工作台在首次执行前可向同一路径提交 `{ "action": "switch-draft", "agent": "claude", "stageId": "...", "revision": 0 }`。stageId 取当前阶段，revision 取 settingsRevision，缺省为 0。仅适用于未执行、无原生上下文、无排队任务的初始草稿。切换前后都检查绑定和版本，核验目标能力，清除旧模型与临时授权，保留任务、会话、初始阶段和子任务。普通 prepare 操作另支持 expectedStageId 和 expectedRevision，用于拒绝其他端已修改的配置。
 
 同一入口还支持 cancel、retry-input、acknowledge-input、resume-queue、retry-queue、dismiss-queue，均需 stageId。未知输入不自动重放；retry-input 和 retry-queue 是用户核对后的明确重试。流程见 [Agent 接力](agent-relay.md)。
 
