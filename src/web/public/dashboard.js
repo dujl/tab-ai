@@ -327,7 +327,7 @@ export function createConsole({ api, refresh, selectSession, showError }) {
     ['tasks', daily ? '工作台' : '任务'],
     ['overview', daily ? '动态' : '总览'],
     ['agents', '执行者'],
-    ['bots', '手机入口'],
+    ['bots', '机器人'],
   ];
   for (const [key, label] of nav) {
     const b = button(label, () => show(key));
@@ -397,7 +397,7 @@ export function createConsole({ api, refresh, selectSession, showError }) {
   $('bot-cancel-form').onclick = () => $('bot-dialog').close();
   $('confirm-no').onclick = () => $('confirm-dialog').close();
   $('toggle-browser').onclick = () => {
-    const closed = $('session-browser').classList.toggle('mobile-collapsed');
+    const closed = $('session-browser').classList.toggle('narrow-collapsed');
     $('toggle-browser').setAttribute('aria-expanded', String(!closed));
   };
   for (const [key, label] of [
@@ -481,7 +481,7 @@ export function createConsole({ api, refresh, selectSession, showError }) {
     treeSignature = '';
     detailSignature = '';
     remember(true);
-    $('session-browser').classList.add('mobile-collapsed');
+    $('session-browser').classList.add('narrow-collapsed');
     $('toggle-browser').setAttribute('aria-expanded', 'false');
     render();
   }
@@ -593,7 +593,7 @@ export function createConsole({ api, refresh, selectSession, showError }) {
       $('title').textContent = {
         tasks: '全部任务',
         agents: '执行者 · Agent',
-        bots: '手机入口 · Bot',
+        bots: '机器人',
         overview: '工作总览',
       }[view];
       $('subtitle').textContent =
@@ -610,7 +610,7 @@ export function createConsole({ api, refresh, selectSession, showError }) {
       bot.dataset.signature = options;
       bot.replaceChildren(
         new Option('全部 BOT', ''),
-        new Option('仅网页', 'dashboard'),
+        new Option('仅工作台', 'dashboard'),
         ...state.channels.map((c) => new Option(c.displayName || c.id, c.id)),
       );
       bot.value = botFilter;
@@ -1533,9 +1533,9 @@ export function createConsole({ api, refresh, selectSession, showError }) {
     };
     $('task-form-note').textContent = parent
       ? `直接父任务：${parent.title} · ${parent.record.id || parent.key}。新任务具有独立对话，默认等待输入。工作目录默认继承当前父任务，也可显式修改。`
-      : '选择手机入口后，可在网页和原聊天中继续同一任务。选群聊时，请确认群成员可以看到任务内容。';
+      : '选择聊天入口后，可在工作台和原聊天中继续同一任务。选群聊时，请确认群成员可以看到任务内容。';
     $('task-source').replaceChildren(
-      new Option('仅网页（不关联 IM）', ''),
+      new Option('不指定来源聊天', ''),
       ...state.sessions
         .filter((s) => s.route.platform !== 'local' && s.status !== 'closed')
         .map(

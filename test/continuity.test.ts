@@ -34,7 +34,7 @@ async function setup(f: Fixture, extra = {}) {
   const grant = c.grant(branch.key, { token: p.token });
   return { link, root, branch, sibling, grant, c, m };
 }
-test('only verified direct senders can link. No implicit desktop access or identity by user name', async () => {
+test('only verified direct senders can link. No implicit workbench access or identity by user name', async () => {
   const f = fixture();
   try {
     const c = f.manager.continuity,
@@ -119,7 +119,7 @@ test('a new child invalidates an entry preview, and snapshot permissions do not 
     await f.cleanup();
   }
 });
-test('withdrawal cancels queued mobile work without stopping an active web turn', async () => {
+test('withdrawal cancels queued chat messages without stopping an active web turn', async () => {
   const f = fixture(),
     gate = Promise.withResolvers<void>();
   try {
@@ -128,13 +128,13 @@ test('withdrawal cancels queued mobile work without stopping an active web turn'
       run.hooks.nativeId('active');
       await gate.promise;
     };
-    m.submit(branch.sessionId!, '电脑');
+    m.submit(branch.sessionId!, '工作台');
     await until(() => f.agent.inputs.length === 1);
-    await c.handle(im('send ' + branch.sessionId + ' 手机'));
+    await c.handle(im('send ' + branch.sessionId + ' 私聊'));
     c.revoke(grant.id, { version: 1 });
     gate.resolve();
     await m.idle();
-    await until(() => f.store.taskJobs().some((j) => j.state === 'cancelled' && j.text === '手机'));
+    await until(() => f.store.taskJobs().some((j) => j.state === 'cancelled' && j.text === '私聊'));
     assert.equal(f.agent.inputs.length, 1);
     assert.equal(f.store.get(branch.sessionId!)!.nativeId, 'active');
   } finally {
@@ -237,7 +237,7 @@ test('Lark form is bound to the server selected node and confirms a child exactl
       context: { open_chat_id: 'chat-1', open_message_id: 'om_test' },
       action: {
         name: 'management:' + entry.id + ':work-save',
-        form_value: { work_input: '手机创建子任务 | 通过回归' },
+        form_value: { work_input: '私聊创建子任务 | 通过回归' },
       },
     };
     assert.equal(larkManagementAction(cards, { ...click, operator: { open_id: 'bob' } }).ok, false);
@@ -245,14 +245,14 @@ test('Lark form is bound to the server selected node and confirms a child exactl
     assert.ok(result.ok);
     await result.run?.();
     assert.equal(larkManagementAction(cards, click).ok, false);
-    assert.match(views.at(-1)!.text, /手机创建子任务/);
+    assert.match(views.at(-1)!.text, /私聊创建子任务/);
     const cmd = views.at(-1)!.buttons[0]!.command;
     await m.receive({ ...im(), text: cmd });
     await m.receive({ ...im(), text: cmd });
     assert.equal(
       f.store
         .taskRecords()
-        .filter((t) => t.title === '手机创建子任务' && t.parentId === branch.taskId).length,
+        .filter((t) => t.title === '私聊创建子任务' && t.parentId === branch.taskId).length,
       1,
     );
   } finally {

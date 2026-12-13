@@ -17,7 +17,7 @@ import {
   type Link,
   type RootPolicy,
   type Focus,
-} from './mobile-takeover.js';
+} from './chat-takeover.js';
 import { sessionWorkspace } from './session-workspace.js';
 import type { Manager } from './manager.js';
 import {
@@ -37,6 +37,17 @@ const code = () => randomBytes(8).toString('hex');
 const hash = (data: unknown) => createHash('sha256').update(JSON.stringify(data)).digest('hex');
 const endpoint = (r: Route) => routeKey({ ...r, thread: '' });
 const lifetime = 10 * 60_000;
+// Preserve the on-disk keys so existing task restrictions and revocations survive upgrades.
+const chatRootPolicyKind = 'mobile-root';
+const chatDenialKind = 'mobile-deny';
+// Only translate known system events for display. Leave stored history and user text intact.
+const legacyActivityLabels = new Map([
+  ['已接入手机', '已接入私聊'],
+  ['已允许手机查找', '已允许私聊查找'],
+  ['已移除手机分支权限', '已移除此分支的聊天权限'],
+  ['已撤销手机入口', '已撤销聊天入口'],
+  ['已接手，电脑仍可继续操作', '已接手，工作台仍可继续操作'],
+]);
 // origin encodes the original route. It is used only for grant checks.
 function grantView({ origin: _origin, ...view }: Grant) {
   return view;
@@ -366,7 +377,7 @@ export class TaskContinuity {
       const n: Node = {
         s,
         t,
-        policy: t ? this.store.continuityGet<RootPolicy>('mobile-root', t.rootId) : undefined,
+        policy: t ? this.store.continuityGet<RootPolicy>(chatRootPolicyKind, t.rootId) : undefined,
         title: t?.title || s.title || s.id.slice(0, 8),
       };
       nodes.set(s.id, n);
@@ -413,7 +424,10 @@ export class TaskContinuity {
       challenges: this.store
         .continuityList<Challenge>('challenge')
         .filter((c) => c.expires > Date.now()),
-      activity: this.store.continuityList<Activity>('activity', 80),
+      activity: this.store.continuityList<Activity>('activity', 80).map((event) => ({
+        ...event,
+        summary: legacyActivityLabels.get(event.summary) ?? event.summary,
+      })),
       deliveries: this.store
         .continuityList<Notice>('notice', 30)
         .map(({ id, sid, at, state, grant }) => ({ id, sid, at, state, grant })),
@@ -639,7 +653,7 @@ export class TaskContinuity {
     };
     this.store.continuitySave('grant', grant.id, grant);
     this.drafts.delete(token);
-    this.record(grant.anchor, '工作台', grant.active ? '已接入手机' : '已允许手机查找');
+    this.record(grant.anchor, '工作台', grant.active ? '已接入私聊' : '已允许私聊查找');
     if (grant.active) this.notice(grant.anchor, '已接入任务，可从此处继续。', undefined, grant.id);
     return grant;
   }
@@ -676,10 +690,10 @@ export class TaskContinuity {
     } else this.store.continuitySave('grant', id, undefined);
     const link = this.store.continuityGet<Link>('link', g.link);
     if (link)
-      this.store.continuitySave('mobile-deny', hash([endpoint(link.route), exclude ?? g.anchor]), {
+      this.store.continuitySave(chatDenialKind, hash([endpoint(link.route), exclude ?? g.anchor]), {
         branch: !!exclude || g.scope !== 'node',
       });
-    this.record(g.anchor, '工作台', exclude ? '已移除手机分支权限' : '已撤销手机入口');
+    this.record(g.anchor, '工作台', exclude ? '已移除此分支的聊天权限' : '已撤销聊天入口');
     return { ok: true };
   }
   unlink(id: string) {
@@ -832,7 +846,7 @@ export class TaskContinuity {
           }
         }
       })
-      .catch(() => console.error('手机提醒投递异常，请检查投递记录。'))
+      .catch(() => console.error('聊天提醒投递异常，请检查投递记录。'))
       .finally(() => {
         this.draining = false;
       });
@@ -1313,7 +1327,7 @@ export class TaskContinuity {
     }
     if (op === 'remove' && g && (g.personal || g.requested)) {
       this.revoke(g.id, { version: g.version });
-      return card('本次接续已移除，电脑和其他入口仍可使用。', button('我的任务', ''));
+      return card('本次接续已移除，工作台和其他入口仍可使用。', button('我的任务', ''));
     }
     if (op === 'notify' && g && (g.personal || g.requested)) {
       this.store.continuitySave('grant', g.id, { ...g, notify: !g.notify, version: g.version + 1 });
@@ -1326,7 +1340,7 @@ export class TaskContinuity {
         activeRoots: [...(g.activeRoots ?? []), sid],
         version: g.version + 1,
       });
-      summary = '已接手，电脑仍可继续操作';
+      summary = '已接手，工作台仍可继续操作';
     } else if (op === 'send' || op === 'send-once') {
       return this.submit(tree, rows, msg, n, data, true, op === 'send-once');
     } else if (op === 'child') {
@@ -1471,7 +1485,7 @@ export class TaskContinuity {
             .map((l) => ({ link: l.id, version: l.personal!.version }));
     if (mode === 'personal' && !owners.length)
       throw Error('本人入口或目录已变化，请重新选择接续范围。');
-    this.store.continuitySave('mobile-root', t.id, {
+    this.store.continuitySave(chatRootPolicyKind, t.id, {
       workspace: t.workspace,
       createdAt: t.createdAt,
       private: mode === 'private',
@@ -1525,7 +1539,7 @@ export class TaskContinuity {
       if (seen.has(k.s.id)) return true;
       seen.add(k.s.id);
       const block = this.store.continuityGet<{ branch: boolean }>(
-        'mobile-deny',
+        chatDenialKind,
         hash([endpoint(route), k.s.id]),
       );
       if (k.policy?.private || (block && (k.s.id === n.s.id || block.branch))) return true;
@@ -1575,7 +1589,7 @@ export class TaskContinuity {
     return routes;
   }
   private invitationRevision(n: Node) {
-    // Progress may advance while the phone is away. Hold the identity and scope
+    // Progress may advance while confirmation is pending. Hold the identity and scope
     // fixed, then check the current execution state again on the confirmation card.
     return hash([
       n.s.id,
@@ -1860,7 +1874,7 @@ export class TaskContinuity {
             '可用的验证入口 · ' + available.join('、'),
             '在已登记的上述私聊中发送 /tab work verify ' + v.id,
           ]),
-      '可请工作台管理员打开「手机接续 → 待验证」，核对对照短语并选择一项任务。',
+      '可请工作台管理员打开「聊天接续 → 待验证」，核对对照短语并选择一项任务。',
       '对照短语 · ' + v.phrase,
       '批准后点「查看申请状态」，或在这里发“查看申请”。',
     ];
@@ -1910,7 +1924,7 @@ export class TaskContinuity {
       [
         status ? '当前没有有效申请。过期后可重新发送接管请求。' : '此私聊还没有关联工作台。',
         '请发送“接管 任务名”，例如“接管 A 型开发”，再点「申请关联」。',
-        '已有飞书私聊也可由管理员在「手机接续 → 关联私聊」准备单任务邀请。准备好后，在这里发“关联工作台”。',
+        '已有飞书私聊也可由管理员在「聊天接续 → 关联私聊」准备单任务邀请。准备好后，在这里发“关联工作台”。',
       ].join('\n'),
       button('检查邀请', 'link'),
     );
@@ -1920,7 +1934,7 @@ export class TaskContinuity {
   private review(tree: Snapshot, msg: Incoming, id: string, command: string) {
     const l = this.links().find((k) => sameChat(k.route, msg.route));
     if (!l?.personal?.approve) throw Error('当前私聊没有独立验证权限。');
-    if (!id) return card('请发送 /tab work verify 申请编号，核对另一台手机上的对照短语。');
+    if (!id) return card('请发送 /tab work verify 申请编号，核对发起申请的私聊中的对照短语。');
     const v = this.verification(id);
     if (v.state !== 'pending' || sameChat(v.route, msg.route))
       throw Error('无法确认自己的申请或已处理的申请。');
@@ -2307,7 +2321,7 @@ export class TaskContinuity {
         return card(
           [
             '已接手 · 当前对话 → ' + path(rows, n),
-            '直接发送下一条要求即可。电脑也可继续操作。',
+            '直接发送下一条要求即可。工作台也可继续操作。',
             ...(n.grant?.requested
               ? ['仅此任务 · 查看和补充' + (n.grant.notify ? ' · 已开启通知' : ' · 不主动推送')]
               : []),
@@ -2332,7 +2346,7 @@ export class TaskContinuity {
         );
       }
       const result = this.show(rows, n, tree, msg);
-      result.text = '已接手「' + title(n) + '」 · 电脑仍可继续操作\n' + result.text;
+      result.text = '已接手「' + title(n) + '」 · 工作台仍可继续操作\n' + result.text;
       if (!n.t?.progress && !n.t?.result) result.text += '\n暂无已保存的进度摘要。';
       if (a.draft && this.permits(n, 'send')) {
         result.text += '\n草稿尚未发送 · ' + a.draft;
@@ -2626,7 +2640,7 @@ export class TaskContinuity {
     );
   }
 
-  private mobile(
+  private handleChatCommand(
     op: string,
     key: string,
     text: string,
@@ -2937,7 +2951,7 @@ export class TaskContinuity {
     }
     const tree = this.tree(),
       rows = this.visible(tree, msg);
-    const result = this.mobile(op, key, text, body, msg, tree, rows);
+    const result = this.handleChatCommand(op, key, text, body, msg, tree, rows);
     if (result) return result;
     if (op === 'new')
       return card(

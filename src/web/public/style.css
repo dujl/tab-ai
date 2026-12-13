@@ -2255,7 +2255,7 @@ aside .session-list {
 .node-task-state.review {
   color: var(--review) !important;
 }
-.mobile-browser-toggle {
+.narrow-browser-toggle {
   display: none;
 }
 .session-list .empty-inline {
@@ -2382,7 +2382,7 @@ aside .session-list {
     position: static;
     padding: 18px;
   }
-  .mobile-browser-toggle {
+  .narrow-browser-toggle {
     display: block;
     width: 100%;
     text-align: left;
@@ -2390,7 +2390,7 @@ aside .session-list {
     font-size: 12px;
     background: transparent;
   }
-  .session-browser.mobile-collapsed {
+  .session-browser.narrow-collapsed {
     display: none;
   }
   .session-browser .section-label {
@@ -3149,7 +3149,7 @@ main {
   }
 }
 
-/* Product identity: readable at desktop and phone widths. */
+/* Product identity: readable at wide and narrow widths. */
 
 /* Relay previews preserve form drafts while the report list polls independently. */
 .relay-dialog {

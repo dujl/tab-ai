@@ -6,7 +6,7 @@ import {
   type Access,
 } from './lark-group-takeover.js';
 import { routeKey, type Incoming, type Route, type ManagementButton } from './types.js';
-import { clues, intent, normalize, ordinal } from './mobile-takeover.js';
+import { clues, intent, normalize, ordinal } from './chat-takeover.js';
 import { sameChat } from './virtual-sessions.js';
 
 export type LarkBinding = {

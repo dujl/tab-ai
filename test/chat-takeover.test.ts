@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { fixture, incoming, until } from './helpers.js';
 import { createDashboard } from '../src/web/server.js';
-import { clues, intent } from '../src/core/mobile-takeover.js';
+import { clues, intent } from '../src/core/chat-takeover.js';
 import type { Incoming, ManagementButton } from '../src/core/types.js';
 
 const phrase = '帮我接管刚才在电脑上创建的订单任务';
@@ -35,7 +35,7 @@ const run = (name: string, fn: (f: Fixture) => Promise<void>) =>
   });
 
 run(
-  'a single authorized desktop match continues the original native session immediately in Feishu',
+  'a single authorized workbench match continues the original native session immediately in Feishu',
   async (f) => {
     const m = f.manager,
       c = m.continuity;
@@ -92,7 +92,7 @@ run(
     const hidden = await m.createDashboardTask({
       key: 'hidden',
       title: '独立秘密',
-      mobile: 'private',
+      chatAccess: 'private',
     });
     const child = await m.createDashboardTask({ key: 'child', title: '秘密下级' }, hidden.key);
     const offer = await c.handle(work('takeover ' + phrase));
@@ -100,7 +100,7 @@ run(
     const pending = await c.handle(click(offer, '申请关联'));
     assert.match(pending.text, /没有可验证的第二个私聊，无需切换机器人/);
     assert.doesNotMatch(pending.text, /work verify|另一[个台]/);
-    assert.match(pending.text, /手机接续 → 待验证/);
+    assert.match(pending.text, /聊天接续 → 待验证/);
     const again = await c.handle(click(pending, '查看申请状态'));
     assert.match(again.text, /管理员还没有批准/);
     assert.match(again.text, /申请剩余/);
@@ -129,7 +129,7 @@ run(
   },
 );
 run(
-  'independent phone verification requires delegated authority, a different endpoint and a scoped exact target',
+  'independent chat verification requires delegated authority, a different endpoint and a scoped exact target',
   async (f) => {
     const m = f.manager,
       c = m.continuity;
@@ -153,6 +153,68 @@ run(
   },
 );
 run(
+  'activity displays current labels without rewriting stored events or task titles',
+  async (f) => {
+    const c = f.manager.continuity;
+    const task = await f.manager.createDashboardTask({ key: 'root', title: '订单' });
+    c.record(task.sessionId!, '工作台', '已接入手机');
+    c.record(task.sessionId!, 'lark', '已在「订单」下创建「手机测试」，等待首条要求');
+    const labels = c.state().activity.map((event) => event.summary);
+    assert.deepEqual(labels, ['已在「订单」下创建「手机测试」，等待首条要求', '已接入私聊']);
+    assert.equal(f.store.continuityList<{ summary: string }>('activity')[1]?.summary, '已接入手机');
+  },
+);
+
+run('chat access preserves older clients, stored exclusions and private subtrees', async (f) => {
+  const m = f.manager,
+    c = m.continuity;
+  const link = await personal(f);
+  const old = { key: 'old', title: '历史任务' };
+  const root = await m.createDashboardTask({ ...old, mobile: 'private' });
+  assert.equal(c.entries(root.key).private, true);
+  const retry = await m.createDashboardTask({ ...old, chatAccess: 'personal' });
+  assert.equal(retry.key, root.key);
+  const child = await m.createDashboardTask({ key: 'sub', title: '子任务' }, root.key);
+  assert.equal(c.entries(child.key).private, true);
+  assert.deepEqual(c.entries(child.key).personal, []);
+  assert.equal(
+    f.store.continuityGet<{ private: boolean }>('mobile-root', root.taskId!)?.private,
+    true,
+  );
+
+  const task = { key: 'current', title: '订单核对' };
+  await assert.rejects(
+    m.createDashboardTask({ ...task, mobile: 'private', chatAccess: 'personal' }),
+    /策略冲突/,
+  );
+  await assert.rejects(
+    m.createDashboardTask({ ...task, chatAccess: 'manual', discoverLink: link.id }),
+    /独立的工作台任务/,
+  );
+  await assert.rejects(
+    m.createDashboardTask({ ...task, chatAccess: 'personal' }, root.key),
+    /独立的工作台任务/,
+  );
+  const current = await m.createDashboardTask({ ...task, chatAccess: 'personal' });
+  assert.deepEqual(c.entries(current.key).personal, [link.id]);
+  const { token } = c.preview(current.key, {
+    link: link.id,
+    scope: 'node',
+    future: false,
+    discover: true,
+    notify: false,
+    rights: ['send'],
+  });
+  const grant = c.grant(current.key, { token });
+  c.revoke(grant.id, { version: grant.version });
+  assert.equal(f.store.continuityList('mobile-deny').length, 1);
+  await m.createDashboardTask({ ...task, mobile: 'personal' });
+  assert.deepEqual(c.entries(current.key).personal, []);
+  assert.deepEqual(c.entries(current.key).entries, []);
+  assert.equal(f.agent.inputs.length, 0);
+});
+
+run(
   'policy dates, creation retries, group, allowlist and private branches never reveal old or excluded content',
   async (f) => {
     const m = f.manager,
@@ -161,8 +223,8 @@ run(
     await m.createDashboardTask(prior);
     const l = await personal(f);
     await m.createDashboardTask(prior);
-    const n = await m.createDashboardTask({ key: 'n', title: '订单接管', mobile: 'personal' });
-    const hidden = await m.createDashboardTask({ key: 'p', title: '秘密', mobile: 'private' });
+    const n = await m.createDashboardTask({ key: 'n', title: '订单接管', chatAccess: 'personal' });
+    const hidden = await m.createDashboardTask({ key: 'p', title: '秘密', chatAccess: 'private' });
     const child = await m.createDashboardTask({ key: 'q', title: '秘密下级' }, hidden.key);
     assert.equal(c.entries(child.key).eligible, false);
     assert.throws(() =>
@@ -272,7 +334,7 @@ run(
   },
 );
 run(
-  'mixed requests retain an unsent draft, and a changed desktop version requires a new explicit send',
+  'mixed requests retain an unsent draft, and a changed workbench version requires a new explicit send',
   async (f) => {
     const m = f.manager,
       c = m.continuity;
@@ -300,7 +362,7 @@ run(
   },
 );
 run(
-  'one-off notification does not follow later desktop turns and expired focus cannot fall through',
+  'one-off notification does not follow later workbench turns and expired focus cannot fall through',
   async (f) => {
     const m = f.manager,
       c = m.continuity;
@@ -366,7 +428,7 @@ run(
     }
   },
 );
-test('phone wording separates time, targets and explicit commands', () => {
+test('chat intent parsing separates time, targets and explicit commands', () => {
   assert.equal(clues(phrase).terms, '订单');
   assert.equal(intent('看一下当前有哪些子任务需要我处理'), 'pending');
   assert.equal(clues('继续上午那个关于订单系统的规划').terms, '订单系统');

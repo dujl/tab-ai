@@ -58,7 +58,7 @@ run(
     const hidden = await f.manager.createDashboardTask({
       key: 'hidden',
       title: '保密计划',
-      mobile: 'private',
+      chatAccess: 'private',
     });
     await f.manager.createDashboardTask({ key: 'child', title: '保密下级' }, hidden.key);
     const base = dm('').route;
@@ -232,7 +232,7 @@ run(
 );
 
 for (const change of ['revocation', 'expiration', 'bot replacement', 'edited objective'] as const) {
-  run('a pending phone confirmation is invalid after ' + change, async (f) => {
+  run('a pending chat confirmation is invalid after ' + change, async (f) => {
     const { c, input, task } = await prepare(f);
     const invitation = await c.invite(input);
     const confirmation = action(await c.handle(dm('/tab work link')), '确认关联并继续');

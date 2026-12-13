@@ -187,7 +187,7 @@ test('onboarding can enroll only the verified DM and retries never re-enable rev
     const start = f.service.start({
       type: 'wecom',
       mode: 'manual',
-      credentialId: 'mobile',
+      credentialId: 'wecom-bot',
       credentialSecret: 'test',
     });
     const ready = await pairing(f.service, start.id);

@@ -51,16 +51,17 @@ export function entryRows(grant, platform, title, connected, now = Date.now()) {
   return rows;
 }
 export function createContinuity({ api, refresh, current, selectSession, platforms, el, button }) {
+  const seenKey = 'tab-ai-continuity-seen';
   const dialog = el('dialog', 'continuity'),
-    head = el('div', 'phone-head'),
-    tabs = el('div', 'phone-tabs'),
-    content = el('section', 'phone-content'),
+    head = el('div', 'continuity-head'),
+    tabs = el('div', 'continuity-tabs'),
+    content = el('section', 'continuity-content'),
     error = el('div', 'form-error');
-  dialog.id = 'phone-dialog';
-  dialog.setAttribute('aria-label', '手机接续');
+  dialog.id = 'continuity-dialog';
+  dialog.setAttribute('aria-label', '聊天接续');
   error.setAttribute('role', 'alert');
   head.append(
-    el('h2', '', '手机接续'),
+    el('h2', '', '聊天接续'),
     button('关闭', () => dialog.close()),
   );
   dialog.append(head, tabs, error, content);
@@ -72,12 +73,12 @@ export function createContinuity({ api, refresh, current, selectSession, platfor
     proof = '',
     seen = '';
   try {
-    seen = localStorage.getItem('tab-ai-phone-seen') || '';
+    seen = localStorage.getItem(seenKey) ?? localStorage.getItem('tab-ai-phone-seen') ?? '';
   } catch {}
-  const launch = button('手机接续', () => open(), 'phone-launch');
-  launch.id = 'phone-launch';
+  const launch = button('聊天接续', () => open(), 'continuity-launch');
+  launch.id = 'continuity-launch';
   const field = (label, input) => {
-    const l = el('label', 'phone-field', label);
+    const l = el('label', 'continuity-field', label);
     l.append(input);
     return l;
   };
@@ -87,15 +88,15 @@ export function createContinuity({ api, refresh, current, selectSession, platfor
     return s;
   };
   const check = (label, checked) => {
-    const l = el('label', 'phone-check'),
+    const l = el('label', 'continuity-check'),
       input = el('input');
     input.type = 'checkbox';
     input.checked = checked;
     l.append(input, document.createTextNode(label));
     return { l, input };
   };
-  const note = (text) => el('p', 'phone-note', text);
-  const box = () => el('div', 'phone-panel');
+  const note = (text) => el('p', 'continuity-note', text);
+  const box = () => el('div', 'continuity-panel');
   const run = (fn) => async (e) => {
     const b = e?.currentTarget;
     if (b) b.disabled = true;
@@ -116,10 +117,10 @@ export function createContinuity({ api, refresh, current, selectSession, platfor
     node = n;
     const state = current()?.continuity;
     const latest = state?.activity.find((a) => a.actor !== '工作台');
-    launch.textContent = latest && latest.id !== seen ? '手机接续 ·' : '手机接续';
+    launch.textContent = latest && latest.id !== seen ? '聊天接续 ·' : '聊天接续';
     if (state?.requests?.length)
-      launch.textContent = '手机接续 · ' + state.requests.length + ' 待验证';
-    launch.title = latest && latest.id !== seen ? '有来自手机的更新' : '手机接续与授权';
+      launch.textContent = '聊天接续 · ' + state.requests.length + ' 待验证';
+    launch.title = latest && latest.id !== seen ? '有来自聊天的更新' : '聊天接续与授权';
     if (dialog.open && ['关联私聊', '待验证'].includes(tab) && proof !== verificationState(state))
       void draw();
   }
@@ -190,7 +191,7 @@ export function createContinuity({ api, refresh, current, selectSession, platfor
     const chat = pick([['', '请选择本人私聊'], ...routes.map((r) => [r.id, privateChat(r)])]);
     const { filter, list } = taskPicker(targets);
     const scope =
-      '手机确认后，仅可查看和补充此任务。不开放下级或今后的新任务，不授予审批权，也不自动执行。';
+      '本人在私聊确认后，仅可查看和补充此任务。不开放下级或今后的新任务，不授予审批权，也不自动执行。';
     const create = action(
       '准备单任务邀请',
       async () => {
@@ -231,9 +232,9 @@ export function createContinuity({ api, refresh, current, selectSession, platfor
     chat.focus();
   }
   function invitations(state) {
-    const root = el('section', 'phone-invitations');
+    const root = el('section', 'continuity-invitations');
     const body = el('div');
-    body.id = 'phone-invite-options';
+    body.id = 'continuity-invite-options';
     body.hidden = true;
     const toggle = action('邀请已有飞书私聊', async () => {
       if (!body.hidden) {
@@ -250,13 +251,13 @@ export function createContinuity({ api, refresh, current, selectSession, platfor
     });
     toggle.setAttribute('aria-controls', body.id);
     toggle.setAttribute('aria-expanded', 'false');
-    root.append(toggle, note('本人已离开电脑时可用。邀请保留 24 小时，不主动发消息。'), body);
+    root.append(toggle, note('本人可直接在私聊中确认。邀请保留 24 小时，不主动发消息。'), body);
     for (const invite of state.invitations || []) {
-      const row = el('div', 'phone-invite-pending');
+      const row = el('div', 'continuity-invite-pending');
       const name = current().channels.find((c) => c.id === invite.route.account)?.displayName;
       const chat = privateChat({ route: invite.route, name });
       row.append(
-        el('strong', '', '待手机确认 · ' + invite.title),
+        el('strong', '', '待私聊确认 · ' + invite.title),
         note(chat + '\n' + new Date(invite.expires).toLocaleString('zh-CN') + ' 失效'),
         note(
           '回到该飞书私聊，发送「关联工作台」或「接管 ' +
@@ -286,7 +287,7 @@ export function createContinuity({ api, refresh, current, selectSession, platfor
       intro = box();
     intro.append(
       el('strong', '', '使用配对命令关联私聊'),
-      note('把一次性命令发给所选机器人，再回到电脑核对账号。配对后可单独登记个人目录。'),
+      note('把一次性命令发给所选机器人，再回到工作台核对账号。配对后可单独登记个人目录。'),
     );
     if (choices.length)
       intro.append(
@@ -312,7 +313,7 @@ export function createContinuity({ api, refresh, current, selectSession, platfor
         const command = '/tab work pair ' + c.id;
         panel.append(
           el('strong', '', botName(c.account) + ' · 10 分钟内有效'),
-          el('code', 'phone-code', command),
+          el('code', 'continuity-code', command),
           action('复制命令', async () => {
             if (!navigator.clipboard) throw Error('请选中上面的命令并复制。');
             await navigator.clipboard.writeText(command);
@@ -339,7 +340,7 @@ export function createContinuity({ api, refresh, current, selectSession, platfor
     }
     for (const link of state.links) {
       const panel = box();
-      const enabled = check('将此私聊登记为本人的手机入口', !!link.personal),
+      const enabled = check('允许此私聊查找个人目录中新建的任务', !!link.personal),
         approval = check('允许验证其他本人私聊，并批准本目录的单项申请', !!link.personal?.approve);
       const workspace = el('input');
       workspace.setAttribute('list', 'work-dirs');
@@ -349,7 +350,7 @@ export function createContinuity({ api, refresh, current, selectSession, platfor
         field('个人目录', workspace),
         approval.l,
         note(
-          '仅限本人独用的目录。手机可查找今后新建的工作台任务，旧任务保持原权限。验证权允许为另一私聊批准本目录的旧任务。',
+          '仅限本人独用的目录。此私聊可查找今后新建的工作台任务，旧任务保持原权限。验证权允许为另一私聊批准本目录的旧任务。',
         ),
       );
       choices.hidden = !enabled.input.checked;
@@ -404,7 +405,7 @@ export function createContinuity({ api, refresh, current, selectSession, platfor
     );
     if (!state.requests.length)
       content.append(
-        note('暂无待验证申请。本人在手机私聊发送「接管 任务名」并点「申请关联」即可发起。'),
+        note('暂无待验证申请。在机器人私聊中发送「接管 任务名」并点「申请关联」即可发起。'),
       );
     for (const v of state.requests) {
       const panel = box(),
@@ -436,7 +437,7 @@ export function createContinuity({ api, refresh, current, selectSession, platfor
             new Date(v.expires).toLocaleTimeString('zh-CN') +
             ' 失效',
         ),
-        el('code', 'phone-code', '核对短语 · ' + v.phrase),
+        el('code', 'continuity-code', '核对短语 · ' + v.phrase),
         note('申请人描述 · ' + v.query.slice(0, 160)),
         field('筛选', filter),
         field('指定任务', list),
@@ -458,7 +459,7 @@ export function createContinuity({ api, refresh, current, selectSession, platfor
   function renderLocations(panel, grant, link) {
     const bot = current().channels.find((c) => c.id === link?.route.account);
     const lines = entryRows(grant, bot?.type, selected.title, bot?.connection?.state === 'ready');
-    const list = el('ul', 'phone-locations');
+    const list = el('ul', 'continuity-locations');
     for (const { name, status, hint } of lines) {
       const row = el('li');
       row.append(el('span', '', name), el('strong', '', status));
@@ -476,18 +477,18 @@ export function createContinuity({ api, refresh, current, selectSession, platfor
     const data = await api(path);
     if (seq !== generation) return;
     const s = current().sessions.find((s) => s.id === selected.sid);
+    content.append(el('h3', '', selected.title));
+    if (data.private) {
+      content.append(note('当前任务及其下级仅在工作台可见，无法通过机器人接续。'));
+      return;
+    }
     content.append(
-      el('h3', '', selected.title),
       note(
         data.original
           ? '保留原聊天入口。群任务不能转发到个人私聊。'
-          : '在工作台创建。通过下列入口继续同一任务，原对话和执行者保持不变。',
+          : '在已授权的聊天中通过机器人继续任务。换设备后，用同一账号打开原聊天即可，无需重新关联。',
       ),
     );
-    if (data.private) {
-      content.append(note('仅网页 · 此任务和下级禁止手机接续。'));
-      return;
-    }
     const owners = state.links.filter(
       (l) => data.personal.includes(l.id) && !data.entries.some((g) => g.link === l.id),
     );
@@ -498,8 +499,8 @@ export function createContinuity({ api, refresh, current, selectSession, platfor
       0,
     );
     if (data.entries.length) {
-      const head = el('div', 'phone-heading');
-      head.append(el('strong', '', '已接入 ' + count + ' 个手机入口'), action('刷新状态', redraw));
+      const head = el('div', 'continuity-heading');
+      head.append(el('strong', '', '已接入 ' + count + ' 个聊天入口'), action('刷新状态', redraw));
       content.append(head);
     }
     if (owners.length)
@@ -560,14 +561,14 @@ export function createContinuity({ api, refresh, current, selectSession, platfor
       link = pick(available.map((l) => [l.id, label(l)])),
       scope = pick(Object.entries(scopes)),
       mode = pick([
-        ['discover', '允许本人从手机查找'],
+        ['discover', '允许本人在私聊查找'],
         ['active', '立即接入私聊'],
       ]);
     scope.value = 'node';
     const rights = Object.entries(names).map(([id, name]) => [id, check(name, id === 'send')]);
     const future = check('包含同目录下未来的子任务', false),
       notify = check('接手后推送待办和进展提醒', false);
-    const options = el('div', 'phone-options');
+    const options = el('div', 'continuity-options');
     options.append(...rights.map(([, c]) => c.l));
     const adjust = () => {
       future.input.disabled = scope.value === 'node';
@@ -644,11 +645,11 @@ export function createContinuity({ api, refresh, current, selectSession, platfor
     if (latest) {
       seen = latest.id;
       try {
-        localStorage.setItem('tab-ai-phone-seen', seen);
+        localStorage.setItem(seenKey, seen);
       } catch {}
-      launch.textContent = '手机接续';
+      launch.textContent = '聊天接续';
     }
-    content.append(note('按时间显示工作台与手机提交的操作，点击可回到原会话。'));
+    content.append(note('按时间显示工作台和聊天中的操作，点击可回到原会话。'));
     for (const a of state.activity) {
       const session = current().sessions.find((s) => s.id === a.sid);
       if (!session) continue;
@@ -658,7 +659,7 @@ export function createContinuity({ api, refresh, current, selectSession, platfor
           dialog.close();
           selectSession(a.sid, session.taskId, { tab: 'conversation' });
         },
-        'phone-event',
+        'continuity-event',
       );
       row.append(
         el('strong', '', session.title || '未命名任务'),

@@ -57,7 +57,8 @@ export function createWorkbench({
   badge.alt = '';
   empty.prepend(badge);
   empty.querySelector('h2').textContent = '开始第一项任务';
-  empty.querySelector('p').textContent = '选择工作目录和执行者。关联手机入口后，离开电脑也能继续。';
+  empty.querySelector('p').textContent =
+    '选择工作目录和执行者。关联机器人后，就能在已授权的聊天中继续任务。';
   const setup = el('a', 'button-link', '接入机器人 ↗');
   setup.href = '/setup';
   const welcome = el('div', 'work-presets');
@@ -71,8 +72,16 @@ export function createWorkbench({
   search.placeholder = '用一句话搜任务目标或历史对话';
   lookup.append(search, el('kbd', '', '⌘ K'));
   bar.insertBefore(lookup, $('switch-client'));
-  const phone = createContinuity({ api, refresh, current, selectSession, platforms, el, button });
-  bar.insertBefore(phone.launch, $('switch-client'));
+  const chatContinuity = createContinuity({
+    api,
+    refresh,
+    current,
+    selectSession,
+    platforms,
+    el,
+    button,
+  });
+  bar.insertBefore(chatContinuity.launch, $('switch-client'));
   const filter = el('details', 'work-filter');
   filters.before(filter);
   filter.append(el('summary', '', '筛选'), filters);
@@ -140,7 +149,7 @@ export function createWorkbench({
     }
   }
   function unfold() {
-    $('session-browser').classList.remove('mobile-collapsed');
+    $('session-browser').classList.remove('narrow-collapsed');
     $('toggle-browser').setAttribute('aria-expanded', 'true');
   }
   search.addEventListener('input', unfold);
@@ -194,7 +203,7 @@ export function createWorkbench({
     const s = n.session;
     const channel = current().channels.find((c) => c.id === n.route.account);
     if (n.route.platform === 'local') {
-      meta.append(button('查看手机接续入口', phone.open));
+      meta.append(button('查看聊天入口', chatContinuity.open));
       return;
     }
     meta.append(
@@ -225,7 +234,7 @@ export function createWorkbench({
     }
   }
   function render({ tree, view, tab, node: n, nodeState, inbox }) {
-    phone.update(view === 'tasks' ? n : undefined);
+    chatContinuity.update(view === 'tasks' ? n : undefined);
     const state = current(),
       show = view === 'tasks' && !!n;
     settings(show && tab === 'conversation' ? n : undefined, state);
@@ -472,19 +481,19 @@ function setupCreation({
     );
     const owners = personalEntries(workspace);
     if (!parent)
-      source.options[0].textContent = owners.length ? '本人可从手机接续' : '仅网页 · 可单独授权';
+      source.options[0].textContent = owners.length ? '本人可在私聊接续' : '仅工作台 · 可单独授权';
     const text = parent
       ? '子任务沿用父任务的接续范围，跨目录不会自动开放。'
       : source.value === 'private'
-        ? '禁止手机接续，当前任务和下级均不可从私聊查找或接手。'
+        ? '当前任务及其下级仅在工作台可见，无法通过机器人接续。'
         : !source.value && owners.length
-          ? '本人入口 · ' +
+          ? '本人私聊 · ' +
             owners.map((l) => chatLabel(l, current().channels, platforms)).join('、') +
-            '。手机确认接手前不会推送消息。'
+            '。在私聊接手前不会推送消息。'
           : source.value.startsWith('discover:')
             ? '本人可在已验证的私聊中查找本分支，确认接手后可补充、拆分和回传。不会立即发送消息。'
             : !s
-              ? '仅网页可见。选择已有聊天后可从手机接续。'
+              ? '仅工作台可见。选择聊天入口后，可在对应聊天中继续任务。'
               : direct(s)
                 ? '将关联所选私聊。'
                 : '标题、目标和目录可能发送到群聊，请确认可见范围。';
@@ -671,12 +680,12 @@ function setupCreation({
       );
     else {
       source.replaceChildren(
-        new Option('仅网页 · 可单独授权', ''),
-        new Option('仅网页 · 禁止手机接续', 'private'),
+        new Option('仅工作台 · 可单独授权', ''),
+        new Option('仅工作台 · 禁止聊天接续', 'private'),
         ...(state.continuity?.links || []).map(
           (l) =>
             new Option(
-              '允许手机查找 · ' + chatLabel(l, state.channels, platforms),
+              '允许私聊查找 · ' + chatLabel(l, state.channels, platforms),
               'discover:' + l.id,
             ),
         ),
@@ -750,7 +759,7 @@ function setupCreation({
         parent || source.value === 'private' || source.value.startsWith('discover:')
           ? undefined
           : source.value || undefined,
-      mobile: parent
+      chatAccess: parent
         ? undefined
         : source.value === 'private'
           ? 'private'
@@ -769,7 +778,7 @@ function setupCreation({
       !source.value.startsWith('discover:') &&
       (!origin() || origin().status === 'closed')
     ) {
-      error.textContent = '所选手机入口已不可用，请重新选择。';
+      error.textContent = '所选聊天入口已不可用，请重新选择。';
       return;
     }
     const disabled = fields.map((f) => f.disabled);

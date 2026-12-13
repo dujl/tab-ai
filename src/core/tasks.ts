@@ -755,7 +755,7 @@ export class Tasks {
           this.store.event(
             session.id,
             'system',
-            '手机入口已撤销或权限已改变，未执行排队要求。请核对后再提交。',
+            '聊天入口已撤销或权限已改变，未执行排队要求。请核对后再提交。',
           );
           continue;
         }

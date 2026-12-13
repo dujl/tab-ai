@@ -875,7 +875,7 @@
 .workbench .empty .button-link {
   background: var(--panel);
 }
-.workbench .appbar .phone-launch {
+.workbench .appbar .continuity-launch {
   background: #ffffff10;
   border: 1px solid #ffffff36;
   color: white;
@@ -883,56 +883,56 @@
   padding: 6px 11px;
   white-space: nowrap;
 }
-.workbench .appbar .phone-launch:hover {
+.workbench .appbar .continuity-launch:hover {
   background: #ffffff24;
 }
-#phone-dialog {
+#continuity-dialog {
   width: min(560px, 94vw);
   max-height: 90dvh;
   overflow: auto;
   padding: 24px;
   border-radius: 14px;
 }
-.phone-head,
-.phone-tabs,
-.phone-check,
-.phone-event {
+.continuity-head,
+.continuity-tabs,
+.continuity-check,
+.continuity-event {
   display: flex;
   align-items: center;
   gap: 8px;
 }
-.phone-head {
+.continuity-head {
   justify-content: space-between;
 }
-.phone-head h2,
-.phone-content h3 {
+.continuity-head h2,
+.continuity-content h3 {
   margin: 0;
 }
-.phone-tabs {
+.continuity-tabs {
   flex-wrap: wrap;
   border-bottom: 1px solid var(--line);
   padding: 14px 0;
   margin-bottom: 16px;
 }
-.phone-tabs button {
+.continuity-tabs button {
   border-color: transparent;
   background: none;
   color: var(--muted);
   padding: 6px 9px;
 }
-.phone-tabs [aria-pressed='true'] {
+.continuity-tabs [aria-pressed='true'] {
   background: var(--accent-soft);
   color: var(--accent);
 }
-.phone-content {
+.continuity-content {
   overflow-wrap: anywhere;
 }
-.phone-invitations {
+.continuity-invitations {
   padding: 14px 16px 8px;
   border: 1px solid var(--accent-line);
   border-radius: 10px;
 }
-.phone-invitations > button {
+.continuity-invitations > button {
   display: inline-flex;
   align-items: center;
   gap: 12px;
@@ -942,7 +942,7 @@
   font-weight: 600;
   padding: 8px 12px;
 }
-.phone-invitations > button::after {
+.continuity-invitations > button::after {
   content: '';
   width: 6px;
   height: 6px;
@@ -950,107 +950,110 @@
   border-width: 0 1.5px 1.5px 0;
   transform: translateY(-2px) rotate(45deg);
 }
-.phone-invitations > button[aria-expanded='true']::after {
+.continuity-invitations > button[aria-expanded='true']::after {
   transform: translateY(2px) rotate(225deg);
 }
-#phone-invite-options,
-.phone-invite-pending {
+#continuity-invite-options,
+.continuity-invite-pending {
   border-top: 1px solid var(--line);
   margin-top: 10px;
   padding: 12px 0 6px;
 }
-#phone-invite-options .phone-field {
+#continuity-invite-options .continuity-field {
   margin-top: 0;
 }
-#phone-invite-options .primary {
+#continuity-invite-options .primary {
   margin-top: 6px;
 }
-.phone-heading,
-.phone-locations li {
+.continuity-heading,
+.continuity-locations li {
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 4px 12px;
 }
-.phone-locations {
+.continuity-locations {
   padding: 0;
   margin: 12px 0;
   list-style: none;
   border-block: 1px solid var(--line);
 }
-.phone-locations li {
+.continuity-locations li {
   padding: 10px 0;
   font-size: 13px;
   overflow-wrap: anywhere;
 }
-.phone-locations li + li {
+.continuity-locations li + li {
   border-top: 1px solid var(--line);
 }
-.phone-locations strong {
+.continuity-locations strong {
   color: var(--accent);
   font-weight: 600;
 }
-.phone-locations small {
+.continuity-locations small {
   flex-basis: 100%;
   font-size: 12px;
   color: var(--muted);
 }
-.phone-panel {
+.continuity-panel {
   border: 1px solid var(--line);
   border-radius: 10px;
   padding: 16px;
   margin-top: 12px;
 }
-.phone-panel button {
+.continuity-panel + button {
+  margin-top: 12px;
+}
+.continuity-panel button {
   margin: 8px 8px 0 0;
 }
-.phone-note,
-.phone-code {
+.continuity-note,
+.continuity-code {
   white-space: pre-line;
   line-height: 1.65;
   color: var(--muted);
   font-size: 13px;
   margin: 6px 0;
 }
-.phone-code {
+.continuity-code {
   display: block;
   padding: 10px;
   background: var(--rail);
   color: var(--accent);
   user-select: all;
 }
-.phone-field {
+.continuity-field {
   display: grid;
   grid-template-columns: 88px minmax(0, 1fr);
   align-items: center;
   font-size: 13px;
   margin-bottom: 10px;
 }
-.phone-field input,
-.phone-field select {
+.continuity-field input,
+.continuity-field select {
   margin: 0;
   min-width: 0;
   max-width: 100%;
 }
-.phone-options {
+.continuity-options {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 8px;
   margin: 10px 0;
 }
-#phone-dialog .phone-check {
+#continuity-dialog .continuity-check {
   font-size: 13px;
   display: flex;
   align-items: center;
   margin: 4px 0 10px;
 }
-#phone-dialog input[type='checkbox'] {
+#continuity-dialog input[type='checkbox'] {
   width: auto;
   margin: 0;
   accent-color: var(--accent);
 }
-.phone-event {
+.continuity-event {
   width: 100%;
   margin-bottom: 6px;
   flex-direction: column;
@@ -1062,17 +1065,17 @@
   .workbench .appbar {
     grid-template-columns: auto minmax(0, 1fr) auto auto auto;
   }
-  .workbench .appbar .phone-launch {
+  .workbench .appbar .continuity-launch {
     font-size: 12px;
     padding: 5px 7px;
   }
-  #phone-dialog {
+  #continuity-dialog {
     padding: 16px;
   }
-  .phone-options {
+  .continuity-options {
     grid-template-columns: 1fr;
   }
-  .phone-tabs {
+  .continuity-tabs {
     gap: 2px;
   }
 }
@@ -1094,7 +1097,7 @@
   .workbench .aside-bottom {
     grid-column: 1/-1;
   }
-  .workbench .shell > aside:has(#session-browser:not(.mobile-collapsed)) .aside-bottom {
+  .workbench .shell > aside:has(#session-browser:not(.narrow-collapsed)) .aside-bottom {
     display: block;
   }
   .workbench .work-execution .work-pick[type='button'] {

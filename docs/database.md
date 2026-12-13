@@ -4,41 +4,41 @@
 
 ## 表与职责
 
-| 表                      | 职责                                                                                  |
-| ----------------------- | ------------------------------------------------------------------------------------- |
-| `agent_stages`          | 每个 Session 的执行阶段、原生绑定、接力状态与持久消息队列                             |
-| `sessions`              | Session ID、nativeId、目录、Agent、状态、设置与关系，主体为 JSON                      |
-| `bindings`              | Route → 当前 Session；归档节点不因路由相同覆盖当前选择                                |
-| `events`                | 递增 ID、Session、类型、正文、毫秒时间；公开输入/输出、工具、审批、报告索引等         |
-| `receipts`              | 平台消息去重回执                                                                      |
-| `message_inbox`         | 钉钉原文与接收状态；恢复尚未处理的消息，保留结果未知记录供核对                        |
-| `session_cards`         | 飞书持久会话卡片身份、状态和版本                                                      |
-| `group_messages`        | 已接收群参考，按聊天与权限限定使用                                                    |
-| `group_context_cursors` | Session 已消费群参考的位置                                                            |
-| `task_records`          | Task ID、root/parent、创建 key、目标、依赖、状态、revision 和结果                     |
-| `task_jobs`             | 持久待执行输入、去重 key、状态及所用报告版本                                          |
-| `topic_updates`         | 关联话题报告的逐级回传队列                                                            |
-| `session_reports`       | 会话版本报告、Task revision、触发来源、状态、授权 scope 与正文                        |
-| `schema_migrations`     | 已应用的数据登记版本与备份信息                                                        |
-| `continuity`            | 按 `kind` 和 `key` 保存手机身份、邀请、单项申请、授权、回执、阅读位置、动态与投递状态 |
-| `approval_requests`     | 请求身份、执行边界、操作指纹与状态；原生请求按 Session/Stage/Run/请求 ID 唯一         |
-| `approval_evaluations`  | 追加风险、原因、类别、规则版本与指纹                                                  |
-| `approval_decisions`    | 每请求唯一的最终决定、来源、策略版本与授权引用                                        |
-| `approval_grants`       | 当前阶段的类别许可、边界、4 小时有效期和撤销状态                                      |
-| `approval_outbox`       | 已落库决定的原生发送/受理/未确认状态；不自动重发                                      |
+| 表                      | 职责                                                                                                |
+| ----------------------- | --------------------------------------------------------------------------------------------------- |
+| `agent_stages`          | 每个 Session 的执行阶段、原生绑定、接力状态与持久消息队列                                           |
+| `sessions`              | Session ID、nativeId、目录、Agent、状态、设置与关系，主体为 JSON                                    |
+| `bindings`              | Route → 当前 Session；归档节点不因路由相同覆盖当前选择                                              |
+| `events`                | 递增 ID、Session、类型、正文、毫秒时间；公开输入/输出、工具、审批、报告索引等                       |
+| `receipts`              | 平台消息去重回执                                                                                    |
+| `message_inbox`         | 钉钉原文与接收状态；恢复尚未处理的消息，保留结果未知记录供核对                                      |
+| `session_cards`         | 飞书持久会话卡片身份、状态和版本                                                                    |
+| `group_messages`        | 已接收群参考，按聊天与权限限定使用                                                                  |
+| `group_context_cursors` | Session 已消费群参考的位置                                                                          |
+| `task_records`          | Task ID、root/parent、创建 key、目标、依赖、状态、revision 和结果                                   |
+| `task_jobs`             | 持久待执行输入、去重 key、状态及所用报告版本                                                        |
+| `topic_updates`         | 关联话题报告的逐级回传队列                                                                          |
+| `session_reports`       | 会话版本报告、Task revision、触发来源、状态、授权 scope 与正文                                      |
+| `schema_migrations`     | 已应用的数据登记版本与备份信息                                                                      |
+| `continuity`            | 按 `kind` 和 `key` 保存机器人与聊天账号的关联、邀请、单项申请、授权、回执、阅读位置、动态与投递状态 |
+| `approval_requests`     | 请求身份、执行边界、操作指纹与状态；原生请求按 Session/Stage/Run/请求 ID 唯一                       |
+| `approval_evaluations`  | 追加风险、原因、类别、规则版本与指纹                                                                |
+| `approval_decisions`    | 每请求唯一的最终决定、来源、策略版本与授权引用                                                      |
+| `approval_grants`       | 当前阶段的类别许可、边界、4 小时有效期和撤销状态                                                    |
+| `approval_outbox`       | 已落库决定的原生发送/受理/未确认状态；不自动重发                                                    |
 
 表名和建表细节以 `core/store.ts`、`core/agent-stages.ts`、`core/report-store.ts`、`core/task-migration.ts`、`core/approval-store.ts` 为准。JSON 主体便于适配不同原生协议；查询所需身份、父级、状态和时间使用列或表达式索引，不把所有字段拆成独立关系表。
 
-## 手机接续记录
+## 聊天接续记录
 
-`continuity` 使用 `(kind, key)` 联合主键，`data` 为 JSON，`at` 记录写入时间。有效性按各条记录的到期时间和当前权限判断。以下数据均由服务端写入，操作步骤见[手机使用指南](mobile-takeover.md)。
+`continuity` 使用 `(kind, key)` 联合主键，`data` 为 JSON，`at` 记录写入时间。有效性按各条记录的到期时间和当前权限判断。以下数据均由服务端写入，操作步骤见[聊天接续指南](chat-takeover.md)。
 
 - `invitation` 保存 24 小时有效的飞书单任务邀请。记录绑定机器人身份、原私聊、发送者、目标会话及任务版本。准备邀请只写入待领取记录和活动，不发送聊天消息。本人确认后，在同一事务内消费邀请、建立或复用 `link`、激活单节点 `grant` 并保存接手回执。撤销未领取邀请不会删除任务。
-- `verification` 保存手机主动发起的申请、对照短语、申请状态和 10 分钟有效期。批准后记录选中的会话与授权标识，申请人在手机核对后才激活权限。`review` 用于另一有验证权私聊的审批操作。
+- `verification` 保存私聊中发起的申请、对照短语、申请状态和 10 分钟有效期。批准后记录选中的会话与授权标识，申请人在原私聊核对后才激活权限。`review` 用于另一有验证权私聊的审批操作。
 - `offer` 保存一次查找的调用者、候选顺序、节点版本、选中项、待发草稿和确认回执。确认卡最多有效 5 分钟。`focus` 按当前私聊及话题保存连续对话的目标、授权和执行阶段，15 分钟无输入后失效。退出不会删除会话或停止执行。
 - `lark-binding` 按机器人、聊天和话题定位接管入口。每条记录只指向一个任务会话，并引用原私聊授权。群聊另行核对发言人权限。解绑和撤权都会阻止尚未执行的排队输入。
 - `group-review`、`lark-topic-menu`、`lark-append` 和 `lark-creating` 分别保存短期群申请、话题选择、追加确认和防重复创建记录。超过有效期后不得据此授权或执行。
-- `mobile-root` 在工作台根任务首次建档时保存目录、允许查找的本人入口及其策略版本和限制。`mobile-deny` 记录撤销范围，防止自动发现恢复已收回的权限。单任务邀请不更改个人目录策略。
+- `mobile-root` 在工作台根任务首次建档时保存目录、允许查找的本人入口及其策略版本和限制。`mobile-deny` 记录撤销范围，防止自动发现恢复已收回的权限。这两个存储键沿用历史名称，以保留既有授权和撤销记录。单任务邀请不更改个人目录策略。
 
 ## 关系与状态
 

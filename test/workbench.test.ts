@@ -152,7 +152,7 @@ test('Lark can run a sibling while a workbench turn is active, but input for the
   const gate = Promise.withResolvers<void>();
   f.agent.handler = async (run) => {
     run.hooks.nativeId('native-' + run.session.id);
-    if (run.text.includes('电脑修改接口')) await gate.promise;
+    if (run.text.includes('工作台修改接口')) await gate.promise;
     run.hooks.text('已处理');
   };
   try {
@@ -167,16 +167,16 @@ test('Lark can run a sibling while a workbench turn is active, but input for the
       { key: 'tests', title: '回归验证' },
       root.key,
     );
-    f.manager.submit(api.sessionId!, '电脑修改接口');
+    f.manager.submit(api.sessionId!, '工作台修改接口');
     await until(() => f.agent.inputs.length === 1);
-    await f.manager.receive(incoming(`/tab task-to ${api.taskId} 手机补充幂等要求`, 'alice', ''));
-    await f.manager.receive(incoming(`/tab task-to ${tests.taskId} 手机准备回归`, 'alice', ''));
+    await f.manager.receive(incoming(`/tab task-to ${api.taskId} 聊天补充幂等要求`, 'alice', ''));
+    await f.manager.receive(incoming(`/tab task-to ${tests.taskId} 聊天准备回归`, 'alice', ''));
     await until(() =>
       f.store.taskJobs().some((j) => j.taskId === tests.taskId && j.state === 'done'),
     );
     const apiJobs = f.store.taskJobs().filter((j) => j.taskId === api.taskId);
     assert.ok(apiJobs.some((j) => j.state === 'running'));
-    assert.ok(apiJobs.some((j) => j.state === 'pending' && j.text === '手机补充幂等要求'));
+    assert.ok(apiJobs.some((j) => j.state === 'pending' && j.text === '聊天补充幂等要求'));
     gate.resolve();
     await until(() => f.agent.inputs.length === 3);
     await f.manager.idle();
@@ -184,7 +184,7 @@ test('Lark can run a sibling while a workbench turn is active, but input for the
       f.agent.inputs.map((r) => r.session.id),
       [api.sessionId, tests.sessionId, api.sessionId],
     );
-    assert.ok(f.agent.inputs[2]!.text.startsWith('手机补充幂等要求'));
+    assert.ok(f.agent.inputs[2]!.text.startsWith('聊天补充幂等要求'));
     assert.equal(f.agent.inputs[2]!.session.nativeId, 'native-' + api.sessionId);
   } finally {
     gate.resolve();
@@ -235,7 +235,7 @@ test('a task ID cannot attach a local task or redirect a workbench task across L
   const f = fixture();
   try {
     const source = f.store.create(incoming('', 'alice', '').route, 'codex', f.dir);
-    const local = await f.manager.createDashboardTask({ key: 'local', title: '仅网页' });
+    const local = await f.manager.createDashboardTask({ key: 'local', title: '仅工作台' });
     const linked = await f.manager.createDashboardTask({
       key: 'linked',
       title: '已关联',
@@ -370,7 +370,7 @@ test('switching a deferred child updates only the initial stage and rejects a st
   }
 });
 
-test('a phone turn during a draft capability check prevents replacement', async () => {
+test('a chat turn during a draft capability check prevents replacement', async () => {
   const f = fixture();
   const gate = Promise.withResolvers<void>();
   try {
@@ -486,7 +486,7 @@ test('model changes keep supported effort, fall back only as needed and retain p
   );
 });
 
-test('phone panel presents routing state separately from permissions and masks chat identifiers', async () => {
+test('chat continuity panel presents routing state separately from permissions and masks chat identifiers', async () => {
   const { entryRows, chatLabel } = await import(
     new URL('../src/web/public/continuity.js', import.meta.url).href
   );

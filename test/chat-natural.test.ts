@@ -6,7 +6,7 @@ import { fixture, incoming, until } from './helpers.js';
 type Fixture = ReturnType<typeof fixture>;
 const dm = (text: string): Incoming => ({ ...incoming(text, 'alice', ''), direct: true });
 
-function phone(f: Fixture) {
+function directChat(f: Fixture) {
   const cards: ManagementView[] = [];
   Object.assign(f.channel, {
     async sendManagement(_message: Incoming, view: ManagementView) {
@@ -21,11 +21,14 @@ function phone(f: Fixture) {
   };
 }
 
-function run(name: string, check: (f: Fixture, send: ReturnType<typeof phone>) => Promise<void>) {
+function run(
+  name: string,
+  check: (f: Fixture, send: ReturnType<typeof directChat>) => Promise<void>,
+) {
   test(name, async () => {
     const f = fixture();
     try {
-      await check(f, phone(f));
+      await check(f, directChat(f));
     } finally {
       await f.cleanup();
     }
@@ -79,7 +82,7 @@ run(
     await f.manager.createDashboardTask({
       key: 'hidden',
       title: '另一个内部项目',
-      mobile: 'private',
+      chatAccess: 'private',
     });
     const list = await send('我的任务');
     assert.match(list.text, /支付系统开发/);
@@ -139,7 +142,7 @@ for (const method of ['button', 'ordinal'] as const) {
       const parent = await f.manager.createDashboardTask({
         key: 'parent-' + index,
         title,
-        ...(title === '保密平台' ? { mobile: 'private' } : {}),
+        ...(title === '保密平台' ? { chatAccess: 'private' } : {}),
       });
       const child = await f.manager.createDashboardTask(
         { key: 'check-' + index, title: '接口验证' },
@@ -269,7 +272,7 @@ run(
 );
 
 run(
-  'a desktop mention excludes original bot sessions; linked chats can view and switch without another prompt',
+  'a workbench reference excludes original bot sessions; linked chats can view and switch without another prompt',
   async (f, send) => {
     await personal(f);
     const s = f.store.create(dm('').route, 'codex', f.dir);

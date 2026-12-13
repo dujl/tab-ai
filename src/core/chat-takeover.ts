@@ -63,7 +63,7 @@ const find = /^(?:找回|找一下|找下|查找|搜索|打开|查看)(?:一下)
 const targetOf = (command: string) =>
   command.replace(handoff.test(command) ? handoff : find, '').trim();
 // Keep source words that are actually part of a title, e.g. “工作台优化”.
-const desktop =
+const workbenchSource =
   /(?:在|从)(?:工作台|网页|电脑|桌面)(?:端)?[上里中]?|(?:工作台|网页|电脑|桌面)(?:端)?(?:[上里中]|(?=的|创建|新建|所有|全部|任务|[\s「“"]|$))/;
 const phrase = (text: string) =>
   text
@@ -71,7 +71,7 @@ const phrase = (text: string) =>
     .replace(/[。！？?!]+$/u, '')
     .trim();
 // Do not treat a general financial query as a command. Only accept the narrow
-// dictation mistake followed by an explicit desktop task lookup.
+// dictation mistake followed by an explicit workbench task lookup.
 const dictated =
   /^帮我借款[，,\s]*(?=(?:刚才|刚刚|今天|昨天)?在(?:电脑|工作台|网页|桌面)上?(?:创建|新建)的[^，,。！？\n]{1,60}任务$)/;
 
@@ -194,7 +194,7 @@ export function clues(input: string, now = Date.now()) {
           ? start
           : 0;
   const to = /昨天/.test(query) ? start : /上午|今早/.test(query) ? start + 12 * hour : now + 1;
-  const web = desktop.test(query);
+  const web = workbenchSource.test(query);
   const roots = /只看主任务|所有主任务/.test(query);
   // Strip the leading command just once. In "接管订单接管", the second
   // "接管" belongs to the title. Keep the full title before removing a generic
@@ -204,7 +204,7 @@ export function clues(input: string, now = Date.now()) {
   const title = target
     .replace(/^我(?:的|(?=在|刚才|刚刚|今天|昨天|之前))/, '')
     .replace(/^(?:任务|会话)\s*[:：]\s*/, '')
-    .replace(desktop, ' ')
+    .replace(workbenchSource, ' ')
     .replace(
       /我?之前让你|研究过|[，,]继续那个任务|[，,]继续这个任务|刚才|刚刚|今天|昨天|上午|下午|今早|上次推进的?|上次|(?:新?创建|新建|建好)的?|那个|这个|关于|的问题|[「」“”"。？！，,]/g,
       ' ',

@@ -24,13 +24,13 @@
         <div class="new-actions"><button id="new" class="primary wide">＋ 新建任务</button></div>
         <button
           id="toggle-browser"
-          class="mobile-browser-toggle"
+          class="narrow-browser-toggle"
           aria-expanded="false"
           aria-controls="session-browser"
         >
           切换任务 ▾
         </button>
-        <section id="session-browser" class="session-browser mobile-collapsed">
+        <section id="session-browser" class="session-browser narrow-collapsed">
           <div class="section-label">任务 <span id="count">0</span></div>
           <div id="session-filters" class="session-filters"></div>
           <div id="sessions" class="session-list" role="list" aria-label="任务列表"></div>
@@ -160,7 +160,7 @@
         <section id="empty" class="empty">
           <h2>选择或新建任务</h2>
           <p>
-            从任务列表恢复会话，或创建独立任务并指定执行者。<br />如需跨端协作，请在创建时选择手机入口。
+            从任务列表恢复会话，或创建独立任务并指定执行者。<br />如需通过机器人继续任务，请选择聊天入口。
           </p>
           <button id="empty-new" class="primary">＋ 新建任务</button>
         </section>
@@ -384,7 +384,7 @@
               autocomplete="off"
           /></label>
           <datalist id="work-dirs"></datalist>
-          <label>手机入口<select id="work-source"></select></label>
+          <label>聊天入口<select id="work-source"></select></label>
         </div>
         <p class="work-note" id="work-visibility"></p>
         <label id="work-pin-label" hidden
@@ -456,7 +456,7 @@
               <option value="pi">Pi</option>
             </select></label
           >
-          <label id="task-source-label">手机入口<select id="task-source"></select></label>
+          <label id="task-source-label">聊天入口<select id="task-source"></select></label>
           <label id="task-workspace-label"
             >工作目录或别名<input id="task-workspace-input" maxlength="4096"
           /></label>

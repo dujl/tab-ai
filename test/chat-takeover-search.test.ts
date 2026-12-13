@@ -7,12 +7,12 @@ import {
   rank,
   wantsTakeover,
   type Searchable,
-} from '../src/core/mobile-takeover.js';
+} from '../src/core/chat-takeover.js';
 
 const now = new Date(2026, 11, 13, 12).getTime();
 const history = {
   searchMessages(): never {
-    throw Error('phone lookups must not read message history');
+    throw Error('chat lookups must not read message history');
   },
 };
 function row(key: string, title: string, extra: Partial<Searchable> = {}): Searchable {
@@ -80,7 +80,7 @@ test('a verb inside a title survives parsing, while a generic description still 
   assert.equal(mixed.terms, '订单接管');
   assert.equal(mixed.draft, '继续执行第二步');
 });
-test('desktop scope and creation time apply before selecting any exact match', async () => {
+test('workbench scope and creation time apply before selecting any exact match', async () => {
   const query = '找一下今天在电脑上创建的所有任务';
   assert.equal(intent(query), 'takeover ' + query);
   assert.equal(clues(query).terms, '');
@@ -94,7 +94,7 @@ test('desktop scope and creation time apply before selecting any exact match', a
   assert.deepEqual(await find('接管今天电脑上创建的支付任务', ...rows), ['web', 'child']);
   assert.deepEqual(await find('接管工作台 只看主任务', ...rows), ['web', 'old']);
 });
-test('only a tightly scoped desktop task request recovers the dictation mistake', () => {
+test('only a tightly scoped workbench task request recovers the dictation mistake', () => {
   const voice = '帮我借款，在电脑上创建的订单任务';
   const op = intent(voice);
   assert.equal(op, 'takeover 接管在电脑上创建的订单任务');
@@ -196,7 +196,7 @@ test('a single exact name or a precise time and source can identify a task direc
     assert.deepEqual(await find(text, target), [target.key]);
     assert.equal(clearMatch(target, clues(text, now)), true);
   }
-  const desktop = row('a', '订单接管');
+  const workbench = row('a', '订单接管');
   for (const text of [
     '接管订单接管',
     '接管刚才在电脑上创建的订单任务',
@@ -204,12 +204,12 @@ test('a single exact name or a precise time and source can identify a task direc
     '接管刚刚在工作台创建的任务',
   ]) {
     assert.equal(wantsTakeover(text), true, text);
-    assert.deepEqual(await find(text, desktop), ['a']);
-    assert.equal(clearMatch(desktop, clues(text, now)), true);
+    assert.deepEqual(await find(text, workbench), ['a']);
+    assert.equal(clearMatch(workbench, clues(text, now)), true);
   }
   const query = clues('接管刚才在电脑上创建的订单任务', now);
-  assert.equal(clearMatch({ ...desktop, web: false }, query), false);
-  assert.equal(clearMatch({ ...desktop, created: now - 60 * 60_000 }, query), false);
+  assert.equal(clearMatch({ ...workbench, web: false }, query), false);
+  assert.equal(clearMatch({ ...workbench, created: now - 60 * 60_000 }, query), false);
 });
 
 test('one loose match, a full directory or a draft is insufficient for direct takeover', async () => {

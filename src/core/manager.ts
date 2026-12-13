@@ -165,6 +165,7 @@ import { recognizeSessionControl, sessionControlCommand } from './session-contro
 import type { ManagementButton } from './types.js';
 
 type Pending = { request: Interaction; settle: (answer: Answer) => void; cancel: () => void };
+const chatAccessSchema = z.enum(['private', 'personal', 'manual']).optional();
 const HELP = `tab-ai 管理命令（不会发送给 agent）：
 /tab menu — 本会话设置（仅当前 session）
 /tab admin — 管理员 BOT 单聊：会话管理中心
@@ -173,7 +174,7 @@ const HELP = `tab-ai 管理命令（不会发送给 agent）：
 /tab loops [stop <ID>] — 查看或停止已接通的自动循环 / 持续目标
 /tab task <目标> — 新建独立主任务，自动拆分和验收子任务
 /tab tasks — 查看本任务树或本聊天的主任务
-/tab work — 我的任务、手机接续、分支与待办
+/tab work — 我的任务、聊天接续、分支与待办
 /tab task-to <任务短ID> 内容 — 定向补充要求
 /tab task-pause|task-resume|task-cancel [任务ID] — 暂停、继续或取消任务树
 /tab new [codex|claude|opencode|traecli|agy|pi] [工作区别名] — 飞书新建独立话题与会话
@@ -760,17 +761,22 @@ export class Manager {
         workspace: z.string().max(4096).optional(),
         sourceSessionId: z.string().uuid().optional(),
         discoverLink: z.string().uuid().optional(),
-        mobile: z.enum(['private', 'personal', 'manual']).optional(),
+        chatAccess: chatAccessSchema,
+        mobile: chatAccessSchema, // Compatibility with older workbench clients.
         settings: agentSettingsSchema.optional(),
         start: z.boolean().default(false),
       })
       .strict()
       .parse(raw);
     if (input.start && !input.objective.trim()) throw Error('立即执行时请先填写任务目标');
-    if (input.mobile && (parentKey || input.sourceSessionId || input.discoverLink))
-      throw Error('只可为独立网页任务选择接续策略。');
+    if (input.chatAccess && input.mobile && input.chatAccess !== input.mobile)
+      throw Error('聊天接续策略冲突，请只指定一种策略。');
+    const chatAccess = input.chatAccess ?? input.mobile;
+    if (chatAccess && (parentKey || input.sourceSessionId || input.discoverLink))
+      throw Error('只有独立的工作台任务可以设置聊天接续策略。');
     if (input.discoverLink) {
-      if (parentKey || input.sourceSessionId) throw Error('只可为独立网页任务设置手机查找。');
+      if (parentKey || input.sourceSessionId)
+        throw Error('只有独立的工作台任务可以指定允许查找的私聊。');
       this.continuity.checkLink(input.discoverLink);
     }
     if (parentKey) {
@@ -834,7 +840,7 @@ export class Manager {
           ? { sourceSessionId: source.id }
           : {
               onCreate: (root: TaskRecord) =>
-                this.continuity.stamp(root, input.discoverLink ? 'manual' : input.mobile),
+                this.continuity.stamp(root, input.discoverLink ? 'manual' : chatAccess),
             }),
       },
     );
@@ -1968,8 +1974,9 @@ export class Manager {
         await this.send(message, '回答已提交到原会话。', current.id);
         return;
       }
-      const mobile = this.continuity.routeInput(message);
-      if (mobile) return await this.command({ ...message, text: '/tab work ' + mobile }, current);
+      const chatCommand = this.continuity.routeInput(message);
+      if (chatCommand)
+        return await this.command({ ...message, text: '/tab work ' + chatCommand }, current);
       if (current && this.relay.locked(current.id)) {
         this.relay.enqueue(current.id, message);
         await this.send(
