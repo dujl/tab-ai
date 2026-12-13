@@ -138,9 +138,8 @@ export function normalizeCardCallback(raw: unknown): any {
   if (data?.action?.value?.kind || typeof data?.action?.name !== 'string') return raw;
   const name = data.action.name as string;
   const session = /^session:([a-f0-9-]{36}):(\d+):([a-z_]+)$/.exec(name);
-  const management = /^management:([a-f0-9-]{36}):(settings-save|workspace-save|rename-save)$/.exec(
-    name,
-  );
+  const management =
+    /^management:([a-f0-9-]{36}):(settings-save|workspace-save|rename-save|work-save)$/.exec(name);
   const value = session
     ? { kind: 'session', id: session[1], revision: Number(session[2]), action: session[3] }
     : management

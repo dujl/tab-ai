@@ -70,8 +70,18 @@ export interface TaskRecord {
   autoTurns: number;
   createdAt: number;
   updatedAt: number;
+  /** Explicit task actions which need not produce a transcript entry. */
+  lastActionAt?: number;
 }
 export interface TaskJob {
+  entry?: {
+    id: string;
+    version: number;
+    once?: boolean;
+    stage?: string | null;
+    binding?: string;
+    sender?: string;
+  };
   id: string;
   taskId: string;
   key: string;

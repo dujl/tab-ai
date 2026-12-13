@@ -258,11 +258,14 @@ export function managementView(
     ...(scope === 'session' && session && action !== 'inspect'
       ? { information: sessionInformation(session) }
       : {}),
-    title: `${scope === 'admin' ? '会话管理中心' : '本会话设置'}${home ? '' : ` · ${titles[action] ?? '管理结果'}`}`,
+    title:
+      action === 'work'
+        ? 'tab-ai · 我的任务'
+        : `${scope === 'admin' ? '会话管理中心' : '本会话设置'}${home ? '' : ` · ${titles[action] ?? '管理结果'}`}`,
     text,
     buttons,
     scope,
-    navigation,
+    navigation: action === 'work' ? { label: '任务中心', command: '/tab work' } : navigation,
     ...(session
       ? {
           session: {

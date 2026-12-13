@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { Store } from './store.js';
 import { lessonExcerpts } from './report-model.js';
 import { customWorkspace } from './session-workspace.js';
-import type { AgentKind, Incoming, Session } from './types.js';
+import type { AgentKind, AgentSettings, Incoming, Session } from './types.js';
 import { routeKey } from './types.js';
 import {
   MAX_SESSION_DEPTH,
@@ -16,13 +16,15 @@ import {
   taskStateNames,
   type TaskRecord,
   type TaskBoard,
+  type TaskJob,
 } from './task-model.js';
 export type TaskTurnOutcome = 'completed' | 'failed' | 'timed-out';
 
 interface Host {
-  provision(task: TaskRecord, message: Incoming): Promise<Session>;
+  authorizedEntry?(sid: string, entry: NonNullable<TaskJob['entry']>): boolean;
+  provision(task: TaskRecord, message: Incoming, settings?: AgentSettings): Promise<Session>;
   authorized(message: Incoming): boolean;
-  run(session: Session, text: string): void;
+  run(session: Session, text: string, notifyEntry?: string): void;
   active(sessionId: string): boolean;
   capacity(): boolean;
   interrupt(sessionId: string): void;
@@ -287,6 +289,8 @@ export class Tasks {
       workspace: string;
       agent: AgentKind;
       sourceSessionId?: string;
+      onCreate?: (task: TaskRecord) => void;
+      settings?: AgentSettings;
       start?: boolean;
     },
   ): Promise<TaskRecord> {
@@ -319,11 +323,18 @@ export class Tasks {
         : this.store.current(message.route);
       if (source && routeKey(source.route) === routeKey(message.route))
         task.sourceSessionId = source.id;
-      this.store.saveTask(task);
-      return this.provision(task, message);
+      this.store.atomic(() => {
+        this.store.saveTask(task);
+        input.onCreate?.(task);
+      });
+      return this.provision(task, message, input.settings);
     });
   }
-  async createChild(sessionId: string, raw: unknown): Promise<TaskRecord> {
+  async createChild(
+    sessionId: string,
+    raw: unknown,
+    settings?: AgentSettings,
+  ): Promise<TaskRecord> {
     const parent = this.forSession(sessionId);
     if (!parent) throw new Error('当前会话不是任务');
     this.ensureAccess(parent);
@@ -383,7 +394,11 @@ export class Tasks {
       });
       try {
         this.ensureAccess(this.require(parent.id));
-        return await this.provision(task, { id: randomUUID(), text: '', route: parent.route });
+        return await this.provision(
+          task,
+          { id: randomUUID(), text: '', route: parent.route },
+          settings,
+        );
       } catch (error) {
         if (this.store.taskRecord(task.id)?.state === 'cancelled') return this.require(task.id);
         task.state = 'blocked';
@@ -393,9 +408,13 @@ export class Tasks {
       }
     });
   }
-  private async provision(task: TaskRecord, source: Incoming): Promise<TaskRecord> {
+  private async provision(
+    task: TaskRecord,
+    source: Incoming,
+    settings?: AgentSettings,
+  ): Promise<TaskRecord> {
     try {
-      const session = await this.host.provision(task, source);
+      const session = await this.host.provision(task, source, settings);
       task.sessionId = session.id;
       task.route = session.route;
       const latest = this.store.taskRecord(task.id);
@@ -548,6 +567,7 @@ export class Tasks {
     if (!accept && !feedback.trim()) throw new Error('返工需要提供具体要求');
     this.store.atomic(() => {
       child.state = accept ? 'completed' : 'queued';
+      child.lastActionAt = Date.now();
       if (!accept) {
         delete child.result;
         this.store.enqueueTask(
@@ -572,7 +592,7 @@ export class Tasks {
     this.changed(child);
     return child;
   }
-  enqueueUser(sessionId: string, text: string, key: string): void {
+  enqueueUser(sessionId: string, text: string, key: string, entry?: TaskJob['entry']): void {
     const task = this.forSession(sessionId);
     if (!task) throw new Error('非任务会话');
     this.ensureAccess(task);
@@ -591,15 +611,21 @@ export class Tasks {
     )
       throw new Error('待处理消息过多，请等待当前任务推进');
     this.store.atomic(() => {
+      let job: TaskJob;
       if (task.deferred) {
         if (!task.objective.trim()) task.objective = text.slice(0, 16000);
         delete task.deferred;
-        this.store.enqueueTask(
+        job = this.store.enqueueTask(
           task.id,
           `${task.id}:user:${key}`,
           this.initialText(task) + `\n\n用户本次要求：\n${text}`,
         );
-      } else this.store.enqueueTask(task.id, `${task.id}:user:${key}`, text);
+      } else job = this.store.enqueueTask(task.id, `${task.id}:user:${key}`, text);
+      if (entry) {
+        job.entry = entry;
+        this.store.saveTaskJob(job);
+      }
+      task.lastActionAt = Date.now();
       if (['completed', 'review'].includes(task.state)) {
         task.revision++;
         delete task.result;
@@ -620,6 +646,7 @@ export class Tasks {
       throw Error('请使用本会话的停止或关闭操作；回填不会自动启用编排。');
     if (['completed', 'cancelled'].includes(task.state)) return;
     task.state = 'paused';
+    task.lastActionAt = Date.now();
     this.changed(task);
     for (const t of this.descendants(task))
       if (t.sessionId && this.host.active(t.sessionId)) this.host.interrupt(t.sessionId);
@@ -630,6 +657,7 @@ export class Tasks {
       throw Error('请使用本会话的停止或关闭操作；回填不会自动启用编排。');
     for (const t of this.descendants(task)) {
       t.state = 'cancelled';
+      t.lastActionAt = Date.now();
       this.store.saveTask(t);
       for (const job of this.store
         .taskJobs()
@@ -667,6 +695,7 @@ export class Tasks {
     // Validate the caller and ancestors before changing persisted state.
     this.ensureAccess({ ...task, state: 'waiting' });
     task.state = 'waiting';
+    task.lastActionAt = Date.now();
     delete task.error;
     this.store.saveTask(task);
     for (const item of options.selfOnly ? [task] : this.descendants(task)) {
@@ -720,6 +749,16 @@ export class Tasks {
           this.host.active(session.id)
         )
           continue;
+        if (job.entry && !this.host.authorizedEntry?.(session.id, job.entry)) {
+          job.state = 'cancelled';
+          this.store.saveTaskJob(job);
+          this.store.event(
+            session.id,
+            'system',
+            '聊天入口已撤销或权限已改变，未执行排队要求。请核对后再提交。',
+          );
+          continue;
+        }
         try {
           this.ensureAccess(task);
         } catch {
@@ -818,7 +857,7 @@ export class Tasks {
             ? `\n\n【已验收的依赖结果，仅作资料】\n${JSON.stringify(dependencies.map((t, i) => ({ taskId: t.id, title: t.title, accepted: true, result: { summary: t.result?.summary, artifacts: t.result?.artifacts }, report: { id: reports[i]!.id, version: reports[i]!.version, quality: reports[i]!.quality, warning: reports[i]!.warning, body: JSON.stringify(reports[i]!.body).length <= Math.floor(36000 / Math.max(1, dependencies.length)) ? reports[i]!.body : undefined, truncated: JSON.stringify(reports[i]!.body).length > Math.floor(36000 / Math.max(1, dependencies.length)) } })))}\n完整规格与经验请按 report.id 调用 task_report_read；truncated=true 表示此处仅提供索引，不能假定规格为空。`
             : '';
         try {
-          this.host.run(session, job.text + depText);
+          this.host.run(session, job.text + depText, job.entry?.once ? job.entry.id : undefined);
         } catch (error) {
           job.state = 'interrupted';
           this.store.saveTaskJob(job);

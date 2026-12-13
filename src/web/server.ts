@@ -15,6 +15,33 @@ import { type SetupService } from '../setup/service.js';
 import { GUIDES } from '../setup/providers.js';
 import { agentSettingsSchema } from '../core/session-settings.js';
 import { instructionsSchema } from '../core/session-instructions.js';
+import { searchTasks } from '../core/task-search.js';
+
+const publicFiles = new Map([
+  ['/', 'index.html'],
+  ['/work', 'index.html'],
+  ['/workbench.js', 'workbench.js'],
+  ['/work-navigation.js', 'work-navigation.js'],
+  ['/history-search.js', 'history-search.js'],
+  ['/work-settings.js', 'work-settings.js'],
+  ['/continuity.js', 'continuity.js'],
+  ['/workbench.css', 'workbench.css'],
+  ['/setup', 'setup.html'],
+  ['/tab-ai.png', 'tab-ai.png'],
+  ['/style.css', 'style.css'],
+  ['/theme.js', 'theme.js'],
+  ['/app.js', 'app.js'],
+  ['/setup.js', 'setup.js'],
+  ['/dashboard.js', 'dashboard.js'],
+  ['/task-structure.js', 'task-structure.js'],
+  ['/agent-relay.js', 'agent-relay.js'],
+]);
+const contentTypes = new Map([
+  ['html', 'text/html; charset=utf-8'],
+  ['js', 'text/javascript; charset=utf-8'],
+  ['css', 'text/css; charset=utf-8'],
+  ['png', 'image/png'],
+]);
 
 async function body(request: IncomingMessage): Promise<unknown> {
   let size = 0;
@@ -79,27 +106,12 @@ export function createDashboard(manager: Manager, token: string, setup?: SetupSe
       )
         return json(response, 403, { error: 'Invalid origin' });
       const path = new URL(request.url ?? '/', `http://${hosts[0]}`).pathname;
-      if (
-        request.method === 'GET' &&
-        [
-          '/',
-          '/app.js',
-          '/style.css',
-          '/setup',
-          '/setup.js',
-          '/dashboard.js',
-          '/task-structure.js',
-          '/agent-relay.js',
-        ].includes(path)
-      ) {
-        const file = path === '/' ? 'index.html' : path === '/setup' ? 'setup.html' : path.slice(1);
+      const file = publicFiles.get(path);
+      if (request.method === 'GET' && file) {
+        const extension = file.slice(file.lastIndexOf('.') + 1);
         response.setHeader(
           'Content-Type',
-          file.endsWith('.html')
-            ? 'text/html; charset=utf-8'
-            : file.endsWith('.js')
-              ? 'text/javascript; charset=utf-8'
-              : 'text/css; charset=utf-8',
+          contentTypes.get(extension) ?? 'application/octet-stream',
         );
         return response.end(await readFile(new URL(`./public/${file}`, import.meta.url)));
       }
@@ -113,6 +125,7 @@ export function createDashboard(manager: Manager, token: string, setup?: SetupSe
         if (path === '/api/setup' && request.method === 'GET')
           return json(response, 200, {
             guides: GUIDES,
+            workspace: manager.config.defaultWorkspace,
             current: setup.current(),
             drafts: setup.storage.drafts(),
           });
@@ -125,12 +138,93 @@ export function createDashboard(manager: Manager, token: string, setup?: SetupSe
           return json(response, 200, setup.status(setupMatch[1]!));
         if (setupMatch && request.method === 'POST' && setupMatch[2] === 'verify')
           return json(response, 200, setup.verify(setupMatch[1]!, await body(request)));
-        if (setupMatch && request.method === 'POST' && setupMatch[2] === 'confirm')
-          return json(response, 200, await setup.confirm(setupMatch[1]!));
+        if (setupMatch && request.method === 'POST' && setupMatch[2] === 'confirm') {
+          const input = z
+            .object({
+              personal: z
+                .object({ sender: z.string(), conversation: z.string(), workspace: z.string() })
+                .strict()
+                .optional(),
+            })
+            .strict()
+            .parse(
+              Number(request.headers['content-length']) || request.headers['transfer-encoding']
+                ? await body(request)
+                : {},
+            );
+          const id = setupMatch[1]!,
+            prior = setup.status(id),
+            p = input.personal;
+          if (
+            p &&
+            (p.workspace !== manager.config.defaultWorkspace ||
+              p.sender !== prior.candidate?.sender ||
+              p.conversation !== prior.candidate?.conversation)
+          )
+            throw Error('请核对已配对的私聊及工作区。');
+          const done = await setup.confirm(id);
+          if (p && prior.phase === 'paired' && done.phase === 'complete' && done.channelId) {
+            manager.continuity.enroll(
+              {
+                platform: done.type,
+                account: done.channelId,
+                sender: p.sender,
+                conversation: p.conversation,
+                thread: '',
+              },
+              p.workspace,
+            );
+          }
+          return json(response, 200, done);
+        }
         if (setupMatch && request.method === 'POST' && setupMatch[2] === 'cancel')
           return json(response, 200, await setup.cancel(setupMatch[1]!));
         return json(response, 404, { error: 'Not found' });
       }
+      if (path === '/api/continuity' && request.method === 'GET')
+        return json(response, 200, manager.continuity.state());
+      if (path === '/api/continuity/pairings' && request.method === 'POST')
+        return json(response, 201, manager.continuity.pair(await body(request)));
+      const pairing = /^\/api\/continuity\/pairings\/([a-f0-9]+)\/confirm$/.exec(path);
+      if (pairing && request.method === 'POST')
+        return json(response, 200, manager.continuity.confirm(pairing[1]!, await body(request)));
+      if (path === '/api/continuity/invitations/options' && request.method === 'GET')
+        return json(response, 200, manager.continuity.invitationOptions());
+      if (path === '/api/continuity/invitations' && request.method === 'POST')
+        return json(response, 201, manager.continuity.invite(await body(request)));
+      const invitation = /^\/api\/continuity\/invitations\/([a-f0-9]{16})\/revoke$/.exec(path);
+      if (invitation && request.method === 'POST')
+        return json(response, 200, manager.continuity.revokeInvitation(invitation[1]!));
+      const personal = /^\/api\/continuity\/links\/([a-f0-9-]{36})\/policy$/.exec(path);
+      if (personal && request.method === 'POST')
+        return json(response, 200, manager.continuity.policy(personal[1]!, await body(request)));
+      const requestTargets = /^\/api\/continuity\/requests\/([a-f0-9]{16})$/.exec(path);
+      if (requestTargets && request.method === 'GET')
+        return json(response, 200, manager.continuity.targets(requestTargets[1]!));
+      const decision = /^\/api\/continuity\/requests\/([a-f0-9]{16})\/decision$/.exec(path);
+      if (decision && request.method === 'POST')
+        return json(response, 200, manager.continuity.decide(decision[1]!, await body(request)));
+      const removal = /^\/api\/continuity\/(entries|links)\/([a-f0-9-]+)\/revoke$/.exec(path);
+      if (removal && request.method === 'POST')
+        return json(
+          response,
+          200,
+          removal[1] === 'links'
+            ? manager.continuity.unlink(removal[2]!)
+            : manager.continuity.revoke(removal[2]!, await body(request)),
+        );
+      const entries =
+        /^\/api\/task-nodes\/((?:task|session):[a-f0-9-]{36})\/entries(\/preview)?$/.exec(path);
+      if (entries && request.method === 'GET' && !entries[2])
+        return json(response, 200, manager.continuity.entries(entries[1]!));
+      if (entries && request.method === 'POST')
+        return json(
+          response,
+          200,
+          entries[2]
+            ? manager.continuity.preview(entries[1]!, await body(request))
+            : manager.continuity.grant(entries[1]!, await body(request)),
+        );
       const reportNoticeMatch =
         /^\/api\/sessions\/([0-9a-f-]{36})\/reports\/([0-9a-f-]{36})\/notifications$/.exec(path);
       if (reportNoticeMatch && request.method === 'POST') {
@@ -270,6 +364,21 @@ export function createDashboard(manager: Manager, token: string, setup?: SetupSe
         return json(response, 200, { id: channel.id, ...details });
       }
       const sessionChildMatch = /^\/api\/sessions\/([0-9a-f-]{36})\/children$/.exec(path);
+      if (path === '/api/task-nodes/search' && request.method === 'POST') {
+        const { query } = z
+          .object({ query: z.string().trim().min(1).max(4096) })
+          .parse(await body(request));
+        const hits = await searchTasks(
+          manager.taskCatalog(),
+          manager.store,
+          query,
+          () => response.destroyed,
+        );
+        if (!response.destroyed) return json(response, 200, { hits });
+        return;
+      }
+      if (path === '/api/task-nodes/models' && request.method === 'POST')
+        return json(response, 200, { models: await manager.dashboardModels(await body(request)) });
       if (path === '/api/task-nodes' && request.method === 'GET')
         return json(response, 200, { tasks: manager.taskCatalog() });
       if (path === '/api/task-nodes' && request.method === 'POST')
@@ -328,6 +437,7 @@ export function createDashboard(manager: Manager, token: string, setup?: SetupSe
           sessionReportStates: manager.store.reports.statuses(),
           unifiedTaskModel: manager.store.taskModelUnified(),
           taskNodes: manager.taskCatalog(),
+          continuity: manager.continuity.state(),
           agentCatalog: manager.agentCatalog(),
           agentRelay: true,
           agentStageStates: Object.fromEntries(
@@ -338,6 +448,7 @@ export function createDashboard(manager: Manager, token: string, setup?: SetupSe
                 ordinal: t.ordinal,
                 agent: t.agent,
                 state: t.state,
+                reason: t.reason,
                 phase: t.transition?.phase,
                 error: t.transition?.error,
               })),
@@ -419,6 +530,7 @@ export function createDashboard(manager: Manager, token: string, setup?: SetupSe
             const op = z
               .object({
                 action: z.enum([
+                  'switch-draft',
                   'prepare',
                   'confirm',
                   'cancel',
@@ -431,6 +543,19 @@ export function createDashboard(manager: Manager, token: string, setup?: SetupSe
               })
               .passthrough()
               .parse(raw);
+            if (op.action === 'switch-draft') {
+              const input = z
+                .object({
+                  action: z.literal('switch-draft'),
+                  agent: agentKindSchema,
+                  stageId: z.string().uuid(),
+                  revision: z.number().int().min(0),
+                })
+                .strict()
+                .parse(raw);
+              await manager.relay.switchDraft(id, input.agent, input.stageId, input.revision);
+              return json(response, 200, { agent: input.agent });
+            }
             if (op.action === 'prepare') {
               const { action: _action, ...input } = op;
               return json(response, 202, { stage: await manager.relay.prepare(id, input) });
@@ -647,9 +772,22 @@ export function createDashboard(manager: Manager, token: string, setup?: SetupSe
               .strict()
               .parse(await body(request));
             manager.settings.save(id, data.settings, data.revision);
-          } else if (action === 'messages')
-            manager.submit(id, z.object({ text: z.string() }).parse(await body(request)).text);
-          else if (action === 'begin') manager.startInitial(id);
+          } else if (action === 'messages') {
+            const data = z
+              .object({ text: z.string(), key: z.string().uuid().optional() })
+              .parse(await body(request));
+            const receipt = data.key && 'web:' + id + ':' + data.key;
+            const prior = receipt
+              ? manager.store.continuityGet<string>('receipt', receipt)
+              : undefined;
+            const digest = createHash('sha256').update(data.text).digest('hex');
+            if (prior && prior !== digest) throw Error('相同请求标识不能用于不同的内容。');
+            if (!prior) {
+              manager.submit(id, data.text, data.key);
+              if (receipt) manager.store.continuitySave('receipt', receipt, digest);
+              manager.continuity.record(id, '工作台', '已提交要求');
+            }
+          } else if (action === 'begin') manager.startInitial(id);
           else if (action === 'stop') manager.stop(id);
           else if (action === 'close') manager.closeSession(id);
           else if (action === 'open') manager.openSession(id);

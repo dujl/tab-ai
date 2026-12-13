@@ -127,6 +127,8 @@ export class Store {
     this.db = new DatabaseSync(join(directory, 'state.sqlite'));
     chmodSync(join(directory, 'state.sqlite'), 0o600);
     this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
+      CREATE TABLE IF NOT EXISTS continuity (kind TEXT NOT NULL, key TEXT NOT NULL, data TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(kind,key));
+      CREATE INDEX IF NOT EXISTS continuity_recent ON continuity(kind,at DESC);
       CREATE TABLE IF NOT EXISTS task_records (id TEXT PRIMARY KEY, root_id TEXT NOT NULL, parent_id TEXT, creation_key TEXT UNIQUE NOT NULL, data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS task_jobs (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, job_key TEXT UNIQUE NOT NULL, state TEXT NOT NULL, data TEXT NOT NULL, at INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS task_jobs_pending ON task_jobs(state,at);
@@ -334,6 +336,29 @@ export class Store {
   saveTask(task: TaskRecord): void {
     task.updatedAt = Date.now();
     writeUnifiedTask(this.db, task);
+  }
+  continuityGet<T>(kind: string, key: string): T | undefined {
+    const row = this.db
+      .prepare('SELECT data FROM continuity WHERE kind=? AND key=?')
+      .get(kind, key);
+    return row ? (JSON.parse(String(row.data)) as T) : undefined;
+  }
+  continuityList<T>(kind: string, limit = -1): T[] {
+    return this.db
+      .prepare('SELECT data FROM continuity WHERE kind=? ORDER BY at DESC,rowid DESC LIMIT ?')
+      .all(kind, limit)
+      .map((r) => JSON.parse(String(r.data)) as T);
+  }
+  continuitySave(kind: string, key: string, data: unknown) {
+    if (data === undefined)
+      this.db.prepare('DELETE FROM continuity WHERE kind=? AND key=?').run(kind, key);
+    else
+      this.db
+        .prepare('INSERT OR REPLACE INTO continuity VALUES (?,?,?,?)')
+        .run(kind, key, JSON.stringify(data), Date.now());
+  }
+  continuityPrune(kind: string, before: number) {
+    this.db.prepare('DELETE FROM continuity WHERE kind=? AND at<?').run(kind, before);
   }
   taskJobs(): TaskJob[] {
     return this.db
@@ -767,6 +792,23 @@ export class Store {
       }),
     };
   }
+  // Seek the tail of each relevant event stream using events_session_type.
+  // Polls, tool output and ordinary session metadata writes must not move a task.
+  lastProgressAt(id: string): number | undefined {
+    const row = this.db
+      .prepare(
+        `
+      WITH kinds(kind) AS (VALUES ('user'),('decision'),('stage_changed'),
+        ('task_result_saved'),('topic_report_saved'),('handoff_received'),('session_reopened'))
+      SELECT max((SELECT at FROM events WHERE session_id=? AND type=kind
+                  AND CASE WHEN type='decision' AND json_valid(text)
+                       THEN coalesce(json_extract(text,'$.automatic'),0)=0 ELSE 1 END
+                  ORDER BY id DESC LIMIT 1)) AS stamp FROM kinds
+    `,
+      )
+      .get(id);
+    return row?.stamp == null ? undefined : Number(row.stamp);
+  }
   lastEventId(id: string): number {
     return Number(
       this.db.prepare('SELECT max(id) AS n FROM events WHERE session_id=?').get(id)?.n ?? 0,
@@ -813,6 +855,23 @@ export class Store {
         "SELECT id,session_id AS sessionId,stage_id AS stageId,type,text,at FROM events WHERE session_id=? AND type='handoff_received' ORDER BY id DESC LIMIT 100",
       )
       .all(sessionId) as unknown as StoredEvent[];
+  }
+  // Page each indexed stream separately. Do not hold a SQLite cursor across search yields.
+  *searchMessages(sessionId: string) {
+    const page = this.db.prepare(
+      'SELECT id,text FROM events WHERE session_id=? AND type=? AND id<? ORDER BY id DESC LIMIT 100',
+    );
+    for (const type of ['user', 'assistant'] as const) {
+      let before = Number.MAX_SAFE_INTEGER;
+      for (;;) {
+        const rows = page.all(sessionId, type, before);
+        for (const row of rows) {
+          before = Number(row.id);
+          yield { type, text: String(row.text) };
+        }
+        if (rows.length < 100) break;
+      }
+    }
   }
   transcriptEvents(
     sessionId: string,
