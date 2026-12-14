@@ -11,14 +11,30 @@ import {
   sessionDescendants,
 } from './session-hierarchy.js';
 import {
+  AUTOMATIC_TASK_TURN_LIMIT,
   childTaskSchema,
   taskResultSchema,
   taskStateNames,
   type TaskRecord,
   type TaskBoard,
   type TaskJob,
+  type TaskView,
 } from './task-model.js';
 export type TaskTurnOutcome = 'completed' | 'failed' | 'timed-out';
+
+interface TaskProvisionOptions {
+  settings?: AgentSettings;
+  origin?: TaskJob['origin'];
+}
+
+function userTriggered(job: TaskJob): boolean {
+  return (
+    !!job.parentReport ||
+    job.key.startsWith(`${job.taskId}:user:`) ||
+    job.key.startsWith(`${job.taskId}:resume:`) ||
+    job.origin === 'user'
+  );
+}
 
 interface Host {
   authorizedEntry?(sid: string, entry: NonNullable<TaskJob['entry']>): boolean;
@@ -183,16 +199,29 @@ export class Tasks {
   board(sessionId: string): TaskBoard | undefined {
     const task = this.forSession(sessionId),
       root = task && this.store.taskRecord(task.rootId);
-    return task && root
-      ? {
-          current: task,
-          root,
-          tasks: this.descendants(task).map((t) => ({
-            ...t,
-            waitingForUser: !!t.sessionId && this.store.get(t.sessionId)?.status === 'waiting',
-          })),
-        }
-      : undefined;
+    if (!task || !root) return undefined;
+    const counts = this.heldJobCounts();
+    return {
+      current: { ...task, heldJobs: counts.get(task.id) ?? 0 },
+      root: { ...root, heldJobs: counts.get(root.id) ?? 0 },
+      tasks: this.descendants(task).map((t) => ({
+        ...t,
+        heldJobs: counts.get(t.id) ?? 0,
+        waitingForUser: !!t.sessionId && this.store.get(t.sessionId)?.status === 'waiting',
+      })),
+    };
+  }
+  snapshot(): TaskView[] {
+    const counts = this.heldJobCounts();
+    return this.store
+      .taskRecords()
+      .map((task) => ({ ...task, heldJobs: counts.get(task.id) ?? 0 }));
+  }
+  private heldJobCounts(): Map<string, number> {
+    const counts = new Map<string, number>();
+    for (const job of this.store.taskJobs('held'))
+      counts.set(job.taskId, (counts.get(job.taskId) ?? 0) + 1);
+    return counts;
   }
   tree(task: TaskRecord): TaskRecord[] {
     return this.store.taskRecords().filter((t) => t.rootId === task.rootId);
@@ -207,7 +236,7 @@ export class Tasks {
       items
         .map(
           (t) =>
-            `${t.id === task.id ? '' : '↳ '}${t.title} · ${taskStateNames[t.state]}\n目标：${t.objective || '待明确'}\n任务 ID：${t.id}\n${t.result ? `已提交成果：${t.result.summary.slice(0, 800)}` : t.progress ? `阶段进度：${t.progress.summary.slice(0, 800)}` : '尚未提交成果。'}`,
+            `${t.id === task.id ? '' : '↳ '}${t.title} · ${taskStateNames[t.state]}\n目标：${t.objective || '待明确'}\n任务 ID：${t.id}\n${this.heldSummary(t.id).join('\n')}\n${t.result ? `已提交成果：${t.result.summary.slice(0, 800)}` : t.progress ? `阶段进度：${t.progress.summary.slice(0, 800)}` : '尚未提交成果。'}`,
         )
         .join('\n\n')
     );
@@ -327,13 +356,13 @@ export class Tasks {
         this.store.saveTask(task);
         input.onCreate?.(task);
       });
-      return this.provision(task, message, input.settings);
+      return this.provision(task, message, { settings: input.settings, origin: 'user' });
     });
   }
   async createChild(
     sessionId: string,
     raw: unknown,
-    settings?: AgentSettings,
+    options?: TaskProvisionOptions,
   ): Promise<TaskRecord> {
     const parent = this.forSession(sessionId);
     if (!parent) throw new Error('当前会话不是任务');
@@ -397,7 +426,7 @@ export class Tasks {
         return await this.provision(
           task,
           { id: randomUUID(), text: '', route: parent.route },
-          settings,
+          options,
         );
       } catch (error) {
         if (this.store.taskRecord(task.id)?.state === 'cancelled') return this.require(task.id);
@@ -411,7 +440,7 @@ export class Tasks {
   private async provision(
     task: TaskRecord,
     source: Incoming,
-    settings?: AgentSettings,
+    { settings, origin }: TaskProvisionOptions = {},
   ): Promise<TaskRecord> {
     try {
       const session = await this.host.provision(task, source, settings);
@@ -433,7 +462,7 @@ export class Tasks {
       task.state = task.deferred ? 'waiting' : 'queued';
       this.store.saveTask(task);
       if (!task.deferred)
-        this.store.enqueueTask(task.id, `${task.id}:initial`, this.initialText(task));
+        this.store.enqueueTask(task.id, `${task.id}:initial`, this.initialText(task), { origin });
       this.changed(task);
       return task;
     } catch (error) {
@@ -465,7 +494,10 @@ export class Tasks {
       )
     )
       throw new Error('请先验收所有子任务；未完成任务不能直接提交最终结果');
-    if (this.store.taskJobs().some((j) => j.taskId === task.id && j.state === 'pending'))
+    const outstanding = this.store.taskJobs().filter((j) => j.taskId === task.id);
+    if (outstanding.some((j) => j.state === 'held'))
+      throw Error('还有待明确继续的工作；先核对任务状态，再决定是否恢复队列。');
+    if (outstanding.some((j) => j.state === 'pending'))
       throw new Error('还有待处理的用户补充或结果，请处理后再报告');
     if (
       task.result &&
@@ -538,10 +570,12 @@ export class Tasks {
       attempts.length ? `${key}-${attempts.length}` : key,
       text,
       {
-        sessionId: task.sessionId!,
-        kind,
-        version,
-        evidenceEventId: this.store.relayEvidenceId(task.sessionId!),
+        parentReport: {
+          sessionId: task.sessionId!,
+          kind,
+          version,
+          evidenceEventId: this.store.relayEvidenceId(task.sessionId!),
+        },
       },
     );
   }
@@ -661,8 +695,9 @@ export class Tasks {
       this.store.saveTask(t);
       for (const job of this.store
         .taskJobs()
-        .filter((j) => j.taskId === t.id && ['pending', 'running'].includes(j.state))) {
+        .filter((j) => j.taskId === t.id && ['pending', 'running', 'held'].includes(j.state))) {
         job.state = 'cancelled';
+        delete job.holdReason;
         this.store.saveTaskJob(job);
       }
       if (t.sessionId) {
@@ -697,7 +732,16 @@ export class Tasks {
     task.state = 'waiting';
     task.lastActionAt = Date.now();
     delete task.error;
-    this.store.saveTask(task);
+    task.automaticTurns = 0;
+    this.store.atomic(() => {
+      const held = this.store.taskJobs('held').filter((j) => j.taskId === task.id);
+      for (const job of held) {
+        job.state = 'pending';
+        delete job.holdReason;
+        this.store.saveTaskJob(job);
+      }
+      this.store.saveTask(task);
+    });
     for (const item of options.selfOnly ? [task] : this.descendants(task)) {
       const interrupted = this.store
         .taskJobs()
@@ -737,7 +781,9 @@ export class Tasks {
     if (this.stopping || this.ticking) return;
     this.ticking = true;
     try {
-      for (const job of this.store.taskJobs().filter((j) => j.state === 'pending')) {
+      const pending = this.store.taskJobs('pending');
+      for (const job of pending) {
+        if (job.state !== 'pending') continue;
         if (!this.host.capacity()) break;
         const task = this.store.taskRecord(job.taskId),
           session = task?.sessionId && this.store.get(task.sessionId);
@@ -834,20 +880,47 @@ export class Tasks {
           taskRevision: dependencies[i]!.revision,
         }));
         const preserveResult = !!job.parentReport && ['review', 'completed'].includes(task.state);
-        if (task.autoTurns >= 40) {
-          if (preserveResult) {
-            job.state = 'cancelled';
-            this.store.saveTaskJob(job);
-          } else {
-            task.state = 'blocked';
-            task.error = '自动执行已达到 40 轮上限，请人工检查任务范围。';
-            this.changed(task);
-          }
-          continue;
+        const automatic = !userTriggered(job);
+        const toHold =
+          (task.automaticTurns ?? 0) >= AUTOMATIC_TASK_TURN_LIMIT
+            ? pending.filter(
+                (next) =>
+                  next.taskId === task.id && next.state === 'pending' && !userTriggered(next),
+              )
+            : [];
+        if (toHold.length) {
+          const firstHold = !this.store
+            .taskJobs('held')
+            .some((j) => j.taskId === task.id && j.holdReason === 'automatic_budget');
+          this.store.atomic(() => {
+            for (const next of toHold) {
+              next.state = 'held';
+              next.holdReason = 'automatic_budget';
+              this.store.saveTaskJob(next);
+            }
+            if (task.state === 'queued') task.state = 'waiting';
+            this.store.saveTask(task);
+            if (firstHold)
+              this.store.event(
+                session.id,
+                'task_automatic_budget_exhausted',
+                '连续自动调度已达到 40 轮；现有自动工作已暂存，等待用户明确继续。',
+              );
+          });
+          for (const item of this.tree(task)) if (item.sessionId) this.host.refresh(item.sessionId);
+          if (firstHold)
+            void this.host
+              .notify(
+                session,
+                `任务 ${task.id.slice(0, 8)} 的自动预算已用完，待执行工作已保留。可以继续发消息；如需继续这段自动工作，发送 /tab task-resume。`,
+              )
+              .catch(() => {});
+          if (automatic) continue;
         }
         job.state = 'running';
         if (!preserveResult) task.state = 'running';
         task.autoTurns++;
+        task.automaticTurns = automatic ? (task.automaticTurns ?? 0) + 1 : 0;
         this.store.atomic(() => {
           this.store.saveTaskJob(job);
           this.store.saveTask(task);
@@ -902,6 +975,17 @@ export class Tasks {
     if (!this.host.experiences) throw Error('经验服务不可用');
     return this.host.experiences(sessionId, q);
   }
+  private heldSummary(taskId: string): string[] {
+    const held = this.store.taskJobs('held').filter((job) => job.taskId === taskId);
+    const lines: string[] = [];
+    const automatic = held.filter((job) => job.holdReason === 'automatic_budget').length;
+    const legacy = held.filter((job) => job.holdReason === 'legacy_turn_limit').length;
+    if (automatic)
+      lines.push(`自动预算已用完：${automatic} 项等待明确继续；不影响手动输入或子任务。`);
+    if (legacy) lines.push(`旧轮次上限已解除：${legacy} 项此前未启动的工作仍保留。`);
+    if (lines.length) lines.push('核对后可用 /tab task-resume 继续待执行工作。');
+    return lines;
+  }
   describeSelf(task: TaskRecord): string {
     return [
       '【tab-ai 当前任务】',
@@ -909,6 +993,7 @@ export class Tasks {
       `任务 ID：${task.id}`,
       ...(task.sessionId ? [`会话 ID：${task.sessionId}`] : []),
       ...(task.error ? [task.error] : []),
+      ...this.heldSummary(task.id),
       ...(task.link ? [task.link] : []),
       '在此话题直接输入即可继续。',
     ].join('\n');
@@ -917,7 +1002,11 @@ export class Tasks {
     return `【tab-ai 任务树】\n${this.descendants(task)
       .map(
         (t) =>
-          `${t.id === task.id ? '' : '↳ '}${t.title} · ${taskStateNames[t.state]}\n任务 ID：${t.id}\n${t.sessionId ? `会话 ID：${t.sessionId}\n` : ''}${t.error ? `${t.error}\n` : ''}${t.link ?? ''}`,
+          `${t.id === task.id ? '' : '↳ '}${t.title} · ${taskStateNames[t.state]}\n任务 ID：${t.id}\n${t.sessionId ? `会话 ID：${t.sessionId}\n` : ''}${t.error ? `${t.error}\n` : ''}${this.heldSummary(
+            t.id,
+          )
+            .map((line) => `${line}\n`)
+            .join('')}${t.link ?? ''}`,
       )
       .join('\n')}\n在对应话题直接输入；跨任务可用 /tab task-to <任务短ID> 内容。`;
   }

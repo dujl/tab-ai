@@ -363,8 +363,11 @@ export class SessionReports {
     // leave the old job runnable while the close report is being generated.
     this.store.atomic(() => {
       for (const job of this.store.taskJobs())
-        if (job.state === 'pending' && job.parentReport?.sessionId === sourceId)
-          this.store.saveTaskJob({ ...job, state: 'cancelled' });
+        if (['pending', 'held'].includes(job.state) && job.parentReport?.sessionId === sourceId) {
+          job.state = 'cancelled';
+          delete job.holdReason;
+          this.store.saveTaskJob(job);
+        }
       for (const job of this.store.topicUpdates())
         if (job.state === 'pending' && job.childId === sourceId)
           this.store.saveTopicUpdate({ ...job, state: 'cancelled' });

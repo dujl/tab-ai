@@ -2,7 +2,12 @@ import { ApprovalStore } from './approval-store.js';
 import { ReportStore } from './report-store.js';
 import { AgentStageStore } from './agent-stages.js';
 import { UsageLedger } from './usage-ledger.js';
-import type { TaskRecord, TaskJob } from './task-model.js';
+import {
+  AUTOMATIC_TASK_TURN_LIMIT,
+  LEGACY_TASK_TURN_LIMIT_ERROR,
+  type TaskRecord,
+  type TaskJob,
+} from './task-model.js';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync, chmodSync } from 'node:fs';
 import { join } from 'node:path';
@@ -360,17 +365,17 @@ export class Store {
   continuityPrune(kind: string, before: number) {
     this.db.prepare('DELETE FROM continuity WHERE kind=? AND at<?').run(kind, before);
   }
-  taskJobs(): TaskJob[] {
-    return this.db
-      .prepare('SELECT data FROM task_jobs ORDER BY at,rowid')
-      .all()
-      .map((r) => JSON.parse(String(r.data)) as TaskJob);
+  taskJobs(state?: TaskJob['state']): TaskJob[] {
+    const rows = state
+      ? this.db.prepare('SELECT data FROM task_jobs WHERE state=? ORDER BY at,rowid').all(state)
+      : this.db.prepare('SELECT data FROM task_jobs ORDER BY at,rowid').all();
+    return rows.map((r) => JSON.parse(String(r.data)) as TaskJob);
   }
   enqueueTask(
     taskId: string,
     key: string,
     text: string,
-    parentReport?: TaskJob['parentReport'],
+    metadata?: Pick<TaskJob, 'parentReport' | 'origin'>,
   ): TaskJob {
     const existing = this.db.prepare('SELECT data FROM task_jobs WHERE job_key=?').get(key);
     if (existing) return JSON.parse(String(existing.data)) as TaskJob;
@@ -381,7 +386,7 @@ export class Store {
       text,
       state: 'pending',
       at: Date.now(),
-      ...(parentReport ? { parentReport } : {}),
+      ...metadata,
     };
     this.db
       .prepare('INSERT INTO task_jobs VALUES (?,?,?,?,?,?)')
@@ -394,23 +399,38 @@ export class Store {
       .run(job.state, JSON.stringify(job), job.id);
   }
   private recoverTaskJobs(): void {
-    for (const job of this.taskJobs())
-      if (job.state === 'running') {
-        job.state = 'interrupted';
-        this.saveTaskJob(job);
-        const task = this.taskRecord(job.taskId);
-        if (task && !['completed', 'review', 'cancelled'].includes(task.state)) {
-          task.state = 'blocked';
-          task.error =
-            '服务重启，上轮可能已执行部分操作；未自动重跑。请使用 /tab task-resume 明确继续。';
-          this.saveTask(task);
-        }
+    for (const job of this.taskJobs('running')) {
+      job.state = 'interrupted';
+      this.saveTaskJob(job);
+      const task = this.taskRecord(job.taskId);
+      if (task && !['completed', 'review', 'cancelled'].includes(task.state)) {
+        task.state = 'blocked';
+        task.error =
+          '服务重启，上轮可能已执行部分操作；未自动重跑。请使用 /tab task-resume 明确继续。';
+        this.saveTask(task);
       }
+    }
     for (const task of this.taskRecords())
       if (task.state === 'provisioning') {
         task.state = 'blocked';
         task.error = '创建过程被中断，话题投递结果可能未知；未重复创建。';
         this.saveTask(task);
+      } else if (
+        task.state === 'blocked' &&
+        task.autoTurns >= AUTOMATIC_TASK_TURN_LIMIT &&
+        task.error === LEGACY_TASK_TURN_LIMIT_ERROR
+      ) {
+        this.atomic(() => {
+          for (const job of this.taskJobs('pending')) {
+            if (job.taskId !== task.id) continue;
+            job.state = 'held';
+            job.holdReason = 'legacy_turn_limit';
+            this.saveTaskJob(job);
+          }
+          task.state = 'waiting';
+          delete task.error;
+          this.saveTask(task);
+        });
       }
   }
   claim(key: string): boolean {

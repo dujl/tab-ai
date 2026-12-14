@@ -404,10 +404,14 @@ export function createDashboard(manager: Manager, token: string, setup?: SetupSe
         if (!parent?.sessionId) return json(response, 404, { error: '父任务会话不存在' });
         const input = await body(request);
         manager.tasks.adoptSession(parent.sessionId);
-        return json(response, 201, await manager.tasks.createChild(parent.sessionId, input));
+        return json(
+          response,
+          201,
+          await manager.tasks.createChild(parent.sessionId, input, { origin: 'user' }),
+        );
       }
       if (path === '/api/tasks' && request.method === 'GET')
-        return json(response, 200, { tasks: manager.store.taskRecords() });
+        return json(response, 200, { tasks: manager.tasks.snapshot() });
       if (path === '/api/tasks' && request.method === 'POST')
         return json(response, 201, await manager.createTask(await body(request)));
       const taskMatch = /^\/api\/tasks\/([0-9a-f-]{36})\/(message|pause|resume|cancel)$/.exec(path);
@@ -432,7 +436,7 @@ export function createDashboard(manager: Manager, token: string, setup?: SetupSe
         return json(response, 200, {
           sessions: manager.store.list(),
           sessionUsage: manager.usageSummaries(),
-          tasks: manager.store.taskRecords(),
+          tasks: manager.tasks.snapshot(),
           interactions: manager.interactions(),
           sessionReportStates: manager.store.reports.statuses(),
           unifiedTaskModel: manager.store.taskModelUnified(),
