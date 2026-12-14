@@ -913,6 +913,8 @@ export function createConsole({ api, refresh, selectSession, showError }) {
         `执行：${n.session ? sessionLabels[n.session.status] : '创建中'} · ${n.agent} · ${platforms[n.route.platform]}`,
       ),
     );
+    if (n.task?.heldJobs)
+      $('task-states').append(el('span', 'task-badge', `${n.task.heldJobs} 项暂存工作`));
     const signature = JSON.stringify([
       state.taskNodes,
       state.channels,
@@ -1176,7 +1178,25 @@ export function createConsole({ api, refresh, selectSession, showError }) {
     if (n.task && n.task.executionMode !== 'interactive') {
       const task = n.task,
         actions = el('div', 'task-actions');
+      if (task.heldJobs)
+        panel.append(
+          el(
+            'p',
+            'muted',
+            `${task.heldJobs} 项工作已暂存。新消息可继续，不会自动重放这些工作；核对后可点击“继续暂存工作”。`,
+          ),
+        );
       if (task.state !== 'cancelled') {
+        if (task.heldJobs && !['paused', 'blocked'].includes(task.state))
+          actions.append(
+            button(
+              '继续暂存工作',
+              run(async () => {
+                await api(`/tasks/${task.id}/resume`, {});
+                await refresh();
+              }),
+            ),
+          );
         actions.append(
           button(
             ['paused', 'blocked'].includes(task.state) ? '继续任务' : '暂停子树',

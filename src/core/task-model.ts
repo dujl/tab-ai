@@ -67,12 +67,17 @@ export interface TaskRecord {
   link?: string;
   waitingForUser?: boolean;
   error?: string;
+  // Lifetime count retained for diagnostics and legacy databases, not a dispatch limit.
   autoTurns: number;
+  automaticTurns?: number;
   createdAt: number;
   updatedAt: number;
   /** Explicit task actions which need not produce a transcript entry. */
   lastActionAt?: number;
 }
+export const AUTOMATIC_TASK_TURN_LIMIT = 40;
+export const LEGACY_TASK_TURN_LIMIT_ERROR = '自动执行已达到 40 轮上限，请人工检查任务范围。';
+
 export interface TaskJob {
   entry?: {
     id: string;
@@ -86,7 +91,9 @@ export interface TaskJob {
   taskId: string;
   key: string;
   text: string;
-  state: 'pending' | 'running' | 'done' | 'interrupted' | 'cancelled';
+  state: 'pending' | 'running' | 'done' | 'interrupted' | 'cancelled' | 'held';
+  holdReason?: 'automatic_budget' | 'legacy_turn_limit';
+  origin?: 'user';
   at: number;
   inputReports?: { taskId: string; reportId: string; version: number; taskRevision: number }[];
   parentReport?: {
@@ -97,9 +104,13 @@ export interface TaskJob {
   };
 }
 export interface TaskBoard {
-  current: TaskRecord;
-  root: TaskRecord;
-  tasks: TaskRecord[];
+  current: TaskView;
+  root: TaskView;
+  tasks: TaskView[];
+}
+// Read-only queue information for cards and the Dashboard, never persisted on a task.
+export interface TaskView extends TaskRecord {
+  heldJobs: number;
 }
 export const childTaskSchema = z
   .object({

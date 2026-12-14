@@ -44,7 +44,7 @@ export function larkSessionCard(view: SessionCardView) {
       taskElements.push({
         tag: 'div',
         text: plain(
-          `${task.parentId ? '↳ ' : ''}${task.title} · ${task.waitingForUser ? '等待用户回答' : taskStateNames[task.state]}\n${task.id.slice(0, 8)}${task.error ? '\n' + task.error.slice(0, 200) : ''}`,
+          `${task.parentId ? '↳ ' : ''}${task.title} · ${task.waitingForUser ? '等待用户回答' : taskStateNames[task.state]}\n${task.id.slice(0, 8)}${task.error ? '\n' + task.error.slice(0, 200) : ''}${task.heldJobs ? `\n${task.heldJobs} 项暂存工作；新消息可继续，核对后用 /tab task-resume ${task.id.slice(0, 8)} 恢复暂存工作。` : ''}`,
         ),
       });
       if (task.link && /^https:\/\/applink\.(feishu\.cn|larksuite\.com)\//.test(task.link))

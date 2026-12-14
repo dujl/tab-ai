@@ -91,6 +91,333 @@ test('root/children auto scheduling keeps native sessions and task inputs indepe
   }
 });
 
+test('a long-running task still accepts direct messages and child input after its fortieth turn', async () => {
+  const f = fixture();
+  f.agent.handler = async () => {};
+  try {
+    const t = await root(f);
+    await until(() => f.store.taskRecord(t.id)?.state === 'waiting');
+    const c = await f.manager.tasks.createChild(t.sessionId!, {
+      ...child('manual-child'),
+      start: false,
+    });
+    const current = f.store.taskRecord(t.id)!;
+    current.autoTurns = 40;
+    current.automaticTurns = 40;
+    f.store.saveTask(current);
+
+    await f.manager.receive({ ...incoming('继续父任务'), route: t.route });
+    await until(
+      () =>
+        f.store.taskRecord(t.id)?.state === 'blocked' ||
+        f.agent.inputs.some((r) => r.text.startsWith('继续父任务')),
+    );
+    await f.manager.receive({ ...incoming('继续子任务'), route: c.route });
+    await f.manager.idle();
+    assert.equal(f.store.taskRecord(t.id)?.state, 'waiting');
+    assert.equal(f.store.taskRecord(t.id)?.automaticTurns, 0);
+    assert.ok(
+      f.agent.inputs.some((r) => r.session.id === t.sessionId && r.text.startsWith('继续父任务')),
+    );
+    assert.ok(
+      f.agent.inputs.some((r) => r.session.id === c.sessionId && r.text.includes('继续子任务')),
+    );
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('only consecutive automatic work consumes the budget and its forty-first turn is held', async () => {
+  const f = fixture();
+  f.agent.handler = async () => {};
+  try {
+    const t = await root(f);
+    await until(() => f.store.taskRecord(t.id)?.state === 'waiting');
+    assert.equal(
+      f.store.taskRecord(t.id)?.automaticTurns,
+      0,
+      'user-created initial work is exempt',
+    );
+    for (let turn = 1; turn <= 40; turn++) {
+      const job = f.store.enqueueTask(t.id, `${t.id}:automatic:${turn}`, `自动工作 ${turn}`);
+      f.manager.tasks.kick();
+      await until(() => f.store.taskJobs().find((j) => j.id === job.id)?.state === 'done');
+    }
+    assert.equal(f.store.taskRecord(t.id)?.automaticTurns, 40);
+    assert.equal(f.store.taskRecord(t.id)?.autoTurns, 41);
+    const last = f.store.enqueueTask(t.id, `${t.id}:automatic:41`, '第 41 轮自动工作');
+    f.manager.tasks.kick();
+    await until(() => f.store.taskJobs().find((j) => j.id === last.id)?.state === 'held');
+    assert.equal(f.agent.inputs.length, 41);
+    assert.equal(f.store.taskRecord(t.id)?.state, 'waiting');
+    assert.equal(
+      f.store.events(t.sessionId!).filter((e) => e.type === 'task_automatic_budget_exhausted')
+        .length,
+      1,
+    );
+    f.manager.tasks.kick();
+    await f.manager.idle();
+    assert.equal(f.agent.inputs.length, 41, 'a held job is not dispatched again');
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('an exhausted automatic budget holds rework without blocking user work or descendants', async () => {
+  const f = fixture();
+  f.agent.handler = async () => {};
+  try {
+    const t = await root(f);
+    await until(() => f.store.taskRecord(t.id)?.state === 'waiting');
+    const c = await f.manager.tasks.createChild(t.sessionId!, child('rework'));
+    await until(() => f.store.taskRecord(c.id)?.state === 'waiting');
+    const report = f.manager.tasks.report(c.sessionId!, result('首次成果'));
+    report.automaticTurns = 40;
+    f.store.saveTask(report);
+    f.manager.tasks.review(t.sessionId!, c.id, report.revision, false, '请自动返工');
+    const job = () =>
+      f.store.taskJobs().find((j) => j.key === `${c.id}:rework:${report.revision}`)!;
+    await until(() => job().state !== 'pending');
+    assert.equal(job().state, 'held');
+    assert.equal(job().holdReason, 'automatic_budget');
+    assert.match(f.manager.tasks.describe(f.store.taskRecord(c.id)!), /自动预算/);
+
+    const g = await f.manager.tasks.createChild(c.sessionId!, {
+      ...child('descendant'),
+      start: false,
+    });
+    await f.manager.receive({ ...incoming('新指令'), route: c.route });
+    await f.manager.receive({ ...incoming('孙任务指令'), route: g.route });
+    await until(() =>
+      f.agent.inputs.some((r) => r.session.id === g.sessionId && r.text.includes('孙任务指令')),
+    );
+    await f.manager.idle();
+    assert.equal(job().state, 'held', 'a user message does not replay the held job');
+    assert.ok(
+      f.agent.inputs.some((r) => r.session.id === c.sessionId && r.text.startsWith('新指令')),
+    );
+
+    await f.manager.receive({ ...incoming('/tab task-resume'), route: c.route });
+    await until(() => job().state === 'done');
+    assert.equal(f.agent.inputs.filter((r) => r.text.includes('请自动返工')).length, 1);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('automatic exhaustion parks the entire existing automatic backlog before user input resets the budget', async () => {
+  const f = fixture();
+  f.agent.handler = async () => {};
+  try {
+    const t = await root(f);
+    await until(() => f.store.taskRecord(t.id)?.state === 'waiting');
+    const task = f.store.taskRecord(t.id)!;
+    task.automaticTurns = 40;
+    task.state = 'queued';
+    f.store.saveTask(task);
+    f.store.enqueueTask(t.id, `${t.id}:user:new`, '新用户工作');
+    const first = f.store.enqueueTask(t.id, `${t.id}:automatic:first`, '旧自动工作一');
+    const last = f.store.enqueueTask(t.id, `${t.id}:automatic:last`, '旧自动工作二');
+    f.manager.tasks.kick();
+    await until(() =>
+      f.store.taskJobs().some((j) => j.key === `${t.id}:user:new` && j.state === 'done'),
+    );
+    await f.manager.idle();
+    const held = f.store.taskJobs().filter((j) => j.taskId === t.id && j.state === 'held');
+    assert.deepEqual(
+      held.map((j) => j.id),
+      [first.id, last.id],
+    );
+    assert.ok(!f.agent.inputs.some((run) => run.text.includes('旧自动工作')));
+    assert.equal(f.store.taskRecord(t.id)?.automaticTurns, 0);
+    assert.throws(
+      () => f.manager.tasks.report(t.sessionId!, result('不能忽略暂存工作')),
+      /待明确继续/,
+    );
+    f.manager.tasks.cancel(t.id);
+    assert.ok(
+      f.store
+        .taskJobs()
+        .filter((j) => [first.id, last.id].includes(j.id))
+        .every((j) => j.state === 'cancelled' && !j.holdReason),
+    );
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('an explicit resume resets its node budget without releasing held work in descendants', async () => {
+  const f = fixture();
+  f.agent.handler = async () => {};
+  try {
+    const t = await root(f);
+    await until(() => f.store.taskRecord(t.id)?.state === 'waiting');
+    const c = await f.manager.tasks.createChild(t.sessionId!, {
+      ...child('held-child'),
+      start: false,
+    });
+    const current = f.store.taskRecord(t.id)!;
+    current.automaticTurns = 40;
+    f.store.saveTask(current);
+    const held = f.store.enqueueTask(c.id, `${c.id}:automatic:held`, '待核对的子任务自动工作');
+    held.state = 'held';
+    held.holdReason = 'automatic_budget';
+    f.store.saveTaskJob(held);
+    f.manager.tasks.resume(t.id);
+    assert.equal(f.store.taskRecord(t.id)?.automaticTurns, 0);
+    assert.equal(f.store.taskJobs().find((j) => j.id === held.id)?.state, 'held');
+    assert.equal(f.agent.inputs.length, 1, 'resuming an empty queue does not invent work');
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('held work is visible in the task API and Lark card without persisting presentation fields', async () => {
+  const { createDashboard } = await import('../src/web/server.js');
+  const { larkSessionCard } = await import('../src/channels/lark-session-card.js');
+  const f = fixture();
+  f.agent.handler = async () => {};
+  const server = createDashboard(f.manager, 'token');
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  try {
+    const t = await root(f);
+    await until(() => f.store.taskRecord(t.id)?.state === 'waiting');
+    const current = f.store.taskRecord(t.id)!;
+    current.automaticTurns = 40;
+    current.state = 'queued';
+    f.store.saveTask(current);
+    const job = f.store.enqueueTask(t.id, `${t.id}:automatic:visible`, '保留工作');
+    f.manager.tasks.kick();
+    await until(() => f.store.taskJobs().find((j) => j.id === job.id)?.state === 'held');
+    assert.equal(f.store.taskRecord(t.id)?.state, 'waiting');
+    for (const path of ['/api/state', '/api/tasks']) {
+      const response = await fetch(base + path, { headers: { Authorization: 'Bearer token' } });
+      assert.equal(response.status, 200);
+      const body = (await response.json()) as any;
+      assert.equal(body.tasks.find((task: any) => task.id === t.id).heldJobs, 1);
+    }
+    const session = f.store.get(t.sessionId!)!;
+    const board = f.manager.tasks.board(session.id)!;
+    assert.equal(board.current.heldJobs, 1);
+    const card = larkSessionCard({
+      session,
+      card: {
+        id: randomUUID(),
+        sessionId: session.id,
+        delivery: 'sent',
+        revision: 1,
+        view: 'status',
+      },
+      active: false,
+      current: true,
+      events: [],
+      taskBoard: board,
+    });
+    assert.match(JSON.stringify(card), /1 项暂存工作/);
+    assert.match(JSON.stringify(card), /task-resume/);
+    assert.equal('heldJobs' in f.store.taskRecord(t.id)!, false);
+
+    const response = await fetch(`${base}/api/tasks/${t.id}/resume`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer token', 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(response.status, 200);
+    await until(() => f.store.taskJobs().find((j) => j.id === job.id)?.state === 'done');
+    assert.equal(f.store.taskRecord(t.id)?.automaticTurns, 1);
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()));
+    await f.cleanup();
+  }
+});
+
+test('restart removes only legacy turn-limit blocks and parks their unstarted backlog', async () => {
+  const f = fixture();
+  let reopened: Store | undefined;
+  try {
+    const limited = await root(f),
+      failed = await root(f, '失败任务'),
+      paused = await root(f, '暂停任务'),
+      interrupted = await root(f, '中断任务'),
+      heldTask = await root(f, '新预算暂存任务');
+    await f.manager.close();
+    const previous = f.store.taskRecord(limited.id)!;
+    previous.autoTurns = 40;
+    previous.state = 'blocked';
+    previous.error = '自动执行已达到 40 轮上限，请人工检查任务范围。';
+    f.store.saveTask(previous);
+    const untouched = f.store.taskRecord(failed.id)!;
+    untouched.state = 'blocked';
+    untouched.error = '本轮未完成；使用 /tab task-resume 继续，不会自动重跑。';
+    f.store.saveTask(untouched);
+    const old = f.store.enqueueTask(limited.id, `${limited.id}:user:previous`, '旧输入未执行');
+    for (const [item, state] of [
+      [paused, 'paused'],
+      [interrupted, 'blocked'],
+    ] as const) {
+      const current = f.store.taskRecord(item.id)!;
+      current.state = state;
+      current.autoTurns = 40;
+      current.error = previous.error;
+      f.store.saveTask(current);
+    }
+    const running = f.store.enqueueTask(
+      interrupted.id,
+      `${interrupted.id}:interrupted`,
+      '不可重放的执行',
+    );
+    running.state = 'running';
+    f.store.saveTaskJob(running);
+    const current = f.store.taskRecord(heldTask.id)!;
+    current.state = 'waiting';
+    current.automaticTurns = 40;
+    f.store.saveTask(current);
+    const held = f.store.enqueueTask(
+      current.id,
+      `${current.id}:automatic:held`,
+      '新预算暂存的工作',
+    );
+    held.state = 'held';
+    held.holdReason = 'automatic_budget';
+    f.store.saveTaskJob(held);
+    reopened = new Store(f.config.dataDir);
+    assert.equal(reopened.taskRecord(limited.id)?.state, 'waiting');
+    assert.equal(reopened.taskRecord(limited.id)?.error, undefined);
+    assert.equal(reopened.taskRecord(limited.id)?.autoTurns, 40);
+    const kept = reopened.taskJobs().find((job) => job.id === old.id)!;
+    assert.equal(kept.state, 'held');
+    assert.equal(kept.holdReason, 'legacy_turn_limit');
+    assert.equal(kept.text, old.text);
+    assert.equal(reopened.taskRecord(failed.id)?.state, 'blocked');
+    assert.equal(reopened.taskRecord(failed.id)?.error, untouched.error);
+    assert.equal(reopened.taskRecord(paused.id)?.state, 'paused');
+    assert.equal(reopened.taskRecord(paused.id)?.error, previous.error);
+    assert.equal(reopened.taskRecord(interrupted.id)?.state, 'blocked');
+    assert.match(reopened.taskRecord(interrupted.id)?.error ?? '', /服务重启/);
+    assert.equal(reopened.taskJobs().find((j) => j.id === running.id)?.state, 'interrupted');
+    assert.equal(reopened.taskRecord(current.id)?.automaticTurns, 40);
+    assert.deepEqual(
+      reopened.taskJobs().find((j) => j.id === held.id),
+      held,
+    );
+    reopened.close();
+    reopened = new Store(f.config.dataDir);
+    assert.deepEqual(
+      reopened.taskJobs().find((j) => j.id === old.id),
+      kept,
+      'migration is idempotent',
+    );
+    assert.deepEqual(
+      reopened.taskJobs().find((j) => j.id === held.id),
+      held,
+    );
+  } finally {
+    reopened?.close();
+    await f.cleanup();
+  }
+});
+
 test('a child result stays local until the user explicitly sends it to the parent', async () => {
   const f = fixture();
   f.agent.handler = async (run) => {
@@ -258,6 +585,9 @@ test('explicitly resending an accepted child report cannot demote the completed 
     f.manager.tasks.report(c.sessionId!, result('子任务成果'));
     f.manager.tasks.review(t.sessionId!, c.id, 1, true, '通过');
     const previous = f.manager.tasks.report(t.sessionId!, result('父任务成果'));
+    previous.autoTurns = 40;
+    previous.automaticTurns = 40;
+    f.store.saveTask(previous);
     await f.manager.receive({ ...incoming('/tab report send'), route: c.route });
     await until(() => f.store.taskJobs().some((j) => j.parentReport && j.state === 'done'));
     await f.manager.idle();
@@ -265,6 +595,11 @@ test('explicitly resending an accepted child report cannot demote the completed 
     assert.equal(current.state, 'completed');
     assert.equal(current.revision, previous.revision);
     assert.deepEqual(current.result, previous.result);
+    assert.equal(
+      current.automaticTurns,
+      0,
+      'an explicitly requested report is exempt and resets the budget',
+    );
   } finally {
     await f.cleanup();
   }

@@ -804,7 +804,7 @@ export class Manager {
           ...(settings ? { workspace: directory } : workspace ? { workspace } : {}),
           start: input.start,
         },
-        settings,
+        { settings, origin: 'user' },
       );
       return this.taskCatalog().find((n) => n.taskId === task.id)!;
     }
@@ -4671,16 +4671,20 @@ export class Manager {
     const workspace = sessionWorkspace(alias, this.config.workspaces);
     if (current?.taskId) {
       const additions = sessionInstructions(instructions);
-      const created = await this.tasks.createChild(current.id, {
-        key: options?.key ?? message.id,
-        title: (options?.title ?? taskTitle(task ?? '') ?? `${agent} 子任务`).slice(0, 60),
-        objective: options?.objective ?? task ?? '',
-        criteria: '按用户目标完成并提供可核验成果',
-        agent,
-        workspace,
-        ...(additions !== undefined ? { instructions: additions } : {}),
-        start: !!task,
-      });
+      const created = await this.tasks.createChild(
+        current.id,
+        {
+          key: options?.key ?? message.id,
+          title: (options?.title ?? taskTitle(task ?? '') ?? `${agent} 子任务`).slice(0, 60),
+          objective: options?.objective ?? task ?? '',
+          criteria: '按用户目标完成并提供可核验成果',
+          agent,
+          workspace,
+          ...(additions !== undefined ? { instructions: additions } : {}),
+          start: !!task,
+        },
+        { origin: 'user' },
+      );
       return this.store.get(created.sessionId!)!;
     }
     const additions = sessionInstructions(instructions);
