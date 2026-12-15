@@ -3,6 +3,20 @@ import assert from 'node:assert/strict';
 import { fixture, incoming, until } from './helpers.js';
 import { createDashboard } from '../src/web/server.js';
 import type { Session } from '../src/core/types.js';
+import type { TopicRouter } from '../src/core/topic-router.js';
+
+const titleRouter = (generate: NonNullable<TopicRouter['generate']>) => ({
+  async classify() {
+    return {
+      action: 'continue' as const,
+      workspace: null,
+      instructions: null,
+      agent: null,
+      task: null,
+    };
+  },
+  generate,
+});
 
 const models = [
   { id: 'analyst', provider: 'local', label: 'Analyst', efforts: [{ id: 'high', label: '高' }] },
@@ -23,6 +37,8 @@ test('workbench and draft catalogs share local authentication, no session create
       ['/theme.js', 'text/javascript'],
       ['/work-navigation.js', 'text/javascript'],
       ['/work-settings.js', 'text/javascript'],
+      ['/approval-policy-save.js', 'text/javascript'],
+      ['/transcript-scroll.js', 'text/javascript'],
     ] as const) {
       const res = await fetch(base + path);
       assert.equal(res.status, 200);
@@ -290,12 +306,168 @@ test('invalid draft settings create no tasks, messages or agent turns', async ()
     await f.cleanup();
   }
 });
-test('title generation uses the first non-empty line without splitting a surrogate pair', async () => {
-  const { taskTitle } = await import(
-    new URL('../src/web/public/workbench.js', import.meta.url).href
+test('workbench creation summarizes the complete goal when the title is omitted', async () => {
+  const objective = '背景说明\n让 Ray History Server 支持 TOS 存储，验证历史任务展示与日志读取。';
+  let calls = 0;
+  const f = fixture(
+    titleRouter(async (input: unknown, instructions: string) => {
+      calls++;
+      assert.deepEqual(input, { objective });
+      assert.match(instructions, /标题/);
+      return { title: 'Ray History Server 支持 TOS' };
+    }),
   );
-  assert.equal(taskTitle('  \n  多端任务\n要求'), '多端任务');
-  assert.equal(taskTitle('目'.repeat(59) + '📁'), '目'.repeat(59));
+  try {
+    const created = await f.manager.createDashboardTask({ key: 'goal-title', objective });
+    assert.equal(created.title, 'Ray History Server 支持 TOS');
+    assert.equal(f.store.get(created.sessionId!)?.title, created.title);
+    assert.equal(f.store.taskRecord(created.taskId!)?.title, created.title);
+    assert.equal(f.store.taskRecord(created.taskId!)?.objective, objective);
+    assert.equal(calls, 1);
+    assert.equal(f.agent.inputs.length, 0, 'generating a title does not execute the task');
+    const child = await f.manager.createDashboardTask(
+      { key: 'goal-child', title: '  ', objective },
+      created.key,
+    );
+    assert.equal(child.title, created.title);
+    assert.equal(child.parentKey, created.key);
+    assert.equal(calls, 2);
+    assert.equal(f.agent.inputs.length, 0);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('workbench creation preserves an explicit title and rejects a draft with neither title nor goal', async () => {
+  let calls = 0;
+  const f = fixture(
+    titleRouter(async () => {
+      calls++;
+      return { title: '自动标题' };
+    }),
+  );
+  try {
+    const created = await f.manager.createDashboardTask({
+      key: 'manual-title',
+      title: '  人工标题  ',
+      objective: '完整目标',
+    });
+    assert.equal(created.title, '人工标题');
+    assert.equal(calls, 0);
+    const before = f.store.taskRecords().length;
+    await assert.rejects(
+      f.manager.createDashboardTask({ key: 'missing-title', title: '  ', objective: '\n  ' }),
+      /标题或目标/,
+    );
+    assert.equal(f.store.taskRecords().length, before);
+    assert.equal(calls, 0);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('task creation API accepts a goal without a title and keeps the generated title on retries', async () => {
+  let title = '订单幂等校验';
+  const f = fixture(titleRouter(async () => ({ title }))),
+    server = createDashboard(f.manager, 'token');
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const base = 'http://127.0.0.1:' + (server.address() as { port: number }).port;
+  const input = { key: 'api-goal-title', objective: '验证订单重试不会重复扣款' };
+  const post = (body: unknown) =>
+    fetch(base + '/api/task-nodes', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer token', 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  try {
+    const first = await post(input);
+    assert.equal(first.status, 201);
+    const created = (await first.json()) as any;
+    assert.equal(created.title, '订单幂等校验');
+    title = '另一个标题';
+    const second = await post(input);
+    assert.equal(second.status, 201);
+    const retry = (await second.json()) as any;
+    assert.equal(retry.id, created.id);
+    assert.equal(retry.title, created.title);
+    assert.equal(f.store.taskRecords().length, 1);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await f.cleanup();
+  }
+});
+
+test('invalid or unavailable title generation falls back to the goal without changing task execution', async () => {
+  for (const generated of [
+    null,
+    { title: '' },
+    { title: '长'.repeat(61) },
+    { title: '跨行\n标题' },
+    { title: '标题', command: 'run' },
+  ]) {
+    const f = fixture(titleRouter(async () => generated));
+    try {
+      const created = await f.manager.createDashboardTask({
+        key: 'fallback',
+        objective: '  \n订单幂等验证\n完整验收标准',
+      });
+      assert.equal(created.title, '订单幂等验证');
+      assert.equal(f.agent.inputs.length, 0);
+      assert.equal(f.store.taskJobs().length, 0);
+    } finally {
+      await f.cleanup();
+    }
+  }
+  const f = fixture(
+    titleRouter(async () => {
+      throw Error('provider unavailable');
+    }),
+  );
+  try {
+    const created = await f.manager.createDashboardTask({
+      key: 'offline',
+      objective: '修复日志读取',
+    });
+    assert.equal(created.title, '修复日志读取');
+    assert.equal(f.agent.inputs.length, 0);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('title generation has a bounded wait even when the provider ignores cancellation', async (t) => {
+  const { summarizeTaskTitle } = await import('../src/core/task-title.js');
+  let requested: AbortSignal | undefined;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const title = summarizeTaskTitle(
+    '视频去重回归验证',
+    async (_input, _instructions, _schema, signal) => {
+      requested = signal;
+      return new Promise(() => {});
+    },
+    new AbortController().signal,
+  );
+  t.mock.timers.tick(60_000);
+  assert.equal(await title, '视频去重回归验证');
+  assert.equal(requested?.aborted, true);
+});
+
+test('an already cancelled title request does not start provider work or leave an unhandled rejection', async () => {
+  const { summarizeTaskTitle } = await import('../src/core/task-title.js');
+  const controller = new AbortController();
+  controller.abort(new Error('service stopping'));
+  let calls = 0;
+  const title = await summarizeTaskTitle(
+    '订单核验',
+    async () => {
+      calls++;
+      return { title: '另一个标题' };
+    },
+    controller.signal,
+  );
+  assert.equal(title, '订单核验');
+  assert.equal(calls, 0);
+  await new Promise((resolve) => setImmediate(resolve));
 });
 
 test('switching a deferred child updates only the initial stage and rejects a stale or started draft', async () => {

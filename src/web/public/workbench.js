@@ -410,9 +410,32 @@ export function createWorkbench({
   return { sidebar, render, create, lastKey: () => read('last') };
 }
 
-export function taskTitle(text) {
-  const first = text.trim().split(/\r?\n/)[0];
-  return first.slice(0, 60).replace(/[\uD800-\uDBFF]$/, '');
+export function taskRecoveryState(session, task) {
+  const needed =
+    !!task && task.executionMode !== 'interactive' && ['blocked', 'paused'].includes(task.state);
+  const canResume =
+    needed &&
+    !!session &&
+    !session.operation &&
+    !['running', 'waiting', 'closed', 'detached'].includes(session.status);
+  let text = '';
+  if (needed) {
+    text =
+      task.state === 'paused'
+        ? '任务已暂停。点击“继续任务”恢复此任务。'
+        : session?.status === 'interrupted'
+          ? '上轮已中断。点击“继续任务”开启新轮，先核对已有进度；保留的未执行补充会进入原任务。'
+          : '上轮未完成。核对执行记录后，可点击“继续任务”继续此任务。';
+    if (session?.status === 'closed') text = '请先打开本会话，再点击“继续任务”。';
+    if (session?.status === 'detached') text = '请先从原生终端交回会话，再点击“继续任务”。';
+  }
+  return { needed, canResume, text };
+}
+
+export function taskEventText(event) {
+  return event.type === 'error' && event.text === '服务正在关闭'
+    ? '该轮因服务重启中断。请根据当前任务状态明确继续。'
+    : event.text;
 }
 
 function setupCreation({
@@ -614,9 +637,6 @@ function setupCreation({
   };
   agent.onchange = resetModels;
   source.onchange = changeOrigin;
-  goal.oninput = () => {
-    title.placeholder = taskTitle(goal.value) || '默认取首行内容';
-  };
   goal.onkeydown = (e) => {
     if (e.key !== 'Enter' || e.isComposing || e.shiftKey || e.repeat) return;
     e.preventDefault();
@@ -708,7 +728,7 @@ function setupCreation({
       state.defaultWorkspace;
     pinState();
     warn();
-    title.placeholder = '默认取首行内容';
+    title.placeholder = '留空时根据任务目标自动生成';
     $('work-extra').open = false;
     $('work-next').hidden = !!parent;
     error.textContent = '';
@@ -731,8 +751,8 @@ function setupCreation({
       goal.focus();
       return;
     }
-    const name = title.value.trim() || taskTitle(goal.value);
-    if (!name) {
+    const name = title.value.trim();
+    if (!name && !goal.value.trim()) {
       error.textContent = '请填写任务标题或目标。';
       $('work-extra').open = true;
       title.focus();
@@ -748,7 +768,7 @@ function setupCreation({
       : undefined;
     const input = {
       key,
-      title: name,
+      title: name || undefined,
       agent: agent.value,
       objective: goal.value,
       workspace: dir.value.trim(),

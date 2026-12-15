@@ -45,6 +45,12 @@ export interface TopicDecision {
 }
 export interface TopicRouter {
   classify(input: TopicInput, signal: AbortSignal): Promise<TopicDecision>;
+  generate?(
+    input: unknown,
+    instructions: string,
+    schema: Record<string, unknown>,
+    signal: AbortSignal,
+  ): Promise<unknown>;
   close?(): Promise<void>;
 }
 export const topicDecisionSchema = {

@@ -84,6 +84,7 @@ import {
   type GroupMode,
 } from './group-mode.js';
 import { taskTitle, sessionName, sessionListEntry } from './session-title.js';
+import { summarizeTaskTitle } from './task-title.js';
 import { virtualSessions, sameChat, sessionLabel, findChatSession } from './virtual-sessions.js';
 import { basename } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -754,7 +755,7 @@ export class Manager {
     const input = z
       .object({
         key: z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/),
-        title: z.string().trim().min(1).max(60),
+        title: z.string().trim().max(60).default(''),
         objective: z.string().max(8000).default(''),
         criteria: z.string().max(4000).default('按目标完成并提供可核验成果'),
         agent: agentKindSchema.optional(),
@@ -768,6 +769,7 @@ export class Manager {
       })
       .strict()
       .parse(raw);
+    if (!input.title && !input.objective.trim()) throw Error('请填写任务标题或目标');
     if (input.start && !input.objective.trim()) throw Error('立即执行时请先填写任务目标');
     if (input.chatAccess && input.mobile && input.chatAccess !== input.mobile)
       throw Error('聊天接续策略冲突，请只指定一种策略。');
@@ -793,11 +795,19 @@ export class Manager {
         ? resolveAgentSettings(input.settings, await this.settings.draftModels(agent, directory))
         : undefined;
       this.tasks.adoptSession(parent.sessionId);
+      const title =
+        input.title ||
+        (await summarizeTaskTitle(
+          input.objective,
+          this.topicRouter?.generate?.bind(this.topicRouter),
+          this.routingAbort.signal,
+        ));
+      if (!title) throw Error('请填写任务标题或目标');
       const task = await this.tasks.createChild(
         parent.sessionId,
         {
           key: input.key,
-          title: input.title,
+          title,
           objective: input.objective,
           criteria: input.criteria || '按目标完成并提供可核验成果',
           agent: settings ? agent : input.agent,
@@ -825,11 +835,19 @@ export class Manager {
     const settings = input.settings
       ? resolveAgentSettings(input.settings, await this.settings.draftModels(agent, workspace))
       : undefined;
+    const title =
+      input.title ||
+      (await summarizeTaskTitle(
+        input.objective,
+        this.topicRouter?.generate?.bind(this.topicRouter),
+        this.routingAbort.signal,
+      ));
+    if (!title) throw Error('请填写任务标题或目标');
     const task = await this.tasks.createRoot(
       { id: input.key, text: '', route },
       {
         key: input.key,
-        title: input.title,
+        title,
         objective: input.objective,
         criteria: input.criteria || '按目标完成并提供可核验成果',
         agent,

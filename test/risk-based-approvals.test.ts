@@ -9,6 +9,7 @@ import { createDashboard } from '../src/web/server.js';
 import { fixture, incoming, until } from './helpers.js';
 import { Store } from '../src/core/store.js';
 import type { AgentRun, Interaction } from '../src/core/types.js';
+import { approvalEvidence } from '../src/agents/approval-evidence.js';
 
 function command(run: AgentRun, text = '/bin/pwd') {
   return {
@@ -128,6 +129,93 @@ test('risk classification uses raw actions, real paths and effect boundaries', a
       'high',
     );
     assert.equal(assessApproval(s, { ...base, agent: 'agy' }).automatic, false);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('AGY structured project edits stay automatic when they include a description', async () => {
+  const f = fixture();
+  f.config.defaultAgent = 'agy';
+  try {
+    const s = f.store.create(incoming('').route, 'agy', f.dir);
+    const input = {
+      Content: 'ordinary project file',
+      Overwrite: true,
+      file_path: join(f.dir, 'config.yaml'),
+      description: 'File config.yaml',
+      permission: 'edit',
+    };
+    const e = approvalEvidence('agy', 'edit-1', 'edit', input, 'file-tool', 'File config.yaml');
+    const risk = assessApproval(s, e);
+    assert.equal(risk.category, 'workspace-edit');
+    assert.equal(risk.automatic, true);
+    for (const path of [join(f.dir, '.env'), join(f.dir, '..', 'outside.txt')])
+      assert.equal(
+        assessApproval(s, approvalEvidence('agy', 'outside', 'edit', { ...input, file_path: path }))
+          .automatic,
+        false,
+      );
+    for (const key of ['command', 'script', 'exec', 'shellCommand', 'scriptPath'])
+      assert.equal(
+        assessApproval(
+          s,
+          approvalEvidence('agy', 'script', 'edit', { ...input, [key]: 'execute code' }),
+        ).automatic,
+        false,
+        key,
+      );
+    assert.equal(assessApproval(s, { ...e, extraPermissions: true }).automatic, false);
+    assert.equal(assessApproval(s, { ...e, deletes: true }).automatic, false);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('risk-based AGY can edit different project files without one approval per edit', async () => {
+  const f = fixture();
+  f.config.defaultAgent = 'agy';
+  let edits = 0;
+  f.agent.handler = async (run) => {
+    for (const name of ['first.yaml', 'second.py']) {
+      const input = {
+        Content: 'new content',
+        Overwrite: true,
+        file_path: join(f.dir, name),
+        description: 'File ' + name,
+        permission: 'edit',
+      };
+      const answer = await run.hooks.ask(
+        {
+          kind: 'approval',
+          title: 'AGY edit',
+          approvalEvidence: approvalEvidence('agy', randomUUID(), 'edit', input),
+          approvalOptions: [
+            { id: 'allow', label: 'Allow' },
+            { id: 'deny', label: 'Deny' },
+          ],
+        },
+        run.signal,
+      );
+      if ('allow' in answer && answer.allow) edits++;
+    }
+  };
+  try {
+    const message = incoming('edit project files');
+    const session = f.store.create(message.route, 'agy', f.dir);
+    session.approvalControl = { mode: 'risk-based', revision: 1 };
+    session.approvalPolicy = 'default';
+    f.store.save(session);
+    await f.manager.receive(message);
+    await f.manager.idle();
+    assert.equal(edits, 2);
+    assert.equal(f.manager.interactions().length, 0);
+    const decisions = f.store
+      .events(session.id)
+      .filter((e) => e.type === 'decision')
+      .map((e) => JSON.parse(e.text));
+    assert.equal(decisions.length, 2);
+    assert.ok(decisions.every((d) => d.source === 'rule'));
   } finally {
     await f.cleanup();
   }
