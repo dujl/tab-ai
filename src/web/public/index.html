@@ -20,7 +20,7 @@
       ><a class="setup-link" href="/setup">接入机器人 ↗</a>
     </div>
     <div class="shell">
-      <aside>
+      <aside id="work-sidebar">
         <div class="new-actions"><button id="new" class="primary wide">＋ 新建任务</button></div>
         <button
           id="toggle-browser"
@@ -36,11 +36,23 @@
           <div id="sessions" class="session-list" role="list" aria-label="任务列表"></div>
         </section>
         <div class="aside-bottom"><p class="footnote">原生 Agent · 共享工作目录</p></div>
+        <div
+          id="work-split"
+          role="separator"
+          aria-label="任务列表宽度"
+          aria-orientation="vertical"
+          aria-controls="work-sidebar"
+          tabindex="0"
+          title="拖动调整宽度，双击恢复默认。也可用左右方向键调整"
+        ></div>
       </aside>
       <main>
         <header>
           <div>
-            <h1 id="title">工作总览</h1>
+            <div class="work-title">
+              <h1 id="title">工作总览</h1>
+              <button id="task-rename" type="button" aria-label="修改任务标题" hidden>改名</button>
+            </div>
             <p id="subtitle">查看任务进度，处理审批和提问。</p>
           </div>
           <details class="connection">
@@ -56,6 +68,20 @@
               <div id="connection-bots"></div>
             </div>
           </details>
+          <div class="work-layout">
+            <button type="button" id="work-toggle-sidebar" aria-controls="work-sidebar">
+              <svg viewBox="0 0 20 20" aria-hidden="true">
+                <rect x="2" y="3" width="16" height="14" rx="2" />
+                <path d="M8 3v14" />
+              </svg>
+            </button>
+            <button type="button" id="work-fullscreen">
+              <svg viewBox="0 0 20 20" aria-hidden="true">
+                <path d="M7 3H3v4m10-4h4v4M3 13v4h4m10-4v4h-4" />
+              </svg>
+              <span>全屏</span>
+            </button>
+          </div>
         </header>
         <div id="error" class="error" role="alert" hidden></div>
         <section id="overview-page">
@@ -110,7 +136,7 @@
         <section id="task-detail" class="task-detail" hidden></section>
         <section id="records-panel" class="records-panel" hidden>
           <div class="panel-heading">
-            <h2>审批与执行</h2>
+            <h2>审批与记录</h2>
             <span class="muted">当前任务的持久记录</span>
           </div>
           <div id="records-pending"></div>
@@ -190,7 +216,7 @@
             </div>
           </div>
           <details class="session-tools">
-            <summary>会话管理 · 目录、审批、上下文与终端</summary>
+            <summary>任务设置 · 目录、审批、上下文与终端</summary>
             <div class="actions">
               <button id="approval-policy-quick">审批策略</button>
               <button id="workspace-settings">切换工作目录</button>
@@ -230,12 +256,15 @@
             <p id="task-recovery-text"></p>
             <button id="task-diagnose" type="button">查看诊断</button>
             <select id="task-recovery-model" aria-label="修正任务模型" hidden></select>
+            <label id="task-recovery-label" for="task-recovery-evidence" hidden></label>
             <textarea
               id="task-recovery-evidence"
               placeholder="已核对的结果、产物与恢复位置"
-              aria-label="执行结果核对说明"
+              maxlength="16000"
+              aria-describedby="task-recovery-validation"
               hidden
             ></textarea>
+            <p id="task-recovery-validation" role="alert" hidden></p>
             <button id="task-resume" type="button" class="primary">继续任务</button>
           </div>
           <p id="task-recovery-status" class="footnote" role="status" hidden></p>
@@ -460,6 +489,18 @@
           <button id="work-save" type="submit" value="defer">仅创建</button>
           <button id="work-next" type="submit" value="next">发送并新建</button>
           <button id="work-start" class="primary" type="submit" value="start">创建并发送 ↗</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="rename-dialog" aria-labelledby="rename-heading">
+      <form id="rename-form">
+        <h2 id="rename-heading">修改任务标题</h2>
+        <label>任务标题<input id="rename-title" autocomplete="off" required autofocus /></label>
+        <p>最多 60 个字。保存后可用新标题搜索和接管任务。任务目标和验收记录保持不变。</p>
+        <p id="rename-error" role="alert" hidden></p>
+        <div class="dialog-actions">
+          <button type="button" id="rename-cancel">取消</button>
+          <button type="submit" id="rename-save" class="primary">保存</button>
         </div>
       </form>
     </dialog>

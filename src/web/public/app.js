@@ -11,7 +11,12 @@ import {
 import { showAgentRelay } from '/agent-relay.js';
 import { createApprovalPolicySaver, updateApprovalPolicyNotice } from '/approval-policy-save.js';
 import { preserveConversationScroll } from '/transcript-scroll.js';
-import { taskRecoveryState, taskEventText, createRecoveryEvidenceDrafts } from '/workbench.js';
+import {
+  taskRecoveryState,
+  reconciliationTarget,
+  taskEventText,
+  createRecoveryEvidenceDrafts,
+} from '/workbench.js';
 const $ = (id) => document.getElementById(id);
 const daily = location.pathname === '/work';
 $('connection-host').textContent = location.host;
@@ -95,8 +100,20 @@ const taskRecoverySaving = new Set(),
 const taskRecoveryDiagnoses = new Map(),
   taskRecoveryRequests = new Map();
 const recoveryEvidenceDrafts = createRecoveryEvidenceDrafts();
-$('task-recovery-evidence').oninput = () =>
+function recoveryValidation(message = '') {
+  const field = $('task-recovery-evidence');
+  field.setAttribute('aria-invalid', String(!!message));
+  $('task-recovery-validation').hidden = !message;
+  $('task-recovery-validation').textContent = message;
+  if (message) {
+    field.focus();
+    field.scrollIntoView({ block: 'nearest' });
+  }
+}
+$('task-recovery-evidence').oninput = () => {
   recoveryEvidenceDrafts.save($('task-recovery-evidence').value);
+  recoveryValidation();
+};
 let shownError, pollingError;
 
 function node(tag, className, text) {
@@ -232,6 +249,7 @@ function renderState() {
           ? '查看恢复条件'
           : '继续任务';
   $('task-diagnose').disabled = taskRecoverySaving.has(session.id);
+  if (taskRecoverySaving.has(session.id)) $('task-resume').textContent = '处理中…';
   const diagnosis = taskRecoveryDiagnoses.get(session.id);
   const validDiagnosis =
     diagnosis?.failure?.id === task?.failure?.id &&
@@ -261,16 +279,23 @@ function renderState() {
       $('task-recovery-model').dataset.signature = signature;
     }
   }
-  $('task-recovery-evidence').hidden = !['reconcile', 'diagnose'].includes(recovery.action);
+  const needsEvidence = ['reconcile', 'diagnose'].includes(recovery.action);
+  $('task-recovery-label').hidden = $('task-recovery-evidence').hidden = !needsEvidence;
+  $('task-recovery-label').textContent =
+    recovery.action === 'diagnose' ? '登录或授权变更说明（必填）' : '核对结果和继续位置（必填）';
+  $('task-recovery-evidence').required = needsEvidence;
+  $('task-recovery-evidence').readOnly = taskRecoverySaving.has(session.id);
   $('task-recovery-evidence').placeholder =
     recovery.action === 'diagnose'
       ? '说明已完成的登录或授权配置变更，再检查并继续'
-      : '已核对的结果、产物与恢复位置';
-  if (!recoveryEvidenceDrafts.matches(session.id, task?.failure?.id))
+      : '例如，已确认文件生成成功，请从校验文件开始，不要重复生成。';
+  if (!recoveryEvidenceDrafts.matches(session.id, task?.failure?.id)) {
+    recoveryValidation();
     $('task-recovery-evidence').value = recoveryEvidenceDrafts.select(
       session.id,
       task?.failure?.id,
     );
+  }
   const attempt = task?.recoveries?.at(-1);
   if (
     attempt &&
@@ -279,7 +304,7 @@ function renderState() {
     taskRecoveryFeedback.set(session.id, {
       text: {
         queued: '恢复请求已登记，等待执行。',
-        running: '配置已修正，原任务正在执行。',
+        running: '已恢复，原任务正在执行。',
         succeeded: '恢复轮次执行完成，可查看最新对话；任务成果仍按原验收流程处理。',
         failed: '恢复仍未完成：' + (task.failure?.message || attempt.message),
       }[attempt.state],
@@ -287,7 +312,8 @@ function renderState() {
     });
   }
   const recoveryFeedback = taskRecoveryFeedback.get(session.id);
-  $('task-recovery-status').hidden = !recoveryFeedback;
+  $('task-recovery-status').hidden = session.status === 'closed' || !recoveryFeedback;
+  $('task-recovery-status').dataset.error = String(!!recoveryFeedback?.error);
   $('task-recovery-status').textContent = recoveryFeedback?.text || '';
   $('initial-task').hidden = !session.pendingInitialTask || session.status === 'closed';
   $('initial-task-text').textContent = session.pendingInitialTask || '';
@@ -403,7 +429,13 @@ function renderEvents(events, { prepend = false } = {}) {
         }
         const tools = groups.get(tool.runId).tools,
           prior = tools.get(tool.id);
-        if (!prior?.full || event.type === 'agent_tool')
+        if (
+          prior?.full &&
+          event.type === 'tool' &&
+          ['interrupted', 'unknown'].includes(tool.status)
+        )
+          prior.status = tool.status;
+        else if (!prior?.full || event.type === 'agent_tool')
           tools.set(tool.id, { ...prior, ...tool, full: event.type === 'agent_tool' });
       } catch {}
     } else if (
@@ -447,7 +479,7 @@ function renderEvents(events, { prepend = false } = {}) {
       if (event.type === 'stage-boundary') return node('div', 'stage-boundary', event.label);
       if (event.type === 'tools') {
         const names = {
-          running: '执行中',
+          running: '等待工具结果',
           waiting: '待审批',
           blocked: '未执行',
           completed: '已完成',
@@ -1218,6 +1250,8 @@ $('task-diagnose').onclick = safe(async () => {
     task = state.tasks.find((t) => t.sessionId === id);
   if (!task || taskRecoverySaving.has(id)) return;
   taskRecoverySaving.add(id);
+  taskRecoveryFeedback.set(id, { text: '正在读取诊断信息…', at: Date.now() });
+  renderState();
   try {
     const diagnosis = await diagnoseTask(id, task);
     taskRecoveryFeedback.set(id, {
@@ -1230,6 +1264,8 @@ $('task-diagnose').onclick = safe(async () => {
         .join('；'),
       at: Date.now(),
     });
+  } catch (error) {
+    taskRecoveryFeedback.set(id, { text: error.message, error: true, at: Date.now() });
   } finally {
     taskRecoverySaving.delete(id);
     if (selected === id) renderState();
@@ -1241,7 +1277,23 @@ $('task-resume').onclick = safe(async () => {
     session = state.sessions.find((s) => s.id === id);
   const view = taskRecoveryState(session, task);
   if (!view.canResume || taskRecoverySaving.has(id)) return;
+  const evidence = $('task-recovery-evidence').value;
+  const target =
+    view.action === 'reconcile' ? reconciliationTarget(session, task, evidence) : undefined;
+  if (target?.error) {
+    recoveryValidation(target.error);
+    return;
+  }
+  if (view.action === 'diagnose' && !evidence.trim()) {
+    recoveryValidation('请先填写已完成的登录或授权配置变更。');
+    return;
+  }
+  recoveryValidation();
   taskRecoverySaving.add(id);
+  taskRecoveryFeedback.set(id, {
+    text: ['diagnose', 'model'].includes(view.action) ? '正在检查执行配置…' : '正在提交恢复请求…',
+    at: Date.now(),
+  });
   renderState();
   try {
     if (view.action === 'resume') {
@@ -1251,14 +1303,18 @@ $('task-resume').onclick = safe(async () => {
         at: Date.now(),
       });
     } else {
-      const diagnosis = await diagnoseTask(id, task);
-      if (selected !== id) return;
+      const diagnosis = target ?? (await diagnoseTask(id, task));
+      if (selected !== id) {
+        taskRecoveryFeedback.set(id, { text: '已切换会话，未提交恢复请求。', at: Date.now() });
+        return;
+      }
       if (
-        view.action === 'diagnose' &&
-        (diagnosis.catalogError ||
-          !diagnosis.models.length ||
-          !$('task-recovery-evidence').value.trim())
-      ) {
+        task.failure?.id !== diagnosis.failure?.id ||
+        session.currentStageId !== diagnosis.expectedStageId ||
+        (session.settingsRevision ?? 0) !== diagnosis.expectedRevision
+      )
+        throw Error('任务状态或配置已变化，请刷新并重新核对。');
+      if (view.action === 'diagnose' && (diagnosis.catalogError || !diagnosis.models.length)) {
         taskRecoveryFeedback.set(id, {
           text: [
             diagnosis.failure?.message,
@@ -1296,12 +1352,7 @@ $('task-resume').onclick = safe(async () => {
       }
       if (action === 'reconcile' && !recoveryEvidenceDrafts.matches(id, diagnosis.failure.id))
         throw Error('失败记录已变化，请重新核对当前子任务的执行结果。');
-      const text = action === 'reconcile' ? $('task-recovery-evidence').value.trim() : undefined;
-      if (action === 'reconcile' && !text) {
-        taskRecoveryFeedback.set(id, { text: '请先填写已核对的结果和恢复位置。', at: Date.now() });
-        $('task-recovery-evidence').focus({ preventScroll: true });
-        return;
-      }
+      const text = target?.text ?? (action === 'reconcile' ? evidence.trim() : undefined);
       const signature = JSON.stringify([
         diagnosis.failure?.id,
         diagnosis.expectedStageId,
@@ -1328,7 +1379,7 @@ $('task-resume').onclick = safe(async () => {
     }
     await refresh();
   } catch (error) {
-    taskRecoveryFeedback.set(id, { text: error.message, at: Date.now() });
+    taskRecoveryFeedback.set(id, { text: error.message, error: true, at: Date.now() });
   } finally {
     taskRecoverySaving.delete(id);
     if (state) renderState();

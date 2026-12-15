@@ -386,6 +386,20 @@ export function createDashboard(manager: Manager, token: string, setup?: SetupSe
         return json(response, 200, { tasks: manager.taskCatalog() });
       if (path === '/api/task-nodes' && request.method === 'POST')
         return json(response, 201, await manager.createDashboardTask(await body(request)));
+      const renameMatch = /^\/api\/task-nodes\/((?:session|task):[0-9a-f-]{36})\/rename$/.exec(
+        path,
+      );
+      if (renameMatch && request.method === 'POST') {
+        const { title, expectedTitle } = z
+          .object({ title: z.string(), expectedTitle: z.string() })
+          .strict()
+          .parse(await body(request));
+        return json(
+          response,
+          200,
+          manager.renameDashboardTask(renameMatch[1]!, title, expectedTitle),
+        );
+      }
       const nodeChildMatch = /^\/api\/task-nodes\/((?:session|task):[0-9a-f-]{36})\/children$/.exec(
         path,
       );
@@ -460,6 +474,7 @@ export function createDashboard(manager: Manager, token: string, setup?: SetupSe
           interactions: manager.interactions(),
           sessionReportStates: manager.store.reports.statuses(),
           unifiedTaskModel: manager.store.taskModelUnified(),
+          taskRename: true,
           taskNodes: manager.taskCatalog(),
           continuity: manager.continuity.state(),
           agentCatalog: manager.agentCatalog(),

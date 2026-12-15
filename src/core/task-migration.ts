@@ -29,9 +29,12 @@ export function interactiveTask(
     key: `adopt-session:${session.id}`,
     originSession: true,
     executionMode: 'interactive',
-    title: /^【(?:tab-ai|GenesisBot) (?:话题交付摘要|话题阶段汇报)/.test(session.title ?? '')
-      ? '群主任务'
-      : (session.title ?? `${session.agent} 任务`),
+    ...(session.titleRevision ? { titleRevision: session.titleRevision } : {}),
+    title:
+      !session.titleRevision &&
+      /^【(?:tab-ai|GenesisBot) (?:话题交付摘要|话题阶段汇报)/.test(session.title ?? '')
+        ? '群主任务'
+        : (session.title ?? `${session.agent} 任务`),
     objective: session.topicObjective ?? firstTask ?? '',
     criteria: session.topicCriteria ?? '按用户目标完成并提供可核验成果',
     context: '',

@@ -23,6 +23,21 @@ const models = [
   { id: 'fast', label: 'Fast', efforts: [] },
 ];
 const settings = { model: 'analyst', effort: 'high' };
+test('workbench bounds the sidebar without sacrificing the conversation or losing a saved width', async () => {
+  const { sidebarSize } = await import('../src/web/public/workbench.js');
+  assert.deepEqual(sidebarSize(1440, 0), { min: 208, max: 520, width: 280 });
+  assert.equal(sidebarSize(1024, Number.NaN).width, 224);
+  assert.equal(sidebarSize(1440, 10).width, 208);
+  assert.equal(sidebarSize(1920, 800).width, 520);
+  const preference = 410;
+  for (const width of [761, 840, 980, 1440, 1920]) {
+    const size = sidebarSize(width, preference);
+    assert.ok(width - size.width >= 520);
+    assert.equal(size.width, Math.min(preference, size.max));
+  }
+  assert.equal(sidebarSize(1440, preference).width, preference);
+});
+
 test('workbench and draft catalogs share local authentication, no session created by preview', async () => {
   const f = fixture(),
     server = createDashboard(f.manager, 'token');

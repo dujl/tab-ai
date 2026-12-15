@@ -55,6 +55,7 @@ export interface TaskRecord {
   };
   key: string;
   title: string;
+  titleRevision?: number;
   objective: string;
   criteria: string;
   context: string;
