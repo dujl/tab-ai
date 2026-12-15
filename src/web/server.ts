@@ -14,6 +14,7 @@ import { errorMessage } from '../core/types.js';
 import { type SetupService } from '../setup/service.js';
 import { GUIDES } from '../setup/providers.js';
 import { agentSettingsSchema } from '../core/session-settings.js';
+import { recoveryInputSchema } from '../core/task-recovery.js';
 import { instructionsSchema } from '../core/session-instructions.js';
 import { searchTasks } from '../core/task-search.js';
 
@@ -416,11 +417,28 @@ export function createDashboard(manager: Manager, token: string, setup?: SetupSe
         return json(response, 200, { tasks: manager.tasks.snapshot() });
       if (path === '/api/tasks' && request.method === 'POST')
         return json(response, 201, await manager.createTask(await body(request)));
-      const taskMatch = /^\/api\/tasks\/([0-9a-f-]{36})\/(message|pause|resume|cancel)$/.exec(path);
+      const diagnosisMatch = /^\/api\/tasks\/([0-9a-f-]{36})\/diagnose$/.exec(path);
+      if (diagnosisMatch && request.method === 'GET') {
+        const task = manager.store.taskRecord(diagnosisMatch[1]!);
+        if (!task?.sessionId) return json(response, 404, { error: '任务会话不存在' });
+        return json(response, 200, await manager.tasks.diagnose(task.sessionId, task.id));
+      }
+      const taskMatch =
+        /^\/api\/tasks\/([0-9a-f-]{36})\/(message|pause|resume|cancel|recover)$/.exec(path);
       if (taskMatch && request.method === 'POST') {
         const task = manager.store.taskRecord(taskMatch[1]!);
         if (!task) return json(response, 404, { error: '任务不存在' });
         const operation = taskMatch[2];
+        if (operation === 'recover') {
+          if (!task.sessionId) throw Error('任务会话不存在');
+          return json(response, 200, {
+            recovery: await manager.tasks.recover(
+              task.sessionId,
+              task.id,
+              recoveryInputSchema.parse(await body(request)),
+            ),
+          });
+        }
         if (operation === 'message') {
           const data = z
             .object({ text: z.string().min(1).max(16000), key: z.string().min(1).max(200) })

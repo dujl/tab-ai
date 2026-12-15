@@ -117,6 +117,7 @@ export interface Session {
   traecliDeveloperInstructions?: string;
   traecliTaskTools?: 'dynamic' | 'mcp';
   taskToolsEnabled?: boolean;
+  taskToolsSchema?: string;
   imEntry?: { state: 'pending' | 'unknown'; detail: string };
   executionPolicy?: import('./execution-policy.js').ExecutionPolicy;
   pendingExecutionPolicy?: {
@@ -135,6 +136,9 @@ export interface Session {
   nativeApprovalState?: import('./approval-control.js').NativeApprovalState;
   settings?: AgentSettings;
   settingsRevision?: number;
+  modelFallback?: { from: string; model: string; at: number };
+  executionConfig?: AgentExecutionConfig;
+  stopped?: boolean;
   status: 'idle' | 'running' | 'waiting' | 'interrupted' | 'error' | 'detached' | 'closed';
   operation?: 'compact';
   tokenUsage?: NativeUsageSnapshot;
@@ -210,6 +214,7 @@ export interface ToolRunView {
   summaryOnly?: boolean;
 }
 export interface AgentHooks {
+  executionConfig?(value: AgentExecutionConfig): void;
   // The input is about to be sent. This is not evidence of native acceptance.
   input?(value: {
     text: string;
@@ -285,6 +290,7 @@ export interface AgentAdapter {
     signal: AbortSignal,
   ): Promise<import('./execution-policy.js').ExecutionCapabilities>;
   models?(session: Session, signal: AbortSignal): Promise<AgentModel[]>;
+  executionConfig?(session: Session, signal: AbortSignal): Promise<AgentExecutionConfig>;
   steer?(session: Session, text: string, signal: AbortSignal): Promise<boolean>;
   compact?(session: Session, signal: AbortSignal): Promise<CompactionResult>;
   loops?(session: Session, signal: AbortSignal): Promise<NativeLoop[]>;
@@ -344,6 +350,13 @@ export interface AgentModel {
   label: string;
   efforts: { id: string; label: string }[];
   defaultEffort?: string;
+  isDefault?: boolean;
+}
+export interface AgentExecutionConfig {
+  model?: string;
+  provider?: string;
+  source?: string;
+  version?: string;
 }
 export interface SettingsView {
   state: 'unloaded' | 'loading' | 'ready' | 'error';

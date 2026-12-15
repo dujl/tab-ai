@@ -1,3 +1,4 @@
+import { taskFailure } from './task-failure.js';
 import { ApprovalStore } from './approval-store.js';
 import { ReportStore } from './report-store.js';
 import { AgentStageStore } from './agent-stages.js';
@@ -401,9 +402,23 @@ export class Store {
   private recoverTaskJobs(): void {
     for (const job of this.taskJobs('running')) {
       job.state = 'interrupted';
+      job.outcome = 'interrupted';
       this.saveTaskJob(job);
       const task = this.taskRecord(job.taskId);
       if (task && !['completed', 'review', 'cancelled'].includes(task.state)) {
+        const recovery = task.recoveries?.find((r) => r.id === job.recoveryId);
+        if (recovery) {
+          recovery.state = 'failed';
+          recovery.message = '服务重启，恢复轮次结果未确认；请先核对已有产物。';
+        }
+        const session = task.sessionId && this.get(task.sessionId);
+        if (session)
+          task.failure = taskFailure(
+            session,
+            new Error('服务重启，上一执行轮次的操作结果未知；请先核对已有产物和回执。'),
+            true,
+            task.failure,
+          );
         task.state = 'blocked';
         task.error =
           '服务重启，上轮可能已执行部分操作；未自动重跑。请使用 /tab task-resume 明确继续。';
