@@ -3672,3 +3672,75 @@ main {
   color: var(--muted);
   margin-left: auto;
 }
+
+#message-queue {
+  flex: none;
+  margin: 6px 0;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 9px 12px;
+  font-size: 12px;
+}
+#message-queue .queue-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+#message-queue ol {
+  padding: 0;
+  margin: 4px 0 0;
+  max-height: min(22vh, 180px);
+  overflow: auto;
+}
+#message-queue li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 0;
+  min-width: 0;
+}
+#message-queue li + li {
+  border-top: 1px solid var(--line);
+}
+#message-queue .queue-head span,
+#message-queue time {
+  color: var(--muted);
+}
+#message-queue .queue-text {
+  flex: 1;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 5em;
+  overflow: auto;
+}
+#message-queue button {
+  font-size: 12px;
+  color: var(--accent);
+  padding: 4px 8px;
+  white-space: nowrap;
+}
+
+#turn-warning {
+  flex: none;
+  margin: 5px 0;
+  border: 1px solid var(--caution-line);
+  border-radius: 10px;
+  padding: 8px 12px;
+  background: var(--caution-soft);
+  color: var(--caution);
+  font-size: 13px;
+  line-height: 1.5;
+}
+#turn-warning div {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+}
+#turn-warning button {
+  font-size: 12px;
+  padding: 5px 9px;
+}

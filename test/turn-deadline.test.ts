@@ -87,3 +87,94 @@ for (const stop of ['abort', 'close', 'already-aborted'] as const) {
     assert.equal(expired, 0);
   });
 }
+
+test('silent tool gets a warning after a minute and an earlier cutoff even with identical telemetry', (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 });
+  const errors: TurnTimeoutError[] = [];
+  let warnings = 0;
+  const deadline = new TurnDeadline(
+    new AbortController().signal,
+    1800000,
+    3600000,
+    (e) => errors.push(e),
+    { warn: () => warnings++ },
+  );
+  const tool = { id: 'x', name: 'private text', status: 'running' as const };
+  deadline.processAlive = () => true;
+  deadline.tool(tool);
+  deadline.usage({ source: 'agy', contextTokens: 22 });
+  t.mock.timers.tick(59000);
+  deadline.usage({ source: 'agy', contextTokens: 22, sampleId: '2' });
+  deadline.tool({ ...tool, durationMs: 59000 });
+  assert.equal(warnings, 0);
+  t.mock.timers.tick(1000);
+  const warning = deadline.alert!;
+  assert.equal(warning.processAlive, true);
+  assert.equal(warning.lastActivityAt, 1000);
+  assert.match(warning.evidence, /用量更新.*1 个工具/);
+  assert.doesNotMatch(warning.evidence, /private/);
+  assert.equal(warning.deadlineAt, 301000);
+  assert.equal(warning.extendUntil, 1801000);
+  t.mock.timers.tick(239999);
+  assert.equal(warnings, 1);
+  assert.equal(errors.length, 0);
+  t.mock.timers.tick(1);
+  assert.equal(errors[0]?.limitMs, 300000);
+  assert.equal(deadline.alert, undefined);
+  assert.equal(deadline.extend(warning.id), false);
+});
+
+test('manual waiting only extends this silence and never exceeds the hard total deadline', (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 });
+  const errors: TurnTimeoutError[] = [];
+  const deadline = new TurnDeadline(
+    new AbortController().signal,
+    1800000,
+    600000,
+    (e) => errors.push(e),
+    { warn: () => {} },
+  );
+  t.mock.timers.tick(60000);
+  const warning = deadline.alert!;
+  assert.equal(deadline.extend('other'), false);
+  assert.equal(deadline.extend(warning.id), true);
+  assert.equal(deadline.extend(warning.id), false);
+  assert.equal(deadline.alert?.deadlineAt, 601000);
+  t.mock.timers.tick(300000);
+  assert.equal(errors.length, 0);
+  t.mock.timers.tick(240000);
+  assert.equal(errors[0]?.kind, 'total');
+  assert.equal(errors[0]?.lastActivityAt, 1000);
+});
+
+test('new output clears silence, invalidates old actions and human waits do not trigger alerts', (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 });
+  const warnings: string[] = [];
+  const deadline = new TurnDeadline(
+    new AbortController().signal,
+    1800000,
+    3600000,
+    () => assert.fail(),
+    { warn: (w) => warnings.push(w.id) },
+  );
+  const tool = { id: 'x', name: 'test', status: 'running' as const };
+  deadline.tool(tool);
+  t.mock.timers.tick(60000);
+  assert.equal(deadline.extend(warnings[0]!), true);
+  deadline.tool({ ...tool, output: 'progress' });
+  assert.equal(deadline.alert, undefined);
+  t.mock.timers.tick(60000);
+  assert.equal(warnings.length, 2);
+  assert.equal(deadline.extend(warnings[0]!), false);
+  assert.equal(deadline.alert?.extended, false);
+  const resume = deadline.waitForInput();
+  t.mock.timers.tick(600000);
+  assert.equal(deadline.alert, undefined);
+  assert.equal(warnings.length, 2);
+  resume();
+  t.mock.timers.tick(60000);
+  assert.equal(warnings.length, 3);
+  deadline.close();
+  t.mock.timers.tick(600000);
+  assert.equal(warnings.length, 3);
+});

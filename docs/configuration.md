@@ -55,6 +55,7 @@ tab-ai -c /path/to/config.json serve
   "maxConcurrentRuns": 4,
   "turnTimeoutMs": 14400000,
   "turnIdleTimeoutMs": 1800000,
+  "turnUnconfirmedTimeoutMs": 300000,
   "interactionTimeoutMs": 600000,
   "agents": {
     "codex": { "command": "codex" },
@@ -81,9 +82,11 @@ tab-ai -c /path/to/config.json serve
 | `handoffInlineLimit`                    | 子任务摘要直接显示的字数上限，默认 50；1～1000，按 Unicode 字符计数；超过时显示精简摘要与交接文档入口                           |
 | `maxConcurrentRuns`                     | 1～32；普通会话和任务调度共用并发容量，默认 4                                                                                   |
 | `turnTimeoutMs`                         | 单轮总时长上限，默认 4 小时；有活动也不会延长，包含工具执行和等待用户输入                                                       |
-| `turnIdleTimeoutMs`                     | 单轮连续无原生活动的上限，默认 30 分钟；工具、回复、进度、用量及输出片段刷新计时；同步等待用户输入时暂停                        |
+| `turnIdleTimeoutMs`                     | 连续无原生进展时允许手动延长到的上限，默认从最后一次活动算起 30 分钟                                                            |
+| `turnUnconfirmedTimeoutMs`              | 没有新进展且未主动延长等待时的中断阈值，默认 5 分钟，受无活动上限及总时长限制                                                   |
 | `agents.agy.inputAcceptanceTimeoutMs`   | AGY 首次受理等待上限，默认 90000 毫秒；范围 1000–1800000。没有本轮处理证据时报告未确认，不自动重试                              |
-| `agents.traecli.defaultExecutionPolicy` | 新建 TRAE CLI 会话默认使用免审批和工作区沙箱；设为 `null` 保留按需确认。见[执行策略](execution-policy.md)                       |
+| `agents.traecli.defaultExecutionPolicy` | 新建 TRAE CLI 会话默认风险分级，使用原生工作区写入沙箱。设为 `null` 保留按需人工确认。见[执行策略](execution-policy.md)         |
+| `agents.codex.defaultExecutionPolicy`   | 新建 Codex 会话默认风险分级，沿用原生沙箱。设为 `null` 保留按需人工确认。只影响新会话                                           |
 | `agents.pi.runAs`                       | 可选。Linux 上将 Pi 切换到指定的低权限 UID/GID，沿用该账号的 Pi 登录和文件权限。参见 [Pi 运行配置](pi.md#使用低权限账号运行-pi) |
 | `interactionTimeoutMs`                  | 原生问题/审批等待时间，默认 10 分钟；超时不自动批准                                                                             |
 | `agents.*.command`                      | 原生可执行文件路径；Claude 未指定时可使用 SDK 自带运行时                                                                        |
@@ -92,13 +95,28 @@ tab-ai -c /path/to/config.json serve
 
 ### 执行超时
 
-普通执行轮同时受总时长和无活动两个上限约束，先达到哪一个就中断该轮。查看网页、刷新状态或更新聊天卡片不会延长无活动计时；原生输出片段只刷新计时，不额外保存思考内容。原生工具长时间没有输出时仍可能触发无活动超时，应按任务需要配置 `turnIdleTimeoutMs`，框架不能仅凭工具尚未结束就判断它仍有进展。
+默认连续 1 分钟无新进展，工作台和对应聊天将提示「进展未确认」。默认连续 5 分钟无新进展自动中断等待。静默上限不足 3 分钟时提前至该窗口的三分之一提醒，不满 3 秒时直接使用超时。已知工具会长时间静默时，可在工作台选择延长这一次等待。延长后仍受 `turnIdleTimeoutMs` 和单轮总时长限制。若希望始终等待到无活动上限，可将 `turnUnconfirmedTimeoutMs` 设为与该上限相同的值。
+
+回复、输出片段、工具状态或输出变化、计划及用量变化等原生事件会重置静默窗口。网页刷新、进程存活、相同的用量或工具状态不会延期。原生输出片段不会额外保存思考内容。进程仍在或工具尚未返回结果，都无法证明远端操作在推进。
 
 同步等待审批或问题答复时，暂停无活动计时，改由 `interactionTimeoutMs` 控制等待；答复后重新给予完整的无活动窗口。总时长上限不暂停。AGY 首次受理等待还受 `agents.agy.inputAcceptanceTimeoutMs` 控制。原生压缩继续使用 `turnTimeoutMs` 作为固定最长等待时间，不使用普通执行轮的无活动判断。
 
-已有配置中显式设置的 `turnTimeoutMs` 原值继续生效。例如写有 `1800000` 时，仍会在单轮总计 30 分钟后中断；长任务可将它改为 `14400000`（4 小时），同时保留 `turnIdleTimeoutMs: 1800000`（30 分钟）。两个字段均以毫秒为单位，最小 1000；修改配置后在适当的空闲时机重启服务生效。
+已有配置中显式设置的 `turnTimeoutMs` 原值继续生效。例如写有 `1800000` 时，仍会在单轮总计 30 分钟后中断；长任务可将它改为 `14400000`（4 小时），同时保留 `turnIdleTimeoutMs: 1800000`（30 分钟）。上述超时字段均以毫秒为单位，最小 1000；修改配置后在适当的空闲时机重启服务生效。
 
 超时会保留已保存的对话、原生 ID 和成果，工具及执行轮标记为中断，并在 `turn_timeout` 事件记录执行轮 ID、类型（`idle` / `total`）、阈值、已运行时间及最后活动时间。用户收到具体原因；未确认的工具结果需先核对，不自动重跑原请求。详情恢复见[故障排查](troubleshooting.md#执行超时)。
+
+### 审批提醒和授权试点
+
+`approvalBatchMs` 控制普通审批通知的合并窗口，默认 2000 毫秒，设为 0 关闭。省略 `approvalReuse` 时，符合条件的请求提供本轮授权选项，仍需用户明确选择。配置该对象后，`percent` 默认 0，只有符合 Agent、类别和会话比例的请求才展示和匹配本轮授权，其余符合条件的请求仅记录候选。以下示例向约 5% 的 Codex 会话开放普通读取授权选项，其他候选仅做观察。
+
+```json
+{
+  "approvalBatchMs": 2000,
+  "approvalReuse": { "agents": ["codex"], "categories": ["workspace-read"], "percent": 5 }
+}
+```
+
+比例为 0 到 100 的整数，按会话 ID 稳定分组。类别支持 `workspace-read`、`workspace-edit`、`project-test`。未指定 Agent 或类别时不限制相应维度。该开关只管本轮授权，分级规则及原生策略独立生效。隔离测试需另行配置 `isolatedTests`，详见[本会话审批](session-approvals.md)。
 
 ## 4. 模型与登录
 
