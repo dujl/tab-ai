@@ -161,7 +161,10 @@ export function assessApproval(session: Session, evidence?: ApprovalEvidence): A
       Object.keys(data).some((k) =>
         /^(?:Replacement|Contents|NewContent|content|new_string|diff|patch)$/i.test(k),
       )) &&
-    !Object.keys(data).some((k) => /command|script|exec/i.test(k))
+    // Human-readable description metadata contains "script", but is not executable input.
+    !Object.keys(data).some(
+      (k) => k.toLowerCase() !== 'description' && /command|script|exec/i.test(k),
+    )
   )
     return result(
       'medium',
