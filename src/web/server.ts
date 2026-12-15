@@ -31,6 +31,8 @@ const publicFiles = new Map([
   ['/style.css', 'style.css'],
   ['/theme.js', 'theme.js'],
   ['/app.js', 'app.js'],
+  ['/approval-policy-save.js', 'approval-policy-save.js'],
+  ['/transcript-scroll.js', 'transcript-scroll.js'],
   ['/setup.js', 'setup.js'],
   ['/dashboard.js', 'dashboard.js'],
   ['/task-structure.js', 'task-structure.js'],

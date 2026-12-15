@@ -6,8 +6,12 @@ import {
   createAgentPlans,
   createTokenUsage,
   showReportDocument,
+  showToolDetail,
 } from '/dashboard.js';
 import { showAgentRelay } from '/agent-relay.js';
+import { createApprovalPolicySaver, updateApprovalPolicyNotice } from '/approval-policy-save.js';
+import { preserveConversationScroll } from '/transcript-scroll.js';
+import { taskRecoveryState, taskEventText } from '/workbench.js';
 const $ = (id) => document.getElementById(id);
 const daily = location.pathname === '/work';
 $('connection-host').textContent = location.host;
@@ -85,6 +89,9 @@ $('transcript-stage').onchange = () => {
 const drafts = new Map(),
   sending = new Set();
 const unconfirmedInputs = new Map();
+const approvalPolicyFeedback = new Map();
+const taskRecoverySaving = new Set(),
+  taskRecoveryFeedback = new Map();
 let shownError, pollingError;
 
 function node(tag, className, text) {
@@ -174,6 +181,7 @@ function select(id, taskId, options) {
 }
 function renderState() {
   const session = state.sessions.find((s) => s.id === selected);
+  renderApprovalPolicyFeedback(session);
   $('empty').hidden = !!session;
   $('workspace').hidden = !session;
   if (!session) return;
@@ -204,6 +212,13 @@ function renderState() {
   $('instructions-text').textContent = session.instructions || '未设置，沿用原生指令。';
   const task = (state.tasks || []).find((t) => t.sessionId === session.id),
     busy = !!session.operation || ['running', 'waiting'].includes(session.status);
+  const recovery = taskRecoveryState(session, task);
+  $('task-recovery').hidden = !recovery.needed;
+  $('task-recovery-text').textContent = recovery.text;
+  $('task-resume').disabled = !recovery.canResume || taskRecoverySaving.has(session.id);
+  const recoveryFeedback = taskRecoveryFeedback.get(session.id);
+  $('task-recovery-status').hidden = !recoveryFeedback;
+  $('task-recovery-status').textContent = recoveryFeedback?.text || '';
   $('initial-task').hidden = !session.pendingInitialTask || session.status === 'closed';
   $('initial-task-text').textContent = session.pendingInitialTask || '';
   $('begin-session').disabled = busy || session.status !== 'idle';
@@ -230,19 +245,24 @@ function renderState() {
     sending.has(session.id) ||
     (!task && busy) ||
     ['detached', 'closed'].includes(session.status) ||
-    task?.state === 'cancelled';
+    task?.state === 'cancelled' ||
+    recovery.needed;
   $('compose-hint').textContent =
     task?.state === 'cancelled'
       ? '任务已取消 · 历史记录保留'
-      : session.status === 'closed'
-        ? '会话已关闭 · 点击“打开 / 恢复”后继续'
-        : busy
-          ? task
-            ? '运行中 · 补充将排队'
-            : '运行中 · 等待完成或停止后继续'
-          : session.route.platform === 'local'
-            ? '原文发送 · 不附加管理提示词'
-            : `原文发送 · 结果将回传${platformNames[session.route.platform]}会话`;
+      : recovery.needed
+        ? '上轮未完成 · 请先点击“继续任务”'
+        : session.status === 'closed'
+          ? '会话已关闭 · 点击“打开 / 恢复”后继续'
+          : busy
+            ? task
+              ? '运行中 · 补充将排队'
+              : '运行中 · 等待完成或停止后继续'
+            : session.status === 'interrupted'
+              ? '上轮已中断 · 输入新的要求可继续同一会话'
+              : session.route.platform === 'local'
+                ? '原文发送 · 不附加管理提示词'
+                : `原文发送 · 结果将回传${platformNames[session.route.platform]}会话`;
 }
 function transcriptMessage(kind, author, event, text) {
   const message = node('article', 'message ' + kind),
@@ -250,6 +270,7 @@ function transcriptMessage(kind, author, event, text) {
     meta = node('div', 'meta'),
     at = new Date(event.at),
     timestamp = node('time', '', at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
+  message.dataset.scrollKey = String(event.id);
   timestamp.dateTime = at.toISOString();
   timestamp.title = at.toLocaleString();
   meta.append(node('span', 'role', author), timestamp);
@@ -268,12 +289,12 @@ function toolPreview(tool) {
   }
   return preview.replace(/\s+/g, ' ').trim() + (input.length > 320 ? '…' : '');
 }
-function renderEvents(events) {
+function renderEvents(events, { prepend = false } = {}) {
   const signature = JSON.stringify(events);
   if (signature === eventSignature) return;
   eventSignature = signature;
   const container = $('messages');
-  const nearBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 90;
+  const restoreScroll = preserveConversationScroll(container, { prepend });
   const expanded = new Set(
     [...container.querySelectorAll('details[open]')].map((e) => e.dataset.key),
   );
@@ -366,6 +387,7 @@ function renderEvents(events) {
         };
         const group = node('details', 'tool-run');
         group.dataset.key = event.id;
+        group.dataset.scrollKey = 'tools:' + event.id;
         group.open = expanded.has(event.id);
         const tools = [...event.tools.values()];
         const heading = node('summary', 'tool-heading', '工具调用 · ' + tools.length + ' 次');
@@ -384,8 +406,26 @@ function renderEvents(events) {
           const row = node('summary', 'tool-row');
           const status = node('span', 'tool-status', names[tool.status] || tool.status);
           status.dataset.status = tool.status;
-          const name = node('span', 'tool-name', tool.name);
+          const name = node('button', 'tool-name tool-detail-open', tool.name);
+          name.type = 'button';
           name.title = tool.name;
+          name.setAttribute('aria-label', '查看完整工具详情：' + tool.name);
+          const caller = selected,
+            key = item.dataset.key;
+          name.dataset.toolDetailKey = key + ':name';
+          const openDetail = (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            const focusKey = event.currentTarget.dataset.toolDetailKey;
+            showToolDetail(tool, {
+              isCurrent: () => selected === caller,
+              returnFocus: () =>
+                [...$('messages').querySelectorAll('[data-tool-detail-key]')].find(
+                  (element) => element.dataset.toolDetailKey === focusKey,
+                ),
+            });
+          };
+          name.onclick = openDetail;
           row.append(status, name);
           if (tool.input) row.append(node('span', 'tool-preview', toolPreview(tool)));
           if (tool.durationMs !== undefined) {
@@ -396,6 +436,11 @@ function renderEvents(events) {
             row.append(node('span', 'tool-duration', duration));
           }
           const detail = node('div', 'tool-detail');
+          const expand = node('button', 'tool-detail-read', '展开阅读');
+          expand.type = 'button';
+          expand.dataset.toolDetailKey = key + ':detail';
+          expand.onclick = openDetail;
+          detail.append(expand);
           if (tool.name?.length > 6 || (!tool.input && !tool.output && tool.exitCode === undefined))
             detail.append(node('div', '', tool.name));
           if (tool.input)
@@ -507,7 +552,7 @@ function renderEvents(events) {
           error: '执行异常',
           delivery_error: '投递异常',
         }[event.type] || '系统';
-      return transcriptMessage(event.type, author, event, event.text);
+      return transcriptMessage(event.type, author, event, taskEventText(event));
     }),
   );
   const coverage = node(
@@ -529,7 +574,10 @@ function renderEvents(events) {
       for (const e of page.events) transcriptRows.set(e.id, e);
       transcriptCursor = page.nextBefore;
       eventSignature = '';
-      renderEvents([...transcriptRows.values()].sort((a, b) => a.id - b.id));
+      renderEvents(
+        [...transcriptRows.values()].sort((a, b) => a.id - b.id),
+        { prepend: true },
+      );
     });
     container.prepend(more);
   }
@@ -537,7 +585,7 @@ function renderEvents(events) {
     container.append(
       node('p', 'empty-messages', '会话已就绪。发送第一条消息，让 Agent 开始工作。'),
     );
-  if (nearBottom) container.scrollTop = container.scrollHeight;
+  restoreScroll();
 }
 function renderInteractions() {
   const currentTask = (state.tasks || []).find((t) => t.sessionId === selected);
@@ -552,6 +600,7 @@ function renderInteractions() {
     ),
     signature = JSON.stringify(pending);
   if (signature === interactionSignature) return;
+  const restoreScroll = preserveConversationScroll($('messages'));
   interactionSignature = signature;
   $('interactions').replaceChildren(
     ...pending.map((request) => {
@@ -726,8 +775,32 @@ function renderInteractions() {
       return card;
     }),
   );
+  restoreScroll();
 }
-let approvalPolicyTarget, approvalPolicyData;
+let approvalPolicyTarget,
+  approvalPolicyData,
+  approvalPolicyContext = 0;
+function renderApprovalPolicyFeedback(session) {
+  const panel = $('approval-policy-feedback');
+  if (!session) {
+    panel.hidden = true;
+    return;
+  }
+  let notice = approvalPolicyFeedback.get(session.id);
+  if (!approvalPolicyFeedback.has(session.id) && session.pendingExecutionPolicy)
+    notice = {
+      text: '审批策略已保存并排队，下一轮生效；当前轮保持不变。',
+      requestId: session.pendingExecutionPolicy.id,
+      tone: 'info',
+    };
+  if (notice) {
+    notice = updateApprovalPolicyNotice(notice, session);
+    approvalPolicyFeedback.set(session.id, notice);
+    $('approval-policy-feedback-text').textContent = notice.text;
+    panel.className = `policy-feedback ${notice.tone}`;
+  }
+  panel.hidden = !notice;
+}
 function showApprovalPolicyDescription() {
   const preset = $('execution-preset').value;
   $('approval-advanced').hidden = preset !== 'legacy';
@@ -811,10 +884,12 @@ $('approval-framework-mode').onchange = () => {
 };
 $('approval-native-source').onchange = showApprovalPolicyDescription;
 const openApprovalPolicy = safe(async () => {
+  const context = ++approvalPolicyContext;
   approvalPolicyTarget = selected;
   const target = approvalPolicyTarget;
-  approvalPolicyData = await api(`/sessions/${target}/approval-policy`);
-  if (target !== selected) return;
+  const data = await api(`/sessions/${target}/approval-policy`);
+  if (target !== selected || context !== approvalPolicyContext) return;
+  approvalPolicyData = data;
   $('approval-policy-target').textContent =
     `目标：${state.sessions.find((s) => s.id === target)?.title || target}`;
   $('approval-framework-mode').replaceChildren(
@@ -824,6 +899,11 @@ const openApprovalPolicy = safe(async () => {
   $('approval-native-source').value = approvalPolicyData.nativeSource;
   renderApprovalPolicyData();
   $('approval-policy-error').textContent = '';
+  $('approval-policy-dialog')
+    .querySelectorAll('button, input, select, textarea')
+    .forEach((control) => {
+      control.disabled = false;
+    });
   $('approval-policy-dialog').showModal();
 });
 $('approval-native-load').onclick = safe(async () => {
@@ -844,55 +924,48 @@ $('approval-native-load').onclick = safe(async () => {
 $('approval-policy-open').onclick = openApprovalPolicy;
 $('approval-policy-quick').onclick = openApprovalPolicy;
 $('approval-policy-cancel').onclick = () => $('approval-policy-dialog').close();
+$('approval-policy-feedback-open').onclick = openApprovalPolicy;
+$('approval-policy-feedback-close').onclick = () => {
+  approvalPolicyFeedback.set(selected, null);
+  renderApprovalPolicyFeedback(state.sessions.find((s) => s.id === selected));
+};
 async function saveApprovalPolicy(revoke = false) {
   const target = approvalPolicyTarget,
     data = approvalPolicyData;
   if (!target || !data) return;
-  const buttons = [...$('approval-policy-dialog').querySelectorAll('button')];
-  buttons.forEach((b) => (b.disabled = true));
-  try {
-    if (!revoke && $('execution-preset').value !== 'legacy') {
-      const saved = await api(`/sessions/${target}/approval-policy`, {
-        executionPolicy: {
-          version: 1,
-          preset: $('execution-preset').value,
-          boundary: $('execution-boundary').value,
-        },
-        revision: data.revision,
-      });
-      if (target !== approvalPolicyTarget) return;
-      if (saved.pendingExecutionPolicy) {
-        approvalPolicyData = saved;
-        $('approval-policy-error').textContent = '';
-        renderApprovalPolicyData();
-        return;
-      }
-      $('approval-policy-dialog').close();
-      await refresh();
-      return;
-    }
-    const frameworkMode = $('approval-framework-mode').value;
-    const mode =
-      frameworkMode === 'native'
-        ? $('approval-native-source').value === 'inherit'
-          ? 'native'
-          : $('approval-policy-mode').value
-        : data.manualNativeMode;
-    if (!revoke && !mode)
-      throw Error('请先读取并选择当前 Agent 支持的原生策略，或使用沿用原生配置。');
-    await api(`/sessions/${target}/approval-policy`, {
-      mode: revoke ? data.mode : mode,
-      frameworkMode: revoke ? undefined : frameworkMode,
-      revision: data.revision,
-      revoke,
-    });
-    $('approval-policy-dialog').close();
-    await refresh();
-  } catch (error) {
-    $('approval-policy-error').textContent = error.message;
-  } finally {
-    buttons.forEach((b) => (b.disabled = false));
-  }
+  const controls = [
+    ...$('approval-policy-dialog').querySelectorAll('button, input, select, textarea'),
+  ];
+  const disabled = controls.map((control) => control.disabled);
+  return createApprovalPolicySaver({
+    api,
+    refresh,
+    view: {
+      isCurrent: (id, context) => id === approvalPolicyTarget && context === approvalPolicyContext,
+      setBusy: (busy) =>
+        controls.forEach((control, i) => {
+          control.disabled = busy || disabled[i];
+        }),
+      close: () => $('approval-policy-dialog').close(),
+      showError: (text) => {
+        $('approval-policy-error').textContent = text;
+      },
+      showFeedback: (id, notice) => {
+        approvalPolicyFeedback.set(id, notice);
+        renderApprovalPolicyFeedback(state.sessions.find((s) => s.id === selected));
+      },
+    },
+  })({
+    target,
+    data,
+    context: approvalPolicyContext,
+    revoke,
+    preset: $('execution-preset').value,
+    boundary: $('execution-boundary').value,
+    frameworkMode: $('approval-framework-mode').value,
+    nativeSource: $('approval-native-source').value,
+    nativeMode: $('approval-policy-mode').value,
+  });
 }
 $('approval-policy-form').onsubmit = (e) => {
   e.preventDefault();
@@ -935,15 +1008,25 @@ async function refresh() {
     state = await api('/state');
     syncConnection(state.channels);
     setSelected(consoleUI.sync(state));
-    renderState();
-    renderInteractions();
-    consoleUI.render(state);
+    const restoreScroll = preserveConversationScroll($('messages'));
+    try {
+      renderState();
+      renderInteractions();
+      consoleUI.render(state);
+    } finally {
+      restoreScroll();
+    }
     await refreshQueuedApprovalPolicy();
     tokenUsageUI.refresh($('token-usage-panel').hidden ? undefined : selected);
     if (!$('agent-plans-panel').hidden) agentPlansUI.refresh(selected);
     else agentPlansUI.hide();
     const recordsVisible = !$('records-panel').hidden;
-    $(recordsVisible ? 'records-pending' : 'conversation-interactions').append($('interactions'));
+    const parent = $(recordsVisible ? 'records-pending' : 'conversation-interactions');
+    if ($('interactions').parentElement !== parent) {
+      const restoreScroll = preserveConversationScroll($('messages'));
+      parent.append($('interactions'));
+      restoreScroll();
+    }
     if (recordsVisible && state.executionRecords) executionRecordsUI.refresh(selected);
     else {
       executionRecordsUI.hide();
@@ -1016,6 +1099,16 @@ $('auth-form').onsubmit = (event) => {
 $('composer').onsubmit = (event) => {
   event.preventDefault();
   if ($('composer').dataset.configLocked === 'true') return;
+  const task = state?.tasks.find((t) => t.sessionId === selected);
+  if (
+    taskRecoveryState(
+      state?.sessions.find((s) => s.id === selected),
+      task,
+    ).needed
+  ) {
+    $('task-resume').focus({ preventScroll: true });
+    return;
+  }
   void safe(async () => {
     const id = selected,
       text = $('prompt').value;
@@ -1047,6 +1140,28 @@ $('composer').onsubmit = (event) => {
 $('stop').onclick = safe(async () => {
   await api(`/sessions/${selected}/stop`, {});
   await refresh();
+});
+$('task-resume').onclick = safe(async () => {
+  const id = selected,
+    task = state.tasks.find((t) => t.sessionId === id),
+    session = state.sessions.find((s) => s.id === id);
+  if (!taskRecoveryState(session, task).canResume || taskRecoverySaving.has(id)) return;
+  taskRecoverySaving.add(id);
+  renderState();
+  try {
+    await api(`/tasks/${task.id}/resume`, {});
+    const notice = { text: '继续请求已登记，将在同一会话核对已有状态并处理未执行补充。' };
+    taskRecoveryFeedback.set(id, notice);
+    setTimeout(() => {
+      if (taskRecoveryFeedback.get(id) !== notice) return;
+      taskRecoveryFeedback.delete(id);
+      if (selected === id) $('task-recovery-status').hidden = true;
+    }, 10000);
+    await refresh();
+  } finally {
+    taskRecoverySaving.delete(id);
+    if (state) renderState();
+  }
 });
 $('begin-session').onclick = safe(async () => {
   const id = selected;

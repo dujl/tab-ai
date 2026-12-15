@@ -2,6 +2,147 @@ import { byProgress, compareCreated } from './work-navigation.js';
 import { appendMatch, compareMatches, createHistorySearch } from './history-search.js';
 import { createWorkbench } from './workbench.js';
 import { showAgentRelay } from './agent-relay.js';
+import { preserveConversationScroll } from './transcript-scroll.js';
+
+export function rawToolText(value) {
+  if (value === undefined) return '';
+  if (typeof value === 'string') return value;
+  return JSON.stringify(value, null, 2) ?? String(value);
+}
+function jsonToolText(value) {
+  const raw = rawToolText(value);
+  try {
+    return JSON.stringify(JSON.parse(raw), null, 2);
+  } catch {
+    return raw;
+  }
+}
+export function readableToolOutput(value) {
+  const raw = rawToolText(value);
+  try {
+    const parsed = JSON.parse(raw);
+    const blocks = Array.isArray(parsed) ? parsed : parsed?.content;
+    const textOnly =
+      Array.isArray(blocks) &&
+      blocks.length &&
+      blocks.every(
+        (block) =>
+          block?.type === 'text' &&
+          typeof block.text === 'string' &&
+          Object.keys(block).every((key) => ['type', 'text'].includes(key)),
+      );
+    const plainEnvelope =
+      Array.isArray(parsed) ||
+      Object.keys(parsed || {}).every((key) => ['content', 'isError'].includes(key));
+    if (textOnly && plainEnvelope)
+      return (
+        (parsed.isError ? '工具返回错误。\n\n' : '') +
+        blocks.map((block) => jsonToolText(block.text)).join('\n\n')
+      );
+    return JSON.stringify(parsed, null, 2);
+  } catch {
+    return raw;
+  }
+}
+let toolDialogSequence = 0;
+export function showToolDetail(tool, { isCurrent = () => true, returnFocus } = {}) {
+  const make = (tag, cls, text) => {
+    const element = document.createElement(tag);
+    if (cls) element.className = cls;
+    if (text !== undefined) element.textContent = text;
+    return element;
+  };
+  const restore = preserveConversationScroll(document.getElementById('messages'));
+  const dialog = make('dialog', 'tool-output-dialog'),
+    header = make('div', 'tool-output-header'),
+    heading = make('div');
+  const title = make('h2', '', tool.name || '工具调用详情');
+  title.id = 'tool-output-title-' + ++toolDialogSequence;
+  dialog.setAttribute('aria-labelledby', title.id);
+  const statuses = {
+    completed: '调用已结束',
+    running: '调用进行中',
+    waiting: '等待确认',
+    failed: '调用失败',
+    interrupted: '调用已中断',
+    blocked: '未执行',
+    unknown: '结果未确认',
+  };
+  const facts = [
+    statuses[tool.status] || tool.status,
+    tool.durationMs === undefined
+      ? ''
+      : tool.durationMs < 1000
+        ? Math.round(tool.durationMs) + ' ms'
+        : (tool.durationMs / 1000).toFixed(1) + ' 秒',
+    tool.exitCode === undefined ? '' : '退出码 ' + tool.exitCode,
+  ].filter(Boolean);
+  heading.append(title, make('p', 'footnote', facts.join(' · ')));
+  const close = make('button', '', '关闭');
+  close.type = 'button';
+  close.onclick = () => dialog.close();
+  header.append(heading, close);
+  const actions = make('div', 'tool-output-actions'),
+    toggle = make('button', '', '查看原始输出'),
+    copy = make('button', '', '复制当前内容');
+  toggle.type = copy.type = 'button';
+  actions.append(toggle, copy);
+  const body = make('div', 'tool-output-body'),
+    input = make('details', 'tool-output-input');
+  input.append(
+    make('summary', '', '调用内容'),
+    make('pre', '', jsonToolText(tool.input) || '未记录输入'),
+  );
+  const section = make('section', 'tool-output-section'),
+    output = make('pre', 'tool-output-content'),
+    note = make('p', 'tool-output-note');
+  note.setAttribute('role', 'status');
+  const raw = rawToolText(tool.output),
+    formatted = readableToolOutput(tool.output);
+  let original = false;
+  output.textContent = raw ? formatted : '尚未记录执行结果。工具返回后可重新打开查看。';
+  input.open = !raw;
+  copy.disabled = !raw;
+  toggle.disabled = !raw || raw === formatted;
+  toggle.onclick = () => {
+    original = !original;
+    output.textContent = original ? raw : formatted;
+    output.scrollTop = 0;
+    toggle.textContent = original ? '格式化阅读' : '查看原始输出';
+  };
+  copy.onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(output.textContent);
+      note.textContent = '当前内容已复制。';
+    } catch {
+      const range = document.createRange();
+      range.selectNodeContents(output);
+      const selection = getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      note.textContent = '已选中内容，可用复制快捷键复制。';
+    }
+  };
+  section.append(make('h3', '', '执行结果'), output);
+  body.append(input, section);
+  dialog.append(header, actions, body, note);
+  document.body.append(dialog);
+  dialog.addEventListener(
+    'close',
+    () => {
+      dialog.remove();
+      if (isCurrent()) {
+        restore();
+        const target = returnFocus?.();
+        target?.focus({ preventScroll: true });
+        target?.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+      }
+    },
+    { once: true },
+  );
+  dialog.showModal();
+  return dialog;
+}
 export function showReportDocument(doc) {
   const element = (tag, text) => {
     const e = document.createElement(tag);
@@ -1905,17 +2046,33 @@ export function createExecutionRecords({ api, showError }) {
           if (item.open) expanded.add(key);
           else expanded.delete(key);
         };
+        const caller = session;
+        const openDetail = (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          const control = event.currentTarget.dataset.recordDetailControl;
+          showToolDetail(record, {
+            isCurrent: () => session === caller,
+            returnFocus: () =>
+              [...list.querySelectorAll('.record-item')]
+                .find((row) => row.dataset.recordId === identifier)
+                ?.querySelector(control === 'name' ? '.record-tool-name' : '.record-detail-read'),
+          });
+        };
+        const name = element(
+          request ? 'strong' : 'button',
+          request ? '' : 'record-tool-name',
+          request?.approvalSummary?.operation || request?.title || record.name,
+        );
+        if (!request) {
+          name.type = 'button';
+          name.dataset.recordDetailControl = 'name';
+          name.onclick = openDetail;
+          name.setAttribute('aria-label', '查看完整工具详情：' + record.name);
+        }
         const summary = element('summary'),
           badge = element('span', 'record-status ' + status, labels[status] || status);
-        summary.append(
-          badge,
-          element(
-            'strong',
-            '',
-            request?.approvalSummary?.operation || request?.title || record.name,
-          ),
-          element('time', '', new Date(record.at).toLocaleString()),
-        );
+        summary.append(badge, name, element('time', '', new Date(record.at).toLocaleString()));
         item.append(summary);
         const meta = element('dl', 'record-facts');
         for (const [name, value] of request
@@ -1990,6 +2147,11 @@ export function createExecutionRecords({ api, showError }) {
             ),
           );
         } else {
+          const expand = element('button', 'record-detail-read', '展开阅读');
+          expand.type = 'button';
+          expand.dataset.recordDetailControl = 'body';
+          expand.onclick = openDetail;
+          item.append(expand);
           if (record.input)
             item.append(element('strong', '', '调用内容'), element('pre', '', record.input));
           if (record.output)
