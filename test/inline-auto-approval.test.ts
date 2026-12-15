@@ -52,10 +52,13 @@ test('one explicit auto choice handles current, already pending and later reques
       ),
     );
   };
+  // The question must stay pending while another session starts and its approval is audited.
+  f.config.turnTimeoutMs = 15_000;
+  f.config.interactionTimeoutMs = 10_000;
   try {
     const original = incoming('main');
     await f.manager.receive(original);
-    await until(() => f.manager.interactions().length === 2);
+    await until(() => f.manager.interactions().length === 2, 5_000);
     const first = f.manager.interactions()[0]!;
     assert.deepEqual(
       first.approvalOptions?.map((o) => o.id),
@@ -73,13 +76,14 @@ test('one explicit auto choice handles current, already pending and later reques
     f.manager.answer(first.sessionId, first.id, { allow: true, scope: 'auto' });
     await until(
       () => answers.length === 3 && f.manager.interactions().some((r) => r.kind === 'question'),
+      5_000,
     );
     assert.deepEqual(answers, [{ allow: true }, { allow: true }, { allow: true }]);
     assert.equal(f.store.get(first.sessionId)?.approvalControl?.mode, 'risk-based');
     const question = f.manager.interactions().find((r) => r.kind === 'question')!;
     assert.equal(question.approvalOptions, undefined);
     await f.manager.receive(incoming('other', 'alice', 'other-topic'));
-    await until(() => f.manager.interactions().length === 2);
+    await until(() => f.manager.interactions().length === 2, 5_000);
     const other = f.manager.interactions().find((r) => r.kind === 'approval')!;
     assert.notEqual(other.sessionId, first.sessionId);
     assert.notEqual(f.store.get(other.sessionId)?.approvalPolicy, 'auto-allow');

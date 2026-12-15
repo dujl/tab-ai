@@ -481,32 +481,50 @@ test('Codex adapter resumes an old thread with a scoped MCP bridge and never cre
   }
 });
 
-test('a blocked IM text does not hide a pending question from Web or turn delivery timeout into native task failure', async () => {
-  const f = fixture();
-  f.config.turnTimeoutMs = 200;
-  f.channel.send = async () => new Promise<void>(() => {});
-  let answered = 0;
-  f.agent.handler = async (run) => {
-    run.hooks.nativeId('keep');
-    run.hooks.text('IM transport is stalled');
-    await run.hooks.ask({ kind: 'approval', title: '网页应立即可见', detail: '测试' }, run.signal);
-    answered++;
-  };
-  try {
-    await f.manager.receive(incoming('run'));
-    await until(() => f.manager.interactions().length === 1);
-    const pending = f.manager.interactions()[0]!;
-    f.manager.answer(pending.sessionId, pending.id, { allow: true });
-    await f.manager.idle();
-    assert.equal(answered, 1);
-    assert.equal(f.store.get(pending.sessionId)!.status, 'idle');
-    assert.equal(f.store.get(pending.sessionId)!.nativeId, 'keep');
-    assert.equal(f.agent.inputs.length, 1);
-    assert.ok(f.store.events(pending.sessionId).some((e) => e.type === 'delivery_error'));
-  } finally {
-    await f.cleanup();
-  }
-});
+test(
+  'a blocked IM text does not hide a pending question from Web or turn delivery timeout into native task failure',
+  { timeout: 10_000 },
+  async (t) => {
+    const f = fixture();
+    const sending = Promise.withResolvers<void>();
+    // The turn and IM delivery share a timeout. Advance it only after the agent has replied.
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+    f.channel.send = async () => {
+      sending.resolve();
+      return new Promise<void>(() => {});
+    };
+    let answered = 0;
+    f.agent.handler = async (run) => {
+      run.hooks.nativeId('keep');
+      run.hooks.text('IM transport is stalled');
+      await run.hooks.ask(
+        { kind: 'approval', title: '网页应立即可见', detail: '测试' },
+        run.signal,
+      );
+      answered++;
+    };
+    try {
+      await f.manager.receive(incoming('run'));
+      await sending.promise;
+      assert.equal(f.manager.interactions().length, 1);
+      const pending = f.manager.interactions()[0]!;
+      f.manager.answer(pending.sessionId, pending.id, { allow: true });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(answered, 1);
+      assert.ok(f.store.events(pending.sessionId).some((e) => e.type === 'response'));
+      assert.ok(!f.store.events(pending.sessionId).some((e) => e.type === 'delivery_error'));
+      t.mock.timers.tick(f.config.turnTimeoutMs);
+      await f.manager.idle();
+      assert.ok(!f.store.events(pending.sessionId).some((e) => e.type === 'turn_timeout'));
+      assert.equal(f.store.get(pending.sessionId)!.status, 'idle');
+      assert.equal(f.store.get(pending.sessionId)!.nativeId, 'keep');
+      assert.equal(f.agent.inputs.length, 1);
+      assert.ok(f.store.events(pending.sessionId).some((e) => e.type === 'delivery_error'));
+    } finally {
+      await f.cleanup();
+    }
+  },
+);
 
 test('a legacy report staged before task adoption is retained as progress without waking the parent', async () => {
   const f = fixture();
