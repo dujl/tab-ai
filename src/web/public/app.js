@@ -22,6 +22,7 @@ import {
   taskRecoveryState,
   reconciliationTarget,
   taskEventText,
+  taskAcceptanceText,
   createRecoveryEvidenceDrafts,
 } from '/workbench.js';
 const $ = (id) => document.getElementById(id);
@@ -358,7 +359,11 @@ function renderState() {
     agy: 'ANTIGRAVITY CLI',
     pi: 'PI',
   }[session.agent];
-  $('status').textContent = session.operation === 'compact' ? '压缩中' : labels[session.status];
+  const acceptedTask = state.tasks?.find((t) => t.sessionId === session.id);
+  $('status').textContent =
+    session.operation === 'compact'
+      ? '压缩中'
+      : taskAcceptanceText(acceptedTask) || labels[session.status];
   $('status').className = `status ${session.status}`;
   $('im-entry-status').hidden = !session.imEntry;
   $('im-entry-note').textContent = session.imEntry?.detail || '';
@@ -627,6 +632,7 @@ function renderEvents(events, { prepend = false } = {}) {
         'system',
         'decision',
         'topic_summary_input',
+        'task_coordination',
       ].includes(event.type)
     )
       visible.push(event);
@@ -830,6 +836,7 @@ function renderEvents(events, { prepend = false } = {}) {
           assistant: state.agentCatalog?.find((a) => a.id === agent)?.name || agent || 'Agent',
           decision: '审批决定',
           topic_summary_input: '子任务报告',
+          task_coordination: '任务进展',
           error: '执行异常',
           delivery_error: '投递异常',
         }[event.type] || '系统';
@@ -1663,6 +1670,7 @@ async function refresh() {
 }
 $('auth-form').onsubmit = (event) => {
   event.preventDefault();
+  consoleUI.clearPendingReviews();
   token = $('token-input').value.trim();
   sessionStorage.setItem('tab-ai-token', token);
   $('auth-dialog').close();

@@ -630,7 +630,11 @@ test('tree keeps closed ancestors, orders by branch progress and respects pinned
       node('new', 3, 'parent'),
       node('old', 2, 'parent'),
       node('peer', 4),
-      node('past', 5, undefined, 'cancelled'),
+      {
+        ...node('past', 5, undefined, 'completed'),
+        revision: 1,
+        userAcceptance: { revision: 1, at: 6, source: 'dashboard' },
+      },
     ],
   });
   const root = tree.nodes.get('task:parent'),

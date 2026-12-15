@@ -70,7 +70,7 @@ test('closing is idempotent and produces incomplete reports; reopen freezes old 
     await f.cleanup();
   }
 });
-test('a valid completed goal remains completed when its session closes', async () => {
+test('closing a delivered main task preserves the report but cannot accept it for the user', async () => {
   const f = fixture();
   try {
     const s = f.store.create(incoming('').route, 'codex', f.dir);
@@ -85,7 +85,8 @@ test('a valid completed goal remains completed when its session closes', async (
     f.manager.closeSession(s.id);
     await wait(() => f.store.reports.list(s.id).filter((r) => r.state === 'ready').length === 2);
     assert.equal(f.store.taskRecord(s.id)!.state, 'completed');
-    assert.equal(f.store.reports.list(s.id)[0]!.outcome, 'completed');
+    assert.equal(f.store.reports.list(s.id)[0]!.outcome, 'submitted');
+    assert.equal(f.manager.taskCatalog().find((n) => n.taskId === s.id)?.goalState, 'user_review');
     assert.equal(f.store.reports.list(s.id)[0]!.body!.specifications[0]!.name, '接续口径');
   } finally {
     await f.cleanup();

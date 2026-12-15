@@ -418,8 +418,9 @@ test('restart removes only legacy turn-limit blocks and parks their unstarted ba
   }
 });
 
-test('a child result stays local until the user explicitly sends it to the parent', async () => {
+test('with automatic acceptance disabled, a child result stays local until explicitly sent', async () => {
   const f = fixture();
+  f.config.taskAcceptance = { enabled: false, maxAttempts: 2, maxReworks: 2 };
   f.agent.handler = async (run) => {
     if (f.manager.tasks.forSession(run.session.id)?.parentId)
       f.manager.tasks.report(run.session.id, result('临时文件盘点'));
@@ -475,6 +476,7 @@ test('an explicit natural-language request sends a saved report from a DingTalk 
       };
     },
   });
+  f.config.taskAcceptance = { enabled: false, maxAttempts: 2, maxReworks: 2 };
   f.config.channels = [
     {
       id: f.channel.id,
@@ -848,7 +850,9 @@ for (const kind of ['question', 'approval', 'idle', 'total'] as const)
       await f.manager.idle();
       assert.equal(f.store.taskRecord(c.id)?.state, 'review');
       assert.equal(f.store.taskRecord(t.id)?.state, 'waiting');
-      const parentInputs = f.agent.inputs.filter((run) => run.session.id === t.sessionId);
+      const parentInputs = f.agent.inputs.filter(
+        (run) => run.session.id === t.sessionId && !run.text.includes('"type":"child_ready"'),
+      );
       assert.equal(parentInputs.length, 3);
       assert.match(parentInputs[2]!.text, /^继续整理父任务/);
     } finally {

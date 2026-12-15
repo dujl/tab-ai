@@ -24,6 +24,7 @@ interface Host {
   ensureParent(s: Session): Session;
   authorized(s: Session): boolean;
   active(id: string): boolean;
+  completed?(id: string): void;
   capacity(): boolean;
   run(s: Session, job: TopicUpdate, text: string): void;
   summary?(s: Session, result: TopicReport, key: string, eventId: number): void;
@@ -216,7 +217,7 @@ export class Topics {
     );
   }
   beginWork(child: Session): void {
-    if (!sessionParentId(child)) return;
+    if (!sessionParentId(child) && !child.topicCompleted) return;
     child.topicCompleted = false;
     this.store.save(child);
     for (const job of this.store
@@ -289,6 +290,7 @@ export class Topics {
         current.topicCompleted = true;
         child.topicCompleted = true;
         this.store.save(current);
+        this.host.completed?.(child.id);
       }
       return 'duplicate';
     }
@@ -356,6 +358,7 @@ export class Topics {
       `topic-report:${current.id}:${report.revision}`,
       summaryEventId,
     );
+    if (result.kind === 'final') this.host.completed?.(child.id);
     if (requested) this.kick();
     return requested ? 'queued' : 'saved';
   }
