@@ -3,6 +3,7 @@ import { appendMatch, compareMatches, createHistorySearch } from './history-sear
 import { createWorkbench } from './workbench.js';
 import { showAgentRelay } from './agent-relay.js';
 import { preserveConversationScroll } from './transcript-scroll.js';
+import { renderMarkdown } from './markdown.js';
 
 export function rawToolText(value) {
   if (value === undefined) return '';
@@ -143,17 +144,21 @@ export function showToolDetail(tool, { isCurrent = () => true, returnFocus } = {
   dialog.showModal();
   return dialog;
 }
-export function showReportDocument(doc) {
+export function showReportDocument(doc, { onFileLink } = {}) {
   const element = (tag, text) => {
     const e = document.createElement(tag);
     if (text !== undefined) e.textContent = text;
     return e;
   };
   const dialog = element('dialog'),
-    content = element('pre', doc.content),
+    content = /\.(?:md|markdown)$/i.test(doc.filename)
+      ? element('div')
+      : element('pre', doc.content),
     actions = element('div'),
     close = element('button', '关闭'),
     download = element('button', '下载 Markdown');
+  if (/\.(?:md|markdown)$/i.test(doc.filename))
+    renderMarkdown(content, doc.content, { onFileLink });
   dialog.className = 'handoff-document';
   actions.className = 'dialog-actions';
   close.onclick = () => dialog.close();
