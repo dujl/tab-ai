@@ -45,11 +45,11 @@ test('targeted and full pytest share project trust across native wrappers and re
         approvalEvidence('codex', 'request', 'command', { command, cwd: f.dir }),
       );
       assert.equal(risk.level, 'medium', command);
-      assert.equal(risk.automatic, true, command);
+      assert.equal(risk.automatic, false, command);
       assert.equal(risk.category, command.includes(' && ') ? 'bounded-commands' : 'project-test');
       assert.equal(risk.profile?.project, f.dir);
       assert.equal(risk.profile?.permissionScope, 'native-request');
-      assert.equal(risk.version, '2');
+      assert.equal(risk.version, '3');
     }
     // A descendant project inherits the session's root, never another session.
     project(join(f.dir, 'child'));
@@ -61,7 +61,7 @@ test('targeted and full pytest share project trust across native wrappers and re
           cwd: join(f.dir, 'child'),
         }),
       ).automatic,
-      true,
+      false,
     );
     for (const agent of ['agy', 'claude', 'opencode', 'traecli'] as const) {
       assert.equal(
@@ -69,7 +69,7 @@ test('targeted and full pytest share project trust across native wrappers and re
           { ...session, agent },
           approvalEvidence(agent, 'request', 'command', { command: 'pytest', cwd: f.dir }),
         ).automatic,
-        true,
+        false,
         agent,
       );
     }
@@ -78,7 +78,7 @@ test('targeted and full pytest share project trust across native wrappers and re
   }
 });
 
-test('project trust permits explicit native test networking without pretending loopback isolation', async () => {
+test('project trust excludes explicit native test networking without pretending loopback isolation', async () => {
   const f = fixture();
   try {
     project(f.dir);
@@ -92,21 +92,21 @@ test('project trust permits explicit native test networking without pretending l
           additionalPermissions: extra,
         }),
       );
-    assert.equal(assess({ network: { enabled: true } }).automatic, true);
-    assert.equal(assess({ network: { enabled: true } }).profile?.permissionScope, 'native-request');
-    assert.equal(assess({ fileSystem: { write: [join(f.dir, 'artifacts')] } }).automatic, true);
+    assert.equal(assess({ network: { enabled: true } }).automatic, false);
+    assert.equal(assess({ network: { enabled: true } }).level, 'high');
+    assert.equal(assess({ fileSystem: { write: [join(f.dir, 'artifacts')] } }).automatic, false);
     assert.equal(assess({ fileSystem: { write: ['/etc'] } }).level, 'high');
     assert.equal(assess({ fileSystem: { read: [join(f.dir, '.env')] } }).level, 'high');
     assert.equal(assess({ futurePermissions: true }).automatic, false);
     assert.equal(assess({ network: { enabled: true, future: true } }).automatic, false);
-    assert.equal(assess({ fileSystem: { entries: [] } }).automatic, true);
+    assert.equal(assess({ fileSystem: { entries: [] } }).automatic, false);
     assert.equal(
       assess({
         fileSystem: {
           entries: [{ access: 'write', path: { type: 'path', path: join(f.dir, 'artifacts') } }],
         },
       }).automatic,
-      true,
+      false,
     );
     assert.equal(
       assess({
@@ -222,17 +222,17 @@ test('process arguments are data and loopback inspection recognizes only bounded
         .level,
       'low',
     );
-    assert.equal(check("pgrep -fl 'launchctl|rm|.env'").automatic, true);
+    assert.equal(check("pgrep -fl 'launchctl|rm|.env'").automatic, false);
     assert.equal(
       check(
         'curl -fsS --max-time 30 http://127.0.0.1:8780/api/collection-tasks -o artifacts/catalog.json',
       ).automatic,
-      true,
+      false,
     );
     assert.equal(
       check('curl -fsS http://localhost:4317/health --next --head http://127.0.0.1:8780/status')
         .automatic,
-      true,
+      false,
     );
     for (const command of [
       'curl -fsS http://127.0.0.1:8780/restart',
@@ -252,22 +252,8 @@ test('process arguments are data and loopback inspection recognizes only bounded
   }
 });
 
-test('risk mode auto-approves project tests across rounds without IM cards and leaves human-only operations pending', async () => {
+test('risk mode keeps unisolated tests manual across rounds', async () => {
   const f = fixture();
-  let completed = 0;
-  const request = (run: AgentRun, command: string) => ({
-    kind: 'approval' as const,
-    title: 'Run',
-    detail: command,
-    approvalEvidence: approvalEvidence(run.session.agent, String(++completed), 'command', {
-      command,
-      cwd: f.dir,
-    }),
-    approvalOptions: [
-      { id: 'allow' as const, label: 'Allow' },
-      { id: 'deny' as const, label: 'Deny' },
-    ],
-  });
   try {
     project(f.dir);
     const s = f.store.create(incoming('').route, 'codex', f.dir);
@@ -275,51 +261,27 @@ test('risk mode auto-approves project tests across rounds without IM cards and l
     f.store.save(s);
     f.agent.handler = async (run) => {
       await run.hooks.ask(
-        request(run, 'uv run --no-sync pytest tests/test_one.py --junitxml=artifacts/one.xml'),
-        run.signal,
-      );
-      await run.hooks.ask(
-        request(
-          run,
-          "/bin/zsh -lc 'UV_CACHE_DIR=.uv-cache uv run --no-sync pytest -q --disable-warnings --junitxml=artifacts/full.xml'",
-        ),
-        run.signal,
-      );
-    };
-    await f.manager.receive(incoming('test'));
-    await f.manager.idle();
-    await f.manager.receive(incoming('test again'));
-    await f.manager.idle();
-    assert.equal(f.manager.interactions().length, 0);
-    const audit = f.store.approvals.records(s.id);
-    assert.equal(audit.length, 4);
-    assert.ok(
-      audit.every((r) => r.decision.source === 'rule' && r.risk.rule === 'trusted-project-test'),
-    );
-    assert.ok(!f.channel.sent.some((r) => /审批编号|\/tab answer/.test(r.text)));
-    await f.manager.receive(incoming(`/tab inspect ${audit[0]!.id}`));
-    await f.manager.idle();
-    assert.ok(
-      f.channel.sent.some(
-        (r) =>
-          r.text.includes('风险规则自动') &&
-          r.text.includes('trusted-project-test') &&
-          r.text.includes('非操作系统隔离保证'),
-      ),
-    );
-    assert.equal(f.agent.inputs.length, 2, 'inspection does not replay the native request');
-    f.agent.handler = async (run) => {
-      await run.hooks.ask(
-        request(run, 'pytest && launchctl kickstart -k gui/501/example'),
+        {
+          kind: 'approval',
+          title: 'Test',
+          detail: 'pytest',
+          approvalEvidence: approvalEvidence('codex', 'test', 'command', {
+            command: 'pytest',
+            cwd: f.dir,
+          }),
+        },
         run.signal,
       );
     };
-    await f.manager.receive(incoming('restart'));
-    await until(() => f.manager.interactions().length === 1);
-    const high = f.manager.interactions()[0]!;
-    assert.equal(high.approvalRisk?.level, 'high');
-    f.manager.answer(s.id, high.id, { allow: false });
-    await f.manager.idle();
+    for (const text of ['first', 'second']) {
+      await f.manager.receive(incoming(text));
+      await until(() => f.manager.interactions().length === 1);
+      const r = f.manager.interactions()[0]!;
+      assert.equal(r.approvalOffer, undefined);
+      f.manager.answer(s.id, r.id, { allow: true });
+      await f.manager.idle();
+    }
+    assert.ok(f.store.approvals.records(s.id).every((r) => r.decision.source === 'human'));
   } finally {
     await f.cleanup();
   }
@@ -351,7 +313,7 @@ test('project configuration paths and native test permission receipts remain sco
       ['pytest.ini', '[pytest]\ntestpaths = tests\npythonpath = ../external\n', false],
     ] as const) {
       writeFileSync(join(f.dir, file), text);
-      assert.equal(assessApproval(s, evidence).automatic, automatic, text);
+      assert.equal(assessApproval(s, evidence).category === 'project-test', automatic, text);
     }
     // Native request extraction and the real adapter both retain extra permissions.
     writeFileSync(join(f.dir, 'pytest.ini'), '[pytest]\ntestpaths=tests\n');
@@ -377,7 +339,7 @@ test('project configuration paths and native test permission receipts remain sco
             asked++;
             assert.equal(request.approvalEvidence?.extraPermissions, true);
             assert.equal(request.approvalEvidence?.toolId, 'pytest-1');
-            assert.equal(assessApproval(s, request.approvalEvidence).automatic, true);
+            assert.equal(assessApproval(s, request.approvalEvidence).automatic, false);
             return { allow: true };
           },
         },
@@ -397,7 +359,7 @@ test('project configuration paths and native test permission receipts remain sco
   }
 });
 
-test('manual project-test grants reuse only within the same session and remain revocable', async () => {
+test('host-isolated project-test grants reuse only within the same session and remain revocable', async () => {
   const f = fixture();
   let step = 0;
   try {
@@ -414,10 +376,16 @@ test('manual project-test grants reuse only within the same session and remain r
             kind: 'approval',
             title: 'Run',
             detail: command,
-            approvalEvidence: approvalEvidence('codex', String(++step), 'command', {
-              command,
-              cwd: f.dir,
-            }),
+            approvalEvidence: command.includes('&&')
+              ? approvalEvidence('codex', String(++step), 'command', { command, cwd: f.dir })
+              : {
+                  agent: 'codex',
+                  nativeRequestId: String(++step),
+                  kind: 'command',
+                  cwd: f.dir,
+                  input: { selection: command },
+                  isolatedRunner: 'fixture',
+                },
             approvalOptions: [
               { id: 'allow', label: 'Allow' },
               { id: 'deny', label: 'Deny' },
@@ -431,7 +399,11 @@ test('manual project-test grants reuse only within the same session and remain r
     await until(() => f.manager.interactions().length === 1);
     const first = f.manager.interactions()[0]!;
     assert.equal(first.approvalRisk?.category, 'project-test');
-    f.manager.answer(session.id, first.id, { allow: true, scope: 'class' });
+    f.manager.answer(session.id, first.id, {
+      allow: true,
+      scope: 'class',
+      offerId: first.approvalOffer!.id,
+    });
     await until(() => step === 3 && f.manager.interactions().length === 1);
     const high = f.manager.interactions()[0]!;
     assert.equal(high.approvalRisk?.level, 'high');
