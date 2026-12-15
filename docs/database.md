@@ -24,7 +24,10 @@
 | `approval_requests`     | 请求身份、执行边界、操作指纹与状态；原生请求按 Session/Stage/Run/请求 ID 唯一                       |
 | `approval_evaluations`  | 追加风险、原因、类别、规则版本与指纹                                                                |
 | `approval_decisions`    | 每请求唯一的最终决定、来源、策略版本与授权引用                                                      |
-| `approval_grants`       | 当前阶段的类别许可、边界、4 小时有效期和撤销状态                                                    |
+| `approval_grants`       | 本轮临时许可、边界、到期时间和撤销状态                                                              |
+| `approval_scopes`       | 按授权 ID 绑定轮次、范围摘要、显示说明与最后使用时间，缺少范围的旧许可不复用                        |
+| `approval_controls`     | 每会话暂停状态与授权版本                                                                            |
+| `approval_notices`      | 提醒渠道、类型、包含请求数、时间与发送状态                                                          |
 | `approval_outbox`       | 已落库决定的原生发送/受理/未确认状态；不自动重发                                                    |
 
 表名和建表细节以 `core/store.ts`、`core/agent-stages.ts`、`core/report-store.ts`、`core/task-migration.ts`、`core/approval-store.ts` 为准。JSON 主体便于适配不同原生协议；查询所需身份、父级、状态和时间使用列或表达式索引，不把所有字段拆成独立关系表。

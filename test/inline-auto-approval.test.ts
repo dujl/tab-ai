@@ -135,7 +135,13 @@ test('run grants can be revoked while a turn is running, then the next request a
     });
     await until(() => !!resume);
     const policy = f.manager.approvalPolicyInfo(first.sessionId);
-    await f.manager.setApprovalPolicy(first.sessionId, 'on-request', policy.revision, true);
+    f.manager.controlApprovals(
+      first.sessionId,
+      policy.revision,
+      policy.automation.epoch,
+      'revoke',
+      policy.grants[0]!.id,
+    );
     resume();
     await until(() => f.manager.interactions().length === 1);
     const next = f.manager.interactions()[0]!;

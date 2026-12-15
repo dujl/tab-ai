@@ -167,6 +167,7 @@ export interface Interaction {
   // Set only by the trusted adapter for native command/file approval callbacks.
   approvalRunId?: string;
   approvalOffer?: { id: string; epoch: number };
+  futureTurnChoice?: { boundary: 'read-only' | 'workspace'; epoch: number };
   approvalEvidence?: import('./approval-risk.js').ApprovalEvidence;
   approvalRisk?: import('./approval-risk.js').ApprovalRisk;
   approvalBoundary?: string;

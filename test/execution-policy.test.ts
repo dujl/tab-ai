@@ -101,10 +101,11 @@ test('portable execution policies separate approval from sandbox and reject unsu
   );
 });
 
-test('only new TabAI TRAE sessions default to no approvals with a workspace sandbox', async () => {
+test('new TRAE and Codex sessions default to risk review without broadening sandbox access', async () => {
   const f = fixture(),
     server = createDashboard(f.manager, 'token');
   f.config.defaultAgent = 'traecli';
+  delete f.config.agents.codex.defaultExecutionPolicy;
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   try {
     const oldMessage = incoming('', 'alice', 'existing');
@@ -116,8 +117,8 @@ test('only new TabAI TRAE sessions default to no approvals with a workspace sand
     await f.manager.receive(fromChat);
     await f.manager.idle();
     const fresh = f.store.current(fromChat.route)!;
-    assert.deepEqual(fresh.executionPolicy, { version: 1, preset: 'quiet', boundary: 'workspace' });
-    assert.equal(nativeApprovalPolicy(fresh), 'never');
+    assert.deepEqual(fresh.executionPolicy, { version: 1, preset: 'risk', boundary: 'workspace' });
+    assert.equal(nativeApprovalPolicy(fresh), 'on-request');
     assert.equal(executionSandbox(fresh), 'workspace-write');
     assert.deepEqual(
       f.store.stages.get(fresh.currentStageId!)?.executionPolicy,
@@ -137,7 +138,9 @@ test('only new TabAI TRAE sessions default to no approvals with a workspace sand
       const session = (await response.json()) as Session;
       assert.deepEqual(
         session.executionPolicy,
-        agent === 'traecli' ? fresh.executionPolicy : undefined,
+        agent === 'traecli'
+          ? fresh.executionPolicy
+          : { version: 1, preset: 'risk', boundary: 'inherit' },
       );
     }
   } finally {
@@ -211,7 +214,7 @@ test('reset preserves the ordinary TRAE session policy for the new stage and its
     );
     const legacy = f.store.create(incoming('', 'alice', 'legacy').route, 'traecli', f.dir);
     for (const [original, expected] of [
-      [defaults, policy('quiet', 'workspace')],
+      [defaults, policy('risk', 'workspace')],
       [restricted, policy('ask', 'read-only')],
       [legacy, undefined],
     ] as const) {
@@ -444,7 +447,7 @@ test('a child session applies a saved queued policy once before its first turn a
     );
     manager.submit(existing.id, '重启后的新一轮');
     await manager.idle();
-    assert.deepEqual(seen, [policy('quiet', 'workspace'), queuedPolicy]);
+    assert.deepEqual(seen, [policy('risk', 'workspace'), queuedPolicy]);
     assert.equal(reopened.get(existing.id)?.pendingExecutionPolicy, undefined);
     assert.equal(f.channel.sent.filter((m) => m.text.includes('已保存排队的执行策略')).length, 1);
   } finally {
@@ -541,7 +544,7 @@ test('new TRAE sessions send the default policy and do not start a turn if the r
     const session = f.manager.createSession(incoming('', 'alice', 'new-trae'), 'traecli', f.dir);
     await adapter.run(run(session));
     const start = trace().find((e) => e.method === 'thread/start');
-    assert.equal(start.params.approvalPolicy, 'never');
+    assert.equal(start.params.approvalPolicy, 'on-request');
     assert.equal(start.params.sandbox, 'workspace-write');
     await adapter.release(session.id);
     writeFileSync(join(f.dir, 'execution-policy-mismatch'), '1');
@@ -835,6 +838,161 @@ test('retained Codex native grants keep the verified execution receipt on later 
     );
   } finally {
     await adapter.close();
+    await f.cleanup();
+  }
+});
+
+for (const agent of ['traecli', 'codex'] as const) {
+  test(
+    agent +
+      ' first prompt queues quiet only for later turns of this session without answering any tool',
+    async () => {
+      const f = fixture();
+      delete f.config.agents.codex.defaultExecutionPolicy;
+      f.config.interactionTimeoutMs = 10000;
+      const boundary = agent === 'traecli' ? 'workspace' : 'read-only';
+      const original = f.manager.createSession(incoming('', 'alice', 'original'), agent, f.dir);
+      const seen: string[] = [];
+      const answers: unknown[] = [];
+      let available = capabilities;
+      Object.assign(f.agent, { executionCapabilities: async () => available });
+      f.agent.handler = async ({ session, hooks, signal }) => {
+        seen.push(nativeApprovalPolicy(session)!);
+        hooks.nativeId('active');
+        hooks.approvalState?.({
+          agent,
+          nativeId: 'active',
+          policy: nativeApprovalPolicy(session),
+          reviewer: 'user',
+          sandbox: boundary === 'workspace' ? 'workspaceWrite' : 'readOnly',
+          verification: 'native-reported',
+        });
+        if (seen.length > 1) return;
+        for (const [index, command] of ['/bin/pwd', 'rm secret', 'python run.py'].entries()) {
+          answers.push(
+            await hooks.ask(
+              {
+                kind: 'approval',
+                title: 'test',
+                detail: command,
+                approvalEvidence: {
+                  agent,
+                  nativeRequestId: String(index),
+                  kind: 'command',
+                  command,
+                  cwd: f.dir,
+                },
+              },
+              signal,
+            ),
+          );
+        }
+      };
+      try {
+        f.manager.submit(original.id, '开始');
+        await until(() => f.manager.interactions().length === 1);
+        const request = f.manager.interactions()[0]!;
+        assert.equal(request.detail, 'rm secret');
+        assert.equal(request.futureTurnChoice?.boundary, boundary);
+        assert.deepEqual(answers, [{ allow: true }]);
+        assert.equal(request.approvalOffer, undefined);
+        const revision = () => f.manager.approvalPolicyInfo(original.id).revision;
+        const save = (id: string) =>
+          f.manager.setFutureTurnPolicy(id, request.id, 'quiet', revision());
+        const other = f.manager.createSession(incoming('', 'alice', 'other'), agent, f.dir);
+        await assert.rejects(save(other.id), /已变化/);
+        await assert.rejects(save(original.id), /先核验/);
+        available = { ...capabilities, presets: ['ask', 'risk'] };
+        await f.manager.loadExecutionCapabilities(original.id);
+        await assert.rejects(save(original.id), /不支持/);
+        available = capabilities;
+        await f.manager.loadExecutionCapabilities(original.id);
+        const saved = await save(original.id);
+        assert.deepEqual(saved.pendingExecutionPolicy, policy('quiet', boundary));
+        assert.equal(saved.executionPolicy?.preset, 'risk');
+        assert.equal(f.manager.interactions()[0]!.id, request.id);
+        assert.equal(f.manager.interactions()[0]!.futureTurnChoice, undefined);
+        await assert.rejects(save(original.id), /已变化/);
+        f.manager.answer(original.id, request.id, { allow: false });
+        await until(() => f.manager.interactions()[0]?.detail === 'python run.py');
+        const second = f.manager.interactions()[0]!;
+        assert.equal(second.futureTurnChoice, undefined);
+        f.manager.answer(original.id, second.id, { allow: false });
+        await f.manager.idle();
+        await assert.rejects(save(original.id), /已变化/);
+        for (const text of ['继续', '再继续']) {
+          f.manager.submit(original.id, text);
+          await f.manager.idle();
+        }
+        assert.deepEqual(seen, ['on-request', 'never', 'never']);
+        assert.deepEqual(answers, [{ allow: true }, { allow: false }, { allow: false }]);
+        assert.deepEqual(f.store.get(original.id)?.executionPolicy, policy('quiet', boundary));
+        assert.equal(f.store.get(other.id)?.executionPolicy?.preset, 'risk');
+        assert.equal(
+          f.manager.createSession(incoming('', 'alice', 'new'), agent, f.dir).executionPolicy
+            ?.preset,
+          'risk',
+        );
+        const fresh = await f.manager.resetSession(
+          original.id,
+          f.manager.resetInfo(original.id).revision,
+        );
+        assert.notEqual(fresh.id, original.id);
+        assert.deepEqual(fresh.executionPolicy, policy('ask', boundary));
+      } finally {
+        await f.cleanup();
+      }
+    },
+  );
+}
+
+test('ignoring the first policy offer keeps risk review and does not prompt again in this session', async () => {
+  const f = fixture();
+  f.config.interactionTimeoutMs = 10000;
+  const create = (thread: string) =>
+    f.manager.createSession(incoming('', 'alice', thread), 'traecli', f.dir);
+  const original = create('one');
+  f.agent.handler = async ({ session, hooks, signal }) => {
+    hooks.nativeId(session.id);
+    hooks.approvalState?.({
+      agent: session.agent,
+      nativeId: session.id,
+      policy: 'on-request',
+      reviewer: 'user',
+      sandbox: 'workspaceWrite',
+    });
+    await hooks.ask(
+      {
+        kind: 'approval',
+        title: 'script',
+        detail: 'host script',
+        approvalEvidence: {
+          agent: session.agent,
+          nativeRequestId: 'script',
+          kind: 'command',
+          cwd: f.dir,
+          command: 'python task.py',
+        },
+      },
+      signal,
+    );
+  };
+  try {
+    for (const [s, first] of [
+      [original, true],
+      [original, false],
+      [create('two'), true],
+    ] as const) {
+      f.manager.submit(s.id, 'run');
+      await until(() => f.manager.interactions().length === 1);
+      const request = f.manager.interactions()[0]!;
+      assert.equal(!!request.futureTurnChoice, first);
+      f.manager.answer(s.id, request.id, { allow: false });
+      await f.manager.idle();
+      assert.equal(f.store.get(s.id)?.executionPolicy?.preset, 'risk');
+      assert.equal(f.store.get(s.id)?.pendingExecutionPolicy, undefined);
+    }
+  } finally {
     await f.cleanup();
   }
 });

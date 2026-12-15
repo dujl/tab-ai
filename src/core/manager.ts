@@ -1,6 +1,7 @@
 import {
   executionPolicySchema,
   DEFAULT_TRAE_EXECUTION_POLICY,
+  DEFAULT_CODEX_EXECUTION_POLICY,
   executionPresets,
   executionLabel,
   executionPlan,
@@ -10,6 +11,7 @@ import {
   type ExecutionCapabilities,
   type ExecutionPolicy,
 } from './execution-policy.js';
+import { executeIsolatedTests, testSnapshot, type TestSelection } from './isolated-tests.js';
 import { eligibleApproval } from './approval-risk.js';
 import { ApprovalService } from './approval-service.js';
 import {
@@ -211,7 +213,7 @@ const HELP = `tab-ai 管理命令（不会发送给 agent）：
 /tab tools [序号] — 查看最近一轮工具调用、状态和结果
 /tab files — 查看附件及下载状态；/tab files download <序号|all> 按需下载；/tab files sync 仅同步旧附件列表
 /tab approve <请求ID> allow|session|class <授权ID>|deny|cancel — 本次、原生范围或本轮授权
-/tab approval [策略|clear] — 当前会话审批策略与临时授权
+/tab approval [策略|clear|grants|pause|resume] — 当前会话审批策略与临时授权
 /tab todos — 查看 Agent 原生待办与执行步骤
 /tab answer <请求ID> {"问题ID":["答案"]} — 回答原生提问
 /tab last — 重发最近一轮结果（不重新执行）
@@ -236,6 +238,10 @@ export class Manager {
   >();
   private pending = new Map<string, Pending>();
   private taskErrors = new Map<string, unknown>();
+  private approvalBatches = new Map<
+    string,
+    Array<{ request: Interaction; finish: (grouped: boolean) => void }>
+  >();
   private releaseAfterRun = new Set<string>();
   private interactionJobs = new Set<Promise<void>>();
   private closing = false;
@@ -252,6 +258,7 @@ export class Manager {
   private taskBridges = new Map<string, Promise<Awaited<ReturnType<typeof taskBridge>>>>();
   private publishingTaskEntries = new Set<string>();
   private topicDraftHandlers = new Map<string, (input: unknown) => unknown>();
+  private testHandlers = new Map<string, (input: TestSelection) => Promise<unknown>>();
   private reportReadHandlers = new Map<string, (reportId: string) => unknown>();
   private closeNotices = new Map<string, string>();
   private relayQueueTimer?: ReturnType<typeof setInterval>;
@@ -990,11 +997,14 @@ export class Manager {
     instructions?: string,
     taskId?: string,
   ): Session {
-    const configuredPolicy = this.config.agents.traecli.defaultExecutionPolicy;
-    const executionPolicy =
-      agent === 'traecli' && configuredPolicy !== null
-        ? (configuredPolicy ?? DEFAULT_TRAE_EXECUTION_POLICY)
-        : undefined;
+    let executionPolicy: ExecutionPolicy | undefined;
+    if (agent === 'traecli' || agent === 'codex') {
+      const configured = this.config.agents[agent].defaultExecutionPolicy;
+      if (configured !== null)
+        executionPolicy =
+          configured ??
+          (agent === 'traecli' ? DEFAULT_TRAE_EXECUTION_POLICY : DEFAULT_CODEX_EXECUTION_POLICY);
+    }
     return this.store.create(
       message.route,
       agent,
@@ -1506,6 +1516,38 @@ export class Manager {
       this.relay.locked(session.id)
     );
   }
+  async setFutureTurnPolicy(
+    id: string,
+    requestId: string,
+    preset: 'quiet' | 'risk' | 'ask',
+    revision: string,
+  ) {
+    const request = this.pending.get(requestId)?.request;
+    const choice = request?.futureTurnChoice;
+    const session = this.store.get(id);
+    const control = this.store.approvals.control(id);
+    if (
+      !session ||
+      !choice ||
+      !request ||
+      request.sessionId !== id ||
+      request.kind !== 'approval' ||
+      !this.active.has(id) ||
+      session.pendingExecutionPolicy ||
+      control.paused ||
+      control.epoch !== choice.epoch ||
+      request.approvalBoundary !== approvalBoundary(session) ||
+      !request.expiresAt ||
+      request.expiresAt <= Date.now()
+    )
+      throw Error('审批请求或会话状态已变化，未设置后续轮次。');
+    const caps = this.executionCapabilities.get(this.executionKey(session));
+    if (!caps) throw Error('请先核验当前 Agent 的审批能力');
+    const policy = { version: 1, preset, boundary: choice.boundary } as const;
+    validateExecutionPolicy(policy, caps);
+    // Queue only. The native RPC still requires its own independent answer.
+    return this.setExecutionPolicy(id, policy, revision);
+  }
   async setExecutionPolicy(id: string, input: ExecutionPolicy, revision: string) {
     const initial = this.store.get(id);
     if (!initial) throw Error('会话不存在');
@@ -1673,6 +1715,9 @@ export class Manager {
         : undefined;
     return {
       executionPolicy: session.executionPolicy,
+      grants: this.store.approvals.list(id, approvalBoundary(session)),
+      automation: this.store.approvals.control(id),
+      releasePending: this.releaseAfterRun.has(id),
       executionLabel: executionLabel(session.executionPolicy),
       pendingExecutionPolicy: session.pendingExecutionPolicy?.policy,
       pendingExecutionRequestId: session.pendingExecutionPolicy?.id,
@@ -1731,6 +1776,34 @@ export class Manager {
       throw Error('会话已变化，请重新读取原生能力');
     this.nativeApprovalModes.set(key, modes);
     return this.loadExecutionCapabilities(id);
+  }
+  controlApprovals(
+    id: string,
+    revision: string,
+    epoch: number,
+    action: 'pause' | 'resume' | 'revoke',
+    grantId?: string,
+  ) {
+    const session = this.store.get(id);
+    if (
+      !session ||
+      managementRevision(session) !== revision ||
+      this.store.approvals.control(id).epoch !== epoch
+    )
+      throw Error('授权状态已变化，请刷新。');
+    this.store.atomic(() => {
+      if (action === 'revoke') {
+        if (
+          !grantId ||
+          !this.store.approvals.list(id, approvalBoundary(session)).some((g) => g.id === grantId)
+        )
+          throw Error('授权已失效或不属于本会话');
+        this.store.approvals.revoke(id, grantId);
+      } else this.store.approvals.setPaused(id, action === 'pause');
+      this.store.event(id, 'system', JSON.stringify({ type: 'approval_control', action, grantId }));
+    });
+    this.controls.refresh(id);
+    return this.approvalPolicyInfo(id);
   }
   async setApprovalPolicy(
     id: string,
@@ -1815,6 +1888,12 @@ export class Manager {
   interactions(): Interaction[] {
     return [...this.pending.values()].map(({ request }) => {
       const view: Interaction = { ...request, approvalEvidence: undefined };
+      if (
+        view.futureTurnChoice &&
+        (this.store.get(view.sessionId)?.pendingExecutionPolicy ||
+          view.futureTurnChoice.epoch !== this.store.approvals.control(view.sessionId).epoch)
+      )
+        delete view.futureTurnChoice;
       if (
         view.approvalOffer &&
         view.approvalOffer.epoch !== this.store.approvals.control(view.sessionId).epoch
@@ -2873,6 +2952,80 @@ export class Manager {
         topicDraft = report;
         return { staged: true, kind: report.kind };
       });
+      const testConfig = process.platform === 'linux' ? this.config.isolatedTests : undefined;
+      if (testConfig && testConfig.workspace === session.workspace && session.agent !== 'pi') {
+        let testing = false;
+        this.testHandlers.set(session.id, async (input) => {
+          if (testing || !isCurrentStage()) throw Error('本轮暂不可运行隔离测试。');
+          testing = true;
+          try {
+            const { snapshot, digest, hash } = await testSnapshot(
+              testConfig,
+              input,
+              session.workspace,
+            );
+            if (!isCurrentStage()) throw Error('本轮已结束');
+            const id = 'isolated-' + randomUUID();
+            const resume = deadline.waitForInput();
+            const answer = await this.ask(
+              session,
+              message,
+              {
+                kind: 'approval',
+                title: '隔离测试',
+                approvalRunId: run.runId,
+                detail: JSON.stringify(
+                  {
+                    image: testConfig.image,
+                    files: testConfig.files,
+                    framework: testConfig.framework,
+                    input,
+                    hash,
+                  },
+                  null,
+                  2,
+                ),
+                approvalSummary: {
+                  operation: '隔离测试 · ' + testConfig.framework,
+                  facts: [
+                    { label: '测试目标', value: input.target ?? '全部清单内测试' },
+                    {
+                      label: '副本',
+                      value: testConfig.files.length + ' 个文件 · 禁网 · 无宿主挂载',
+                    },
+                  ],
+                },
+                approvalEvidence: {
+                  agent: session.agent,
+                  nativeRequestId: id,
+                  kind: 'command',
+                  cwd: session.workspace,
+                  isolatedRunner: digest,
+                  input: { hash, selection: input },
+                },
+              },
+              controller.signal,
+              delivery,
+            ).finally(resume);
+            if (!isCurrentStage() || !('allow' in answer) || !answer.allow)
+              throw Error('本轮隔离测试未获允许');
+            const result = await executeIsolatedTests(testConfig, snapshot, controller.signal);
+            this.store.event(
+              session.id,
+              'system',
+              JSON.stringify({
+                type: 'isolated_test',
+                runId: run.runId,
+                id,
+                exitCode: result.exitCode,
+              }),
+            );
+            return result;
+          } finally {
+            testing = false;
+          }
+        });
+      }
       let shared = this.taskBridges.get(session.id);
       if (!shared) {
         const current = () => {
@@ -2906,6 +3059,13 @@ export class Manager {
             if (!read) throw Error('报告读取仅在当前执行轮内可用');
             return read(reportId);
           },
+          this.testHandlers.has(session.id)
+            ? async (input) => {
+                const handler = this.testHandlers.get(session.id);
+                if (!handler) throw Error('当前轮未启用隔离测试');
+                return handler(input);
+              }
+            : undefined,
         );
         this.taskBridges.set(session.id, shared);
         void shared.catch(() => this.taskBridges.delete(session.id));
@@ -3286,6 +3446,7 @@ export class Manager {
       deadline.close();
       this.relay.finish(session.id, session.currentStageId, run.runId, rejectedBeforeSubmission);
       this.topicDraftHandlers.delete(session.id);
+      this.testHandlers.delete(session.id);
       this.reportReadHandlers.delete(session.id);
       const status = controller.signal.aborted
         ? 'interrupted'
@@ -3316,7 +3477,12 @@ export class Manager {
     }
     return outcome;
   }
-  private async send(message: Incoming, text: string, sessionId?: string): Promise<void> {
+  private async send(
+    message: Incoming,
+    text: string,
+    sessionId?: string,
+    notice?: { id: string; count: number },
+  ): Promise<void> {
     if (message.route.platform === 'local') return;
     if (sessionId && this.store.get(sessionId)?.imEntry) {
       this.store.event(
@@ -3344,6 +3510,15 @@ export class Manager {
         this.routingAbort.signal,
       );
     } catch {
+      if (sessionId && notice)
+        this.store.approvals.notice(
+          sessionId,
+          notice.id,
+          message.route.platform,
+          notice.count > 1 ? 'digest' : 'text',
+          notice.count,
+          'unknown',
+        );
       // Never retry ambiguous sends automatically and never re-run the agent.
       if (sessionId)
         this.store.event(
@@ -3352,7 +3527,17 @@ export class Manager {
           '消息投递失败或结果未知。使用 /tab last 可重发；结果未知时可能重复。',
         );
       console.error(`[${message.route.account}] message delivery failed; use /tab last to recover`);
+      return;
     }
+    if (sessionId && notice)
+      this.store.approvals.notice(
+        sessionId,
+        notice.id,
+        message.route.platform,
+        notice.count > 1 ? 'digest' : 'text',
+        notice.count,
+        'sent',
+      );
   }
   private async sendReportNotification(
     report: SessionReport,
@@ -3818,6 +4003,37 @@ export class Manager {
           };
         }
       }
+      delete interaction.futureTurnChoice;
+      if (
+        !control.paused &&
+        !currentApprovalSession.pendingExecutionPolicy &&
+        ['codex', 'traecli'].includes(currentApprovalSession.agent) &&
+        mode !== 'native' &&
+        interaction.approvalRunId &&
+        !interaction.elicitation
+      ) {
+        const receipt = this.approvalPolicyInfo(session.id).nativeState;
+        const boundary =
+          receipt?.sandbox === 'readOnly'
+            ? 'read-only'
+            : receipt?.sandbox === 'workspaceWrite'
+              ? 'workspace'
+              : undefined;
+        if (
+          boundary &&
+          receipt?.policy === 'on-request' &&
+          receipt.reviewer === 'user' &&
+          this.store.approvals.firstPolicyPrompt(session.id, interaction.id)
+        ) {
+          interaction.futureTurnChoice = { boundary, epoch: control.epoch };
+          interaction.approvalContext = {
+            label: interaction.approvalContext?.label ?? '按需确认',
+            description:
+              (interaction.approvalContext?.description ?? '') +
+              ' 可单独设置本会话后续轮次的审批策略，聊天中使用 /tab approval execution-menu。',
+          };
+        }
+      }
       this.store.approvals.state(interaction.id, 'awaiting_human');
     }
     if (request.mode !== 'async') {
@@ -3977,6 +4193,7 @@ export class Manager {
           try {
             await beforeDelivery;
             if (finished) return;
+            if ((await this.batchApprovals(interactionMessage, interaction)) || finished) return;
             delivery = await channel?.sendInteraction?.(
               interactionMessage,
               interaction,
@@ -4033,20 +4250,43 @@ export class Manager {
                   }
                 : undefined,
             );
+            if (delivery && interaction.kind === 'approval')
+              this.store.approvals.notice(
+                session.id,
+                interaction.id,
+                interactionMessage.route.platform,
+                'card',
+                1,
+                'sent',
+              );
             if (finished) {
               closeCard();
               return;
             }
             if (delivery) return;
           } catch {
-            if (finished) return;
+            if (finished || delivery) return;
+            if (interaction.kind === 'approval' && channel?.sendInteraction)
+              this.store.approvals.notice(
+                session.id,
+                interaction.id,
+                interactionMessage.route.platform,
+                'card',
+                1,
+                'unknown',
+              );
             this.store.event(
               session.id,
               'delivery_error',
               '卡片投递失败或结果未知，已改用文字答题方式。',
             );
           }
-          await this.send(interactionMessage, interactionText(interaction), session.id);
+          await this.send(
+            interactionMessage,
+            interactionText(interaction),
+            session.id,
+            interaction.kind === 'approval' ? { id: interaction.id, count: 1 } : undefined,
+          );
         })(),
       );
     });
@@ -4108,6 +4348,67 @@ export class Manager {
       });
     } else this.store.event(sessionId, 'decision', JSON.stringify({ id, answer }));
     pending.settle(answer);
+  }
+
+  // Collapse ordinary notifications only. Each RPC retains its own deadline and decision.
+  private batchApprovals(message: Incoming, request: Interaction): Promise<boolean> {
+    const wait = this.config.approvalBatchMs ?? 2000;
+    if (
+      !wait ||
+      message.route.platform === 'local' ||
+      request.kind !== 'approval' ||
+      request.elicitation ||
+      !request.approvalRisk?.scope ||
+      !request.expiresAt ||
+      request.expiresAt - Date.now() < 30000
+    )
+      return Promise.resolve(false);
+    const key = JSON.stringify([
+      request.sessionId,
+      request.approvalRunId,
+      request.approvalBoundary,
+      message.route,
+    ]);
+    return new Promise((resolve) => {
+      let batch = this.approvalBatches.get(key);
+      if (!batch) {
+        batch = [];
+        this.approvalBatches.set(key, batch);
+        setTimeout(() => {
+          this.approvalBatches.delete(key);
+          const live = batch!.filter(
+            ({ request: r }) => this.pending.has(r.id) && r.expiresAt! > Date.now(),
+          );
+          if (live.length > 1) {
+            const details = live.map(({ request: r }) => interactionText(r)).join('\n\n');
+            this.trackInteraction(
+              this.send(
+                message,
+                '有 ' +
+                  live.length +
+                  ' 项待审批，请逐项处理。也可在网页「审批与记录」中查看。\n\n' +
+                  (Buffer.byteLength(details) > 3500
+                    ? '详情较长，请使用 /tab pending 查看全部待办。\n' +
+                      live
+                        .slice(0, 8)
+                        .map(({ request: r }) => '/tab inspect ' + r.id)
+                        .join('\n')
+                    : details),
+                request.sessionId,
+                { id: live[0]!.request.id, count: live.length },
+              ),
+            );
+            this.store.event(
+              request.sessionId,
+              'system',
+              JSON.stringify({ type: 'approval_digest', ids: live.map((x) => x.request.id) }),
+            );
+          }
+          for (const item of batch!) item.finish(live.length > 1);
+        }, wait);
+      }
+      batch.push({ request, finish: resolve });
+    });
   }
 
   private interruptRun(sessionId: string, reason: Error): void {
@@ -5948,6 +6249,29 @@ export class Manager {
     }
     if (action === 'approval') {
       const sub = args[0];
+      if (['pause', 'resume', 'grants', 'revoke'].includes(sub ?? '')) {
+        const info = this.approvalPolicyInfo(current.id);
+        if (sub === 'grants')
+          return reply(
+            (info.automation.paused ? '框架自动批准已暂停。' : '') +
+              (info.grants.map((g) => g.label + ' · /tab approval revoke ' + g.id).join('\n') ||
+                '没有生效的本轮授权。'),
+          );
+        this.controlApprovals(
+          current.id,
+          info.revision,
+          info.automation.epoch,
+          sub as 'pause' | 'resume' | 'revoke',
+          args[1],
+        );
+        return reply(
+          sub === 'pause'
+            ? '已暂停框架自动批准。原生已授权限不受影响。'
+            : sub === 'resume'
+              ? '已恢复框架审批策略，不恢复旧授权。'
+              : '已撤销此授权，独立的分级规则不变。',
+        );
+      }
       if (sub === 'execution') {
         if (!args[1] || args.length > 3)
           throw Error(
@@ -6034,7 +6358,7 @@ export class Manager {
       }
       return this.sendManagement(
         message,
-        `本会话审批方式：${info.frameworkModes.find((m) => m.id === info.frameworkMode)?.label}\n\n${info.coverage}\n${info.legacyAuto ? '旧版全部自动允许已停止自动放行，请选择新的审批方式。\n' : ''}\n风险分级自动：明确低/中风险自动，高风险及未知由用户确认；不自动回答提问和登录授权。人工确认仅针对送达框架的请求。原生策略可直接沿用，或展开本会话指定。授权只在当前 Session 和执行阶段生效，不共享给父子任务。`,
+        `本会话审批方式：${info.frameworkModes.find((m) => m.id === info.frameworkMode)?.label}\n\n${info.coverage}\n${info.legacyAuto ? '旧版全部自动允许已停止自动放行，请选择新的审批方式。\n' : ''}\n风险分级自动：仅对符合规则的普通文件读写和固定目录查询自动批准，额外权限、其他命令、高风险及未知请求仍需确认。不自动回答提问和登录授权。人工确认仅针对送达框架的请求。原生策略可直接沿用，或展开本会话指定。授权只在当前 Session 和执行阶段生效，不共享给父子任务。`,
         current.id,
         'approval',
         [

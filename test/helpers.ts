@@ -81,7 +81,9 @@ export function fixture(
     defaultWorkspace: 'default',
     workspaces: { default: dir },
     agents: {
-      codex: { command: 'codex' },
+      // Most fixtures simulate manual approvals and legacy RPCs without policy receipts.
+      // Default-policy tests remove this explicit instance override.
+      codex: { command: 'codex', defaultExecutionPolicy: null },
       claude: {},
       opencode: { command: 'opencode' },
       traecli: { command: 'traecli' },

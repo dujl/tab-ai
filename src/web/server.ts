@@ -563,6 +563,41 @@ export function createDashboard(manager: Manager, token: string, setup?: SetupSe
         );
         return json(response, 201, session);
       }
+      const grants =
+        /^\/api\/sessions\/([^/]+)\/(approval-grants(?:\/([^/]+)\/revoke)?|approval-automation\/(pause|resume))$/.exec(
+          path,
+        );
+      if (grants) {
+        const id = grants[1]!;
+        if (!manager.store.get(id)) return json(response, 404, { error: '会话不存在' });
+        if (grants[2] === 'approval-grants' && request.method === 'GET') {
+          const {
+            automation,
+            grants: items,
+            revision,
+            releasePending,
+          } = manager.approvalPolicyInfo(id);
+          return json(response, 200, { automation, items, revision, releasePending });
+        }
+        if (request.method === 'POST' && (grants[3] || grants[4])) {
+          const data = z
+            .object({ revision: z.string().min(1), epoch: z.number().int().nonnegative() })
+            .strict()
+            .parse(await body(request));
+          return json(
+            response,
+            200,
+            manager.controlApprovals(
+              id,
+              data.revision,
+              data.epoch,
+              grants[4] === 'pause' ? 'pause' : grants[4] === 'resume' ? 'resume' : 'revoke',
+              grants[3],
+            ),
+          );
+        }
+        return json(response, 405, { error: '不支持的操作' });
+      }
       const match =
         /^\/api\/sessions\/([^/]+)\/(events|records|usage|todos|approval-audit|approval-policy|messages|begin|stop|answer|detach|attach|close|open|settings|replace-workspace|maintenance|compact|loops|loop-stop|reset|im-entry|relay|relay-models)$/.exec(
           path,
@@ -715,7 +750,10 @@ export function createDashboard(manager: Manager, token: string, setup?: SetupSe
           }
         }
         if (action === 'approval-audit' && request.method === 'GET')
-          return json(response, 200, { items: manager.store.approvals.records(id) });
+          return json(response, 200, {
+            items: manager.store.approvals.records(id),
+            metrics: manager.store.approvals.metrics(id),
+          });
         if (action === 'approval-policy') {
           if (request.method === 'GET') {
             const load =
@@ -731,12 +769,33 @@ export function createDashboard(manager: Manager, token: string, setup?: SetupSe
               .object({
                 mode: z.string().min(1).max(80).optional(),
                 executionPolicy: executionPolicySchema.optional(),
+                futureTurns: z
+                  .object({
+                    requestId: z.string().uuid(),
+                    preset: z.enum(['risk', 'ask', 'quiet']),
+                  })
+                  .strict()
+                  .optional(),
                 frameworkMode: z.enum(['risk-based', 'manual', 'native']).optional(),
                 revision: z.string().min(1),
                 revoke: z.boolean().default(false),
               })
               .strict()
               .parse(await body(request));
+            if (data.futureTurns) {
+              if (data.mode || data.frameworkMode || data.revoke || data.executionPolicy)
+                throw Error('后续轮次设置必须单独提交');
+              return json(
+                response,
+                200,
+                await manager.setFutureTurnPolicy(
+                  id,
+                  data.futureTurns.requestId,
+                  data.futureTurns.preset,
+                  data.revision,
+                ),
+              );
+            }
             if (data.executionPolicy) {
               if (data.mode || data.frameworkMode || data.revoke)
                 throw Error('请单独提交执行策略，不能与旧审批设置混用');
@@ -770,10 +829,18 @@ export function createDashboard(manager: Manager, token: string, setup?: SetupSe
               q: z.string().max(200).default(''),
             })
             .parse(Object.fromEntries(params));
-          return json(
-            response,
-            200,
-            executionRecords(
+          const policy = manager.approvalPolicyInfo(id);
+          return json(response, 200, {
+            approvalStatus: {
+              paused: policy.automation.paused,
+              label: policy.executionPolicy
+                ? policy.executionLabel
+                : policy.frameworkModes.find((m) => m.id === policy.frameworkMode)?.label,
+              grantCount: policy.grants.length,
+              network: policy.nativeState?.networkAccess,
+              sandbox: policy.nativeState?.sandbox,
+            },
+            ...executionRecords(
               manager.store,
               id,
               query,
@@ -781,7 +848,7 @@ export function createDashboard(manager: Manager, token: string, setup?: SetupSe
               manager.usageSession(id),
               manager.usageInformation(id),
             ),
-          );
+          });
         }
         if (request.method === 'GET' && action === 'maintenance')
           return json(response, 200, manager.maintenanceInfo(id));
