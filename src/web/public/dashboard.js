@@ -1,6 +1,13 @@
-import { awaitingUserReview, byProgress, compareCreated } from './work-navigation.js';
+import { awaitingUserReview, byProgress, compareCreated, isArchived } from './work-navigation.js';
 import { appendMatch, compareMatches, createHistorySearch } from './history-search.js';
-import { createWorkbench, taskAcceptanceText } from './workbench.js';
+import {
+  createWorkbench,
+  taskDisplayState,
+  executionIssue,
+  taskDisplayLabel,
+  taskStatusLabels,
+  taskStatusDetail,
+} from './workbench.js';
 import { showAgentRelay } from './agent-relay.js';
 import { preserveConversationScroll } from './transcript-scroll.js';
 import { renderMarkdown } from './markdown.js';
@@ -225,6 +232,13 @@ export function pendingReviews() {
     },
   };
 }
+function requestLabel(requests) {
+  const approvals = requests.filter((r) => r.kind === 'approval').length,
+    questions = requests.length - approvals;
+  return [approvals ? `待审批 ${approvals}` : '', questions ? `待回答 ${questions}` : '']
+    .filter(Boolean)
+    .join(' · ');
+}
 // Roll up blocked reviews for navigation, but keep each retry with its direct parent.
 export function acceptanceRetries(tree, n) {
   const groups = new Map();
@@ -252,13 +266,20 @@ export function acceptanceRetries(tree, n) {
   }
   return [...groups.values()];
 }
-// Rank actionable native requests, independently of tree ancestry/execution state.
 export function taskInbox(tree, interactions = [], now = Date.now()) {
   const pending = new Map();
+  const sessions = new Map();
+  for (const n of tree.nodes.values()) if (n.session) sessions.set(n.session.id, n);
   for (const r of interactions) {
     if (Number.isFinite(r.expiresAt) && r.expiresAt <= now) continue;
-    const n = [...tree.nodes.values()].find((n) => n.session?.id === r.sessionId);
-    if (!n || ['closed', 'detached'].includes(n.session.status)) continue;
+    const n = sessions.get(r.sessionId);
+    if (
+      !n ||
+      isArchived(n) ||
+      n.record?.presentation?.state === 'completed' ||
+      n.session.status === 'detached'
+    )
+      continue;
     const entry = pending.get(n.key) || {
       node: n,
       requests: [],
@@ -277,19 +298,46 @@ export function taskInbox(tree, interactions = [], now = Date.now()) {
         a.createdAt - b.createdAt ||
         a.node.key.localeCompare(b.node.key),
     )
-    .map((e) => {
-      const approvals = e.requests.filter((r) => r.kind === 'approval').length,
-        questions = e.requests.length - approvals;
-      return {
-        ...e,
-        label: [approvals ? `待审批 ${approvals}` : '', questions ? `待回答 ${questions}` : '']
-          .filter(Boolean)
-          .join(' · '),
-        tab: 'records',
-      };
-    });
+    .map((e) => ({ ...e, label: requestLabel(e.requests), tab: 'records' }));
+  // Roll up live requests for each ancestor, without turning the ancestors
+  // themselves into additional inbox items or forwarding an answer to them.
+  const branches = new Map();
+  for (const entry of attention) {
+    const source = entry.node;
+    for (const node of taskPath(tree, source.key)) {
+      if (node !== source && (!source.task || node.task?.rootId !== source.task.rootId)) continue;
+      const branch = branches.get(node.key) ?? { sources: [], requests: [] };
+      branch.sources.push(entry);
+      branch.requests.push(...entry.requests);
+      branches.set(node.key, branch);
+    }
+  }
+  for (const branch of branches.values()) branch.label = requestLabel(branch.requests);
   const preparation = [];
   for (const n of tree.nodes.values()) {
+    const p = n.record?.presentation;
+    if (n.task?.state === 'cancelled' || n.record?.goalState === 'cancelled') continue;
+    if (!pending.has(n.key) && (!p || p.state === 'pending')) {
+      const issue = executionIssue(n);
+      if (issue) {
+        attention.push({ node: n, label: issue, tab: 'conversation' });
+        continue;
+      }
+    }
+    if (p && !pending.has(n.key) && n.session) {
+      // Older servers send a warning without a projected task state.
+      if (!p.state && p.warning && !p.warning.extended && n.session.status === 'running') {
+        attention.push({ node: n, label: taskStatusDetail(n), tab: 'conversation' });
+      } else if (p.action && p.action !== 'request') {
+        attention.push({
+          node: n,
+          label: p.action === 'review' ? '待用户验收' : p.detail,
+          tab: ['held', 'review', 'retryReview'].includes(p.action) ? 'results' : 'conversation',
+        });
+      } else if (p.state === 'ready')
+        preparation.push({ node: n, label: '待补充目标', tab: 'conversation' });
+      continue;
+    }
     if (
       !pending.has(n.key) &&
       n.session?.status === 'idle' &&
@@ -330,30 +378,10 @@ export function taskInbox(tree, interactions = [], now = Date.now()) {
     .filter((n) => n.session?.status !== 'closed' && n.task?.state !== 'cancelled')
     .sort(byProgress);
   preparation.sort((a, b) => byProgress(a.node, b.node));
-  return { attention, preparation, recent };
+  return { attention, preparation, recent, branches };
 }
 import { taskPath, taskRoot, isInBranch, taskColumns, outlineRows } from './task-structure.js';
 const $ = (id) => document.getElementById(id);
-const taskLabels = {
-  provisioning: '创建中',
-  queued: '排队',
-  running: '执行中',
-  waiting: '等待结果 / 补充',
-  review: '待验收',
-  completed: '已完成',
-  blocked: '需处理',
-  paused: '已暂停',
-  cancelled: '已取消',
-};
-const sessionLabels = {
-  idle: '空闲',
-  running: '运行中',
-  waiting: '待确认',
-  interrupted: '已中断',
-  error: '发生错误',
-  detached: '原生终端中',
-  closed: '已关闭',
-};
 const platforms = {
   local: '本地',
   lark: '飞书',
@@ -373,7 +401,6 @@ const button = (text, fn, cls = '') => {
   b.onclick = fn;
   return b;
 };
-const badge = (t) => el('span', `task-badge ${t.state}`, taskLabels[t.state] || t.state);
 const field = (label, value) => {
   const row = el('div', 'detail-field');
   row.append(el('dt', '', label), el('dd', '', value || '—'));
@@ -468,7 +495,7 @@ export function buildSessionTree(state) {
 }
 export function filterSessionTree(
   tree,
-  { query = '', kind = '', bot = '', status = '', hits } = {},
+  { query = '', kind = '', bot = '', status = '', displayState = '', hits } = {},
 ) {
   const visible = new Set(),
     matches = new Set();
@@ -476,6 +503,7 @@ export function filterSessionTree(
   for (const n of tree.nodes.values()) {
     if ((kind === 'plain' && n.task) || (kind === 'tasks' && !n.task)) continue;
     if (bot && n.route.account !== bot) continue;
+    if (displayState && n.displayState !== displayState) continue;
     if (
       status &&
       (status.startsWith('task:')
@@ -520,9 +548,9 @@ export function taskCreationKey() {
 }
 
 export function createConsole({ api, refresh, selectSession, showError }) {
+  const daily = location.pathname === '/work';
   const pending = pendingReviews(),
     submitting = new Set();
-  const daily = location.pathname === '/work';
   const initial = new URLSearchParams(location.search),
     treeMode = (value) => (['outline', 'columns'].includes(value) ? value : 'flow'),
     normalizeTab = (value) =>
@@ -534,6 +562,7 @@ export function createConsole({ api, refresh, selectSession, showError }) {
             ? 'conversation'
             : 'structure';
   let state,
+    inbox,
     tree = { nodes: new Map(), roots: [] },
     view = initial.get('view') || 'tasks',
     selectedKey = initial.get('node') || '',
@@ -563,12 +592,6 @@ export function createConsole({ api, refresh, selectSession, showError }) {
         showError(e);
       }
     };
-  const goalLabels = {
-    user_review: '待用户验收',
-    needs_goal: '待明确目标',
-    active: '进行中',
-    ...taskLabels,
-  };
   const nav = [
     ['tasks', daily ? '工作台' : '任务'],
     ['overview', daily ? '动态' : '总览'],
@@ -593,8 +616,7 @@ export function createConsole({ api, refresh, selectSession, showError }) {
   status.setAttribute('aria-label', '按状态筛选');
   status.append(
     new Option('全部状态', ''),
-    ...Object.entries(goalLabels).map(([k, v]) => new Option(`目标 · ${v}`, 'goal:' + k)),
-    ...Object.entries(sessionLabels).map(([k, v]) => new Option(`执行 · ${v}`, k)),
+    ...Object.entries(taskStatusLabels).map(([key, label]) => new Option(label, key)),
   );
   const historySearch = createHistorySearch(api, () => {
     treeSignature = detailSignature = '';
@@ -791,7 +813,13 @@ export function createConsole({ api, refresh, selectSession, showError }) {
     choose(n);
   }
   function sync(next) {
-    state = next;
+    const now = Date.now();
+    state = {
+      ...next,
+      interactions: (next.interactions || []).filter(
+        (r) => !Number.isFinite(r.expiresAt) || r.expiresAt > now,
+      ),
+    };
     tree = buildSessionTree(state);
     pending.sync(tree, state, submitReview);
     const catalog = new Map((state.taskNodes || []).map((n) => [n.key, n]));
@@ -812,10 +840,13 @@ export function createConsole({ api, refresh, selectSession, showError }) {
       n.agent = n.session?.agent || n.agent;
       n.pendingReview = pending.has(n.task?.id);
     }
+    inbox = taskInbox(tree, state.interactions);
+    const needsInput = new Set(inbox.attention.map((e) => e.node.key));
+    for (const n of tree.nodes.values())
+      n.displayState = taskDisplayState(n, needsInput.has(n.key));
     if (tree.nodes.has(pendingKey)) pendingKey = '';
     if (!tree.nodes.has(selectedKey) && !pendingKey)
-      selectedKey =
-        (work && taskInbox(tree, state.interactions).recent[0]?.key) || tree.roots[0]?.key || '';
+      selectedKey = (work && inbox.recent[0]?.key) || tree.roots[0]?.key || '';
     if (
       work &&
       !tree.nodes.get(selectedKey)?.session &&
@@ -828,21 +859,12 @@ export function createConsole({ api, refresh, selectSession, showError }) {
     return tree.nodes.get(selectedKey)?.session?.id;
   }
   function filtered() {
-    const result = filterSessionTree(tree, {
+    return filterSessionTree(tree, {
       query,
       hits: historySearch.hits,
       bot: botFilter,
-      status: statusFilter.startsWith('goal:') ? '' : statusFilter,
+      displayState: statusFilter,
     });
-    if (statusFilter.startsWith('goal:')) {
-      for (const key of result.matches)
-        if (tree.nodes.get(key).record.goalState !== statusFilter.slice(5))
-          result.matches.delete(key);
-      result.visible.clear();
-      for (const key of result.matches)
-        for (const p of taskPath(tree, key)) result.visible.add(p.key);
-    }
-    return result;
   }
   function render(next) {
     if (next) state = next;
@@ -867,6 +889,8 @@ export function createConsole({ api, refresh, selectSession, showError }) {
     $('task-detail').hidden =
       !isTaskView || !n || ['conversation', 'records', 'todos'].includes(tab);
     $('records-panel').hidden = !isTaskView || !n?.session || tab !== 'records';
+    const target = $(tab === 'records' ? 'records-pending' : 'conversation-interactions');
+    if ($('interactions').parentElement !== target) target.append($('interactions'));
     $('token-usage-panel').hidden = !isTaskView || !n?.session || !state.tokenUsage;
     $('session-pending').hidden = !isTaskView || !n || tab !== 'conversation' || !!n.session;
     $('create-child-session').hidden =
@@ -927,36 +951,27 @@ export function createConsole({ api, refresh, selectSession, showError }) {
         tab,
         node: n,
         nodeState,
-        inbox: taskInbox(tree, state.interactions),
+        inbox,
       });
   }
   function nodeState(n) {
-    return (
-      taskAcceptanceText(n.record) ||
-      goalLabels[n.record.goalState] ||
-      n.record.goalState ||
-      '进行中'
-    );
+    return taskDisplayLabel(n);
   }
   function nodeButton(n, cls = '', onSelect = () => choose(n)) {
     const b = button('', onSelect, cls);
     b.dataset.nodeKey = n.key;
-    b.dataset.status = n.session?.status || 'idle';
+    b.dataset.status = isArchived(n)
+      ? 'closed'
+      : {
+          active: 'running',
+          attention: 'waiting',
+          paused: 'interrupted',
+        }[n.displayState] || 'idle';
     b.setAttribute('aria-selected', String(n.key === selectedKey));
     b.append(el('strong', '', n.title));
     const meta = el('small', 'session-meta');
-    meta.append(
-      el('span', '', nodeState(n)),
-      el(
-        'span',
-        'session-status',
-        state.interactions.some((r) => r.sessionId === n.session?.id)
-          ? '待确认'
-          : n.session
-            ? sessionLabels[n.session.status]
-            : '创建中',
-      ),
-    );
+    meta.append(el('span', 'session-status', nodeState(n)));
+    meta.title = taskStatusDetail(n);
     b.append(meta);
     const usage = state.sessionUsage?.[n.session?.id];
     if (usage) {
@@ -1031,11 +1046,13 @@ export function createConsole({ api, refresh, selectSession, showError }) {
   function renderSidebar() {
     const { matches } = filtered(),
       filtering = !!query || !!botFilter || !!statusFilter,
-      inbox = taskInbox(tree, state.interactions),
       used = new Set(),
-      rootsOnly = listScope === 'roots';
-    for (const b of scopeSwitch.children)
-      b.setAttribute('aria-pressed', String(b.dataset.scope === listScope));
+      rootsOnly = listScope === 'roots' && !statusFilter;
+    for (const b of scopeSwitch.children) {
+      b.setAttribute('aria-pressed', String(b.dataset.scope === (rootsOnly ? 'roots' : 'all')));
+      b.disabled = !!statusFilter && b.dataset.scope === 'roots';
+      b.title = b.disabled ? '按状态筛选时显示所有匹配的任务' : '';
+    }
     const signature = JSON.stringify([
       state.taskNodes,
       state.tasks,
@@ -1058,6 +1075,7 @@ export function createConsole({ api, refresh, selectSession, showError }) {
         tree,
         inbox,
         matches,
+        filterKey: JSON.stringify([query, botFilter, statusFilter]),
         selectedKey,
         filtering,
         query,
@@ -1086,11 +1104,7 @@ export function createConsole({ api, refresh, selectSession, showError }) {
       }
       return [...groups.values()].map((e) => {
         if (rootsOnly && e.requests) {
-          const approvals = e.requests.filter((r) => r.kind === 'approval').length,
-            questions = e.requests.length - approvals;
-          e.label = [approvals ? `待审批 ${approvals}` : '', questions ? `待回答 ${questions}` : '']
-            .filter(Boolean)
-            .join(' · ');
+          e.label = requestLabel(e.requests);
           if (
             e.target.key !== e.node.key ||
             e.requests.some((r) => r.sessionId !== e.node.session?.id)
@@ -1292,6 +1306,7 @@ export function createConsole({ api, refresh, selectSession, showError }) {
       action.onclick = () => {
         pending.cancel(task.id);
         n.pendingReview = false;
+        inbox = taskInbox(tree, state.interactions);
         render();
       };
     } else if (blocked) {
@@ -1328,9 +1343,53 @@ export function createConsole({ api, refresh, selectSession, showError }) {
         } else {
           pending.confirm(task);
           n.pendingReview = true;
+          inbox = taskInbox(tree, state.interactions);
           render();
         }
       };
+    }
+  }
+  function renderBranchRequests(n) {
+    const bar = $('branch-requests'),
+      branch = inbox.branches.get(n.key);
+    const records = $('task-tabs').querySelector('[data-tab="records"]');
+    records.textContent = recordsLabel + (branch ? ' · ' + branch.requests.length : '');
+    const sources = branch?.sources ?? [];
+    // A single local request is already visible in the conversation. For
+    // descendants keep every source reachable even if a long card fills it.
+    bar.hidden = !sources.some((s) => s.node.key !== n.key);
+    const signature = JSON.stringify([
+      n.key,
+      sources.map((s) => [s.node.title, s.label, s.requests.map((r) => r.id)]),
+    ]);
+    if (bar.dataset.signature === signature) return;
+    bar.dataset.signature = signature;
+    bar.replaceChildren();
+    if (bar.hidden) return;
+    const summary = el('strong', '', sources.length === 1 ? '下级待处理' : branch.label);
+    summary.setAttribute('role', 'status');
+    bar.append(summary);
+    for (const source of sources) {
+      const target = source.node;
+      const path = taskPath(tree, target.key)
+        .map((p) => p.title)
+        .join(' / ');
+      const jump = button('', () => {
+        selectSession(target.session.id, target.task?.id, {
+          tab: state.executionRecords ? 'records' : 'conversation',
+        });
+        const card = [...$('interactions').children].find(
+          (item) => item.dataset.requestId === source.requests[0].id,
+        );
+        card?.scrollIntoView({ block: 'start' });
+      });
+      jump.append(
+        el('span', '', target.key === n.key ? '本任务' : target.title),
+        el('small', '', source.label + ' ›'),
+      );
+      jump.title = path + ' · ' + source.label;
+      jump.setAttribute('aria-label', '查看 ' + jump.title);
+      bar.append(jump);
     }
   }
   function renderAcceptanceRetries(n) {
@@ -1396,6 +1455,7 @@ export function createConsole({ api, refresh, selectSession, showError }) {
     }
   }
   function renderDetails(n) {
+    renderBranchRequests(n);
     renderRootReview(n);
     renderAcceptanceRetries(n);
     const path = taskPath(tree, n.key);
@@ -1409,7 +1469,7 @@ export function createConsole({ api, refresh, selectSession, showError }) {
       el(
         'span',
         'muted',
-        `执行：${n.session ? sessionLabels[n.session.status] : '创建中'} · ${n.agent} · ${platforms[n.route.platform]}`,
+        [n.agent, platforms[n.route.platform], taskStatusDetail(n)].filter(Boolean).join(' · '),
       ),
     );
     if (n.task?.heldJobs)
@@ -1460,19 +1520,18 @@ export function createConsole({ api, refresh, selectSession, showError }) {
     const list = el('div', 'direct-children');
     list.setAttribute('aria-label', '直接子任务');
     for (const child of children) {
+      const branch = inbox.branches.get(child.key);
       const jump = button(
         '',
         () => (daily && child.session ? choose(child, true) : focus(child)),
         'direct-child',
       );
-      const pending =
-        child.session && state.interactions.some((r) => r.sessionId === child.session.id);
       jump.append(
         el('strong', '', child.title),
         el(
           'span',
-          pending ? 'flow-pending' : '',
-          pending ? '待处理' : child.session?.status === 'closed' ? '会话已关闭' : nodeState(child),
+          branch || child.displayState === 'attention' ? 'flow-pending' : '',
+          branch?.label || nodeState(child),
         ),
         el('span', '', '›'),
       );
@@ -1672,9 +1731,8 @@ export function createConsole({ api, refresh, selectSession, showError }) {
           for (const text of report[key]) list.append(el('li', '', text));
           panel.append(list);
         }
-    } else
-      panel.append(el('p', 'empty-inline', '尚未提交成果。执行空闲或关闭对话不代表目标完成。'));
-    if (n.task && n.task.executionMode !== 'interactive') {
+    } else panel.append(el('p', 'empty-inline', '尚未提交成果。归档会保留当前进度。'));
+    if (!isArchived(n) && n.task && n.task.executionMode !== 'interactive') {
       const task = n.task,
         actions = el('div', 'task-actions');
       if (task.heldJobs)
@@ -1685,7 +1743,7 @@ export function createConsole({ api, refresh, selectSession, showError }) {
             `${task.heldJobs} 项工作已暂存。新消息可继续，不会自动重放这些工作；核对后可点击“继续暂存工作”。`,
           ),
         );
-      if (task.state !== 'cancelled') {
+      if (!['cancelled', 'completed'].includes(task.state)) {
         if (task.heldJobs && !['paused', 'blocked'].includes(task.state))
           actions.append(
             button(
@@ -1696,18 +1754,22 @@ export function createConsole({ api, refresh, selectSession, showError }) {
               }),
             ),
           );
-        actions.append(
-          button(
-            ['paused', 'blocked'].includes(task.state) ? '继续任务' : '暂停子树',
-            run(async () => {
-              await api(
-                `/tasks/${task.id}/${['paused', 'blocked'].includes(task.state) ? 'resume' : 'pause'}`,
-                {},
-              );
-              await refresh();
-            }),
-          ),
-        );
+        // Use the conversation's recovery controls so diagnostics and evidence
+        // requirements are the same whichever tab the user started from.
+        if (task.state === 'blocked' || task.state === 'paused') {
+          if (n.session && n.displayState !== 'active')
+            actions.append(button('查看恢复操作', () => choose(n, true)));
+        } else if (n.displayState !== 'paused') {
+          actions.append(
+            button(
+              '暂停子树',
+              run(async () => {
+                await api(`/tasks/${task.id}/pause`, {});
+                await refresh();
+              }),
+            ),
+          );
+        }
         actions.append(
           button(
             '取消子树',
@@ -1827,8 +1889,8 @@ export function createConsole({ api, refresh, selectSession, showError }) {
         if (!section.isConnected) return;
         if (!more) list.replaceChildren();
         note.textContent = data.reports.length
-          ? '报告记录了交付依据；关闭会话不代表目标完成。'
-          : '尚无报告。关闭会话或提交任务成果后会自动整理，也可主动生成。';
+          ? '报告记录了交付依据。归档不会代替验收。'
+          : '尚无报告。归档任务或提交任务成果后会自动整理，也可主动生成。';
         for (const r of data.reports) {
           const item = el('details', 'task-settings');
           item.dataset.reportId = r.id;
@@ -1837,7 +1899,7 @@ export function createConsole({ api, refresh, selectSession, showError }) {
             el(
               'summary',
               '',
-              `v${r.version} · ${status[r.state] || r.state} · ${labels[r.outcome] || r.outcome}`,
+              `v${r.version} · ${status[r.state] || r.state} · ${awaitingUserReview(n.task) && r.outcome === 'completed' ? '已提交' : labels[r.outcome] || r.outcome}`,
             ),
             el(
               'p',
@@ -1950,7 +2012,6 @@ export function createConsole({ api, refresh, selectSession, showError }) {
           })
         : [el('p', 'empty-inline', '还没有任务，创建后可以直接对话或逐层拆分。')]),
     );
-    const inbox = taskInbox(tree, state.interactions);
     $('attention').replaceChildren(
       ...(inbox.attention.length
         ? inbox.attention.map((e) => {
@@ -1971,7 +2032,7 @@ export function createConsole({ api, refresh, selectSession, showError }) {
             );
             return b;
           })
-        : [el('p', 'empty-inline', '当前没有等待处理的问题或审批。')]),
+        : [el('p', 'empty-inline', '当前没有待处理的问题、审批或验收。')]),
     );
   }
   function renderAgents() {
@@ -2346,7 +2407,14 @@ export function createConsole({ api, refresh, selectSession, showError }) {
       })();
     };
   }
-  return { render, show, sync, activate, clearPendingReviews: pending.clear };
+  return {
+    render,
+    show,
+    sync,
+    activate,
+    clearPendingReviews: pending.clear,
+    pendingInteractions: () => inbox?.branches.get(selectedKey)?.requests ?? [],
+  };
 }
 
 export function createExecutionRecords({ api, showError }) {

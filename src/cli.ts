@@ -6,6 +6,8 @@ import { writeFileSync, readFileSync, existsSync, mkdirSync } from 'node:fs';
 import { resolve, join, dirname } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { DEFAULT_DATA_DIRECTORY, defaultConfigFile, loadConfig } from './config.js';
+import type { TaskCatalogEntry } from './core/task-catalog.js';
+import { statusText } from './core/task-status.js';
 import { migrateTaskDatabase } from './core/task-migration.js';
 import { SLOGAN } from './brand.js';
 import { serve, credentialKeys, lockDirectory } from './runtime.js';
@@ -226,14 +228,17 @@ program
   .command('list')
   .description('列出运行实例中的会话')
   .action(async () => {
-    const state = (await api('/state')) as { sessions: Session[] };
+    const state = (await api('/state')) as { sessions: Session[]; taskNodes?: TaskCatalogEntry[] };
+    const nodes = new Map(state.taskNodes?.map((n) => [n.sessionId, n]));
     console.table(
       state.sessions.map((s) => ({
         name: sessionName(s),
         managementId: s.id,
         nativeId: s.nativeId ?? '未启动',
         agent: s.agent,
-        status: s.status,
+        status: nodes.get(s.id)?.presentation
+          ? statusText(nodes.get(s.id)!.presentation!)
+          : s.status,
         workspace: s.workspace,
       })),
     );

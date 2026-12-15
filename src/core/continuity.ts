@@ -30,7 +30,8 @@ import {
   type Channel,
 } from './types.js';
 import { sameChat } from './virtual-sessions.js';
-import { taskStateNames, type TaskJob, type TaskRecord } from './task-model.js';
+import { statusText, type TaskPresentation } from './task-status.js';
+import { type TaskJob, type TaskRecord } from './task-model.js';
 import { agentSettingsSchema } from './session-settings.js';
 
 const code = () => randomBytes(8).toString('hex');
@@ -89,6 +90,7 @@ type Grant = z.infer<typeof entrySchema> & {
   requested?: boolean;
 };
 type Node = {
+  presentation?: () => TaskPresentation | undefined;
   s: Session;
   t?: TaskRecord;
   parent?: string;
@@ -371,10 +373,15 @@ export class TaskContinuity {
       tasks = this.store.taskRecords(),
       byTask = new Map<string, Node>(),
       nodes = new Map<string, Node>();
+    let presentations: Map<string | undefined, TaskPresentation | undefined> | undefined;
     const bySession = new Map(tasks.map((t) => [t.sessionId, t]));
     for (const s of sessions) {
       const t = bySession.get(s.id);
       const n: Node = {
+        presentation: () => {
+          presentations ??= new Map(this.m.taskCatalog().map((n) => [n.sessionId, n.presentation]));
+          return presentations.get(s.id);
+        },
         s,
         t,
         policy: t ? this.store.continuityGet<RootPolicy>(chatRootPolicyKind, t.rootId) : undefined,
@@ -740,30 +747,8 @@ export class TaskContinuity {
   }
   private status(n: Node) {
     if (n.grant && !n.grant.active) return '可接续';
-    const req = this.m.interactions().find((r) => r.sessionId === n.s.id);
-    if (req) return req.kind === 'approval' ? '待审批' : '待回答';
-    if (n.s.status === 'running') return '执行中';
-    if (n.s.status === 'error') return '执行异常';
-    if (n.t?.deferred) return '尚未启动';
-    if (n.t?.state === 'review' && n.t.parentId) {
-      const t = n.t;
-      const job = this.store
-        .taskJobs()
-        .find(
-          (j) =>
-            j.parentReport?.sessionId === n.s.id &&
-            j.parentReport?.kind === 'report' &&
-            j.parentReport.version === t.revision &&
-            j.state !== 'cancelled',
-        );
-      if (!job) return '待回传';
-      const parent = this.store.taskRecord(n.t.parentId);
-      if (parent?.deferred) return '等待启动父任务';
-      if (parent?.state === 'paused') return '父任务已暂停';
-      if (job.state === 'pending') return '回传已排队';
-      return '待父任务验收';
-    }
-    return n.t ? taskStateNames[n.t.state] : '待继续';
+    const current = n.presentation?.();
+    return current ? statusText(current) : '已暂停';
   }
   notice(sid: string, text: string, request?: string, only?: string, once?: string) {
     const grants = this.grants().filter(
@@ -1009,13 +994,21 @@ export class TaskContinuity {
       ...items.map((k) => '↳ ' + title(k) + ' · ' + this.status(k) + ' · ' + this.short(rows, k)),
     ].filter(Boolean);
     const buttons: ManagementButton[] = [];
+    const waitingForParent =
+      parent?.t?.deferred &&
+      n.t?.state === 'review' &&
+      this.store
+        .taskJobs('pending')
+        .some(
+          (j) => j.parentReport?.sessionId === n.s.id && j.parentReport?.version === n.t?.revision,
+        );
     if (pending.length && this.permits(n, 'approve'))
       buttons.push(button('处理待办 · ' + pending.length, 'requests ' + id));
     if (
       n.t?.parentId &&
       (n.t.result || n.t.progress) &&
       this.permits(n, 'report') &&
-      status !== '等待启动父任务'
+      !waitingForParent
     ) {
       buttons.push(
         this.action(
@@ -1027,7 +1020,7 @@ export class TaskContinuity {
         ),
       );
     }
-    if (parent?.t?.deferred && status === '等待启动父任务' && this.permits(parent, 'send')) {
+    if (waitingForParent && this.permits(parent, 'send')) {
       notes.push('启动上级后将发送「请核验已回传的子任务成果」。');
       buttons.push(
         this.action(tree, msg, parent, '启动上级并核验', 'send', '请核验已回传的子任务成果'),
@@ -1069,17 +1062,10 @@ export class TaskContinuity {
   private directory(rows: Node[], op: string, args: string[], msg: Incoming) {
     const pending = op === 'pending',
       q = op === 'search' ? args.join(' ').toLowerCase() : '';
-    const concerns = (n: Node) =>
-      [
-        '待审批',
-        '待回答',
-        '待回传',
-        '等待启动父任务',
-        '父任务已暂停',
-        '执行异常',
-        '需处理',
-        '待父任务验收',
-      ].includes(this.status(n));
+    const concerns = (n: Node) => {
+      const p = n.presentation?.();
+      return (!n.grant || n.grant.active) && (p?.state === 'attention' || p?.action === 'review');
+    };
     const roots = rows.filter((n) =>
       pending
         ? concerns(n)
