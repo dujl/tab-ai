@@ -1,3 +1,4 @@
+import { confirmAction } from './action-dialog.js';
 import { awaitingUserReview, byProgress, compareCreated, isArchived } from './work-navigation.js';
 import { appendMatch, compareMatches, createHistorySearch } from './history-search.js';
 import {
@@ -734,6 +735,7 @@ export function createConsole({ api, refresh, selectSession, showError }) {
   }
   const work = daily
     ? createWorkbench({
+        showError,
         api,
         refresh,
         selectSession,
@@ -1227,6 +1229,17 @@ export function createConsole({ api, refresh, selectSession, showError }) {
       if (current?.task?.id === task.id) renderRootReview(current);
     }
   }
+  function currentReview(n) {
+    const current = tree.nodes.get(n.key);
+    if (
+      selectedKey !== n.key ||
+      !awaitingUserReview(current?.task) ||
+      deliveryKey(n.task) !== deliveryKey(current.task) ||
+      reviewBlocker(current, state.interactions)
+    )
+      throw Error('交付或任务状态已变化，请重新核对后再操作。');
+    return current;
+  }
   function openRework(n) {
     const task = n.task,
       dialog = $('rework-dialog'),
@@ -1250,15 +1263,8 @@ export function createConsole({ api, refresh, selectSession, showError }) {
     $('rework-form').onsubmit = async (e) => {
       e.preventDefault();
       if (send.disabled) return;
-      const current = tree.nodes.get(n.key);
       try {
-        if (
-          !awaitingUserReview(current?.task) ||
-          deliveryKey(task) !== deliveryKey(current.task) ||
-          reviewBlocker(current, state.interactions) ||
-          selectedKey !== n.key
-        )
-          throw Error('交付或任务状态已变化，请重新核对后再返工。');
+        currentReview(n);
         if (/^追问[：:]/u.test(text.value.trim()))
           throw Error('返工请直接填写修改要求。要追问，请回到对话。');
         text.readOnly = send.disabled = cancel.disabled = true;
@@ -1327,26 +1333,24 @@ export function createConsole({ api, refresh, selectSession, showError }) {
         ? `请核对${version}交付。通过后归入历史，需要修改可要求返工。`
         : `${version}待验收。当前后端尚未更新，确认可暂存在本页。服务更新后才能提交验收。`;
       action.textContent = supported ? '验收通过' : '更新后提交验收';
-      action.onclick = () => {
+      action.onclick = run(async () => {
         const prompt = `确认验收「${task.title}」${version}并归入历史？`;
-        if (
-          !window.confirm(
-            supported
-              ? prompt
-              : prompt + '\n当前只在本页暂存。服务更新后自动提交本版本，刷新或关闭本页会撤回。',
-          )
-        )
-          return;
+        const detail = supported
+          ? prompt
+          : prompt + '\n当前只在本页暂存。服务更新后自动提交本版本，刷新或关闭本页会撤回。';
+        if (!(await confirmAction(action.textContent, detail))) return;
+        const current = currentReview(n);
+        if (supported !== !!state.rootTaskAcceptance) throw Error('验收服务已更新，请重新确认。');
         if (supported) {
-          void submitReview(task);
-          renderRootReview(n);
+          void submitReview(current.task);
+          renderRootReview(current);
         } else {
-          pending.confirm(task);
-          n.pendingReview = true;
+          pending.confirm(current.task);
+          current.pendingReview = true;
           inbox = taskInbox(tree, state.interactions);
           render();
         }
-      };
+      });
     }
   }
   function renderBranchRequests(n) {
@@ -1399,6 +1403,7 @@ export function createConsole({ api, refresh, selectSession, showError }) {
     const signature = JSON.stringify([
       n.key,
       groups.map(({ parent, children, items }) => [
+        parent.task.id,
         parent.title,
         items,
         children.map((c) => [c.title, c.task.acceptance.reason]),
@@ -1431,15 +1436,11 @@ export function createConsole({ api, refresh, selectSession, showError }) {
         single ? '重新验收' : '重新验收 ' + children.length + ' 项',
         run(async () => {
           const list = children.map((c) => c.title + ' · 第 ' + c.task.revision + ' 版').join('\n');
-          if (
-            !window.confirm(
-              '请「' +
-                parent.title +
-                '」对以下交付重新独立验收？可能重新运行测试，仍需通过验证。\n' +
-                list,
-            )
-          )
-            return;
+          const detail = `请「${parent.title}」对以下交付重新独立验收？可能重新运行测试，仍需通过验证。\n${list}`;
+          if (!(await confirmAction(retry.textContent, detail))) return;
+          // Polling replaces the row if the displayed deliveries or retry jobs change.
+          if (!retry.isConnected || selectedKey !== n.key)
+            throw Error('验收任务已变化，请重新核对交付后再试。');
           retry.disabled = true;
           try {
             await api('/tasks/' + parent.task.id + '/retry-acceptance', { items });

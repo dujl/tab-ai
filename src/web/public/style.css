@@ -1173,6 +1173,13 @@ dialog {
   width: calc(100% - 32px);
   padding: 32px;
 }
+#action-detail {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 50dvh;
+  overflow: auto;
+  font-size: 14px;
+}
 .handoff-document {
   max-width: min(900px, 92vw);
   width: 92vw;

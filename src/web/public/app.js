@@ -1,3 +1,4 @@
+import { confirmAction } from './action-dialog.js';
 import {
   createConsole,
   taskCreationKey,
@@ -247,13 +248,18 @@ function renderTurnWarning(session, warning) {
     button.disabled = warningActions.has(warning.id);
     button.onclick = safe(async () => {
       if (selected !== session.id || warningActions.has(warning.id)) return;
-      if (
-        action === 'stop' &&
-        !window.confirm(
+      if (action === 'stop') {
+        const confirmed = await confirmAction(
+          '停止本轮',
           '停止本轮？已执行的操作不会回滚。若要优先执行新消息，请改用消息队列中的“中断并执行”。',
+        );
+        if (!confirmed) return;
+        if (
+          selected !== session.id ||
+          selectedNode(session.id)?.presentation?.warning?.id !== warning.id
         )
-      )
-        return;
+          throw Error('当前轮次或等待提醒已变化，未停止任务。');
+      }
       warningActions.add(warning.id);
       button.disabled = true;
       try {
@@ -326,13 +332,14 @@ function renderQueue(session, task) {
       button.title = '中断当前轮，优先执行这条消息，其他消息仍在队列中';
       button.onclick = safe(async () => {
         if (selected !== session.id || switchingJobs.has(session.id)) return;
-        if (
-          !window.confirm(
-            '中断当前执行并优先发送下面的消息？将沿用原会话，保留其他排队消息。已执行的操作不会回滚，远端命令可能仍在运行。\n\n' +
-              item.text,
-          )
-        )
-          return;
+        const confirmed = await confirmAction(
+          '中断并执行',
+          '中断当前执行并优先发送下面的消息？将沿用原会话，保留其他排队消息。已执行的操作不会回滚，远端命令可能仍在运行。\n\n' +
+            item.text,
+        );
+        if (!confirmed) return;
+        if (selected !== session.id || !button.isConnected)
+          throw Error('当前轮次或队列已变化，请重新核对消息。');
         switchingJobs.add(session.id);
         button.disabled = true;
         try {
@@ -1687,12 +1694,20 @@ $('composer').onsubmit = (event) => {
       inputVersion = selectedNode(id)?.inputVersion;
     if (!id || !draft.trim() || sending.has(id) || $('send').disabled) return;
     if (inputVersion && draftVersions.get(id) && draftVersions.get(id) !== inputVersion) {
+      const confirmed = await confirmAction(
+        '发送消息',
+        '编辑草稿时任务或交付版本已变化。确认将消息发送给当前版本？如已交付，发送将重新打开任务。',
+      );
+      if (!confirmed) return;
       if (
-        !window.confirm(
-          '编辑草稿时任务或交付版本已变化。确认将消息发送给当前版本？如已交付，发送将重新打开任务。',
-        )
+        selected !== id ||
+        selectedNode(id)?.inputVersion !== inputVersion ||
+        $('prompt').value !== draft ||
+        $('composer').dataset.configLocked === 'true' ||
+        sending.has(id) ||
+        $('send').disabled
       )
-        return;
+        throw Error('任务或草稿已变化，消息未发送。请重新核对后发送。');
       draftVersions.set(id, inputVersion);
     }
     sending.add(id);

@@ -226,6 +226,7 @@ export function createWorkbench({
   selectSession,
   openTaskForm,
   taskCreationKey,
+  showError,
   sessionDisplayTitle,
   platforms,
   current,
@@ -648,6 +649,7 @@ export function createWorkbench({
     platforms,
     sessionDisplayTitle,
     taskCreationKey,
+    showError,
     sourceLabel,
     revealSelected: navigation.revealSelected,
   });
@@ -913,6 +915,7 @@ function setupCreation({
   platforms,
   sessionDisplayTitle,
   taskCreationKey,
+  showError,
   sourceLabel,
   revealSelected,
 }) {
@@ -1120,7 +1123,7 @@ function setupCreation({
     try {
       key = taskCreationKey();
     } catch (e) {
-      alert(e.message);
+      showError(e);
       return;
     }
     form.reset();

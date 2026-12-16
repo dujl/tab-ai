@@ -1,3 +1,5 @@
+import { confirmAction } from './action-dialog.js';
+
 // Keep platform routing values out of labels. Full values are only used for
 // server requests. Use short suffixes when people need to verify an identity.
 export function chatLabel({ route, name }, channels, platforms) {
@@ -111,6 +113,12 @@ export function createContinuity({ api, refresh, current, selectSession, platfor
     }
   };
   const action = (label, fn, cls) => button(label, run(fn), cls);
+  async function confirmChange(title, detail) {
+    const seq = generation;
+    if (!(await confirmAction(title, detail))) return false;
+    if (!dialog.open || seq !== generation) throw Error('接续信息已更新，请重新核对后操作。');
+    return true;
+  }
   const verificationState = (state) =>
     JSON.stringify(tab === '待验证' ? state?.requests : [state?.challenges, state?.invitations]);
   function update(n) {
@@ -198,17 +206,13 @@ export function createContinuity({ api, refresh, current, selectSession, platfor
         const route = routes.find((r) => r.id === chat.value);
         const target = targets.find((t) => t.key === list.value);
         if (!route || !target) throw Error('请先选择本人私聊和任务。');
-        if (
-          !confirm(
-            [
-              '为以下私聊准备 24 小时有效的邀请？',
-              privateChat(route),
-              list.selectedOptions[0].text,
-              scope,
-            ].join('\n'),
-          )
-        )
-          return;
+        const detail = [
+          '为以下私聊准备 24 小时有效的邀请？',
+          privateChat(route),
+          list.selectedOptions[0].text,
+          scope,
+        ].join('\n');
+        if (!(await confirmChange('准备单任务邀请', detail))) return;
         await api('/continuity/invitations', {
           route: route.id,
           key: target.key,
@@ -265,7 +269,10 @@ export function createContinuity({ api, refresh, current, selectSession, platfor
             '」，点「确认关联并继续」。',
         ),
         action('撤销邀请', async () => {
-          if (!confirm('撤销「' + invite.title + '」的接续邀请？\n' + chat)) return;
+          if (
+            !(await confirmChange('撤销邀请', '撤销「' + invite.title + '」的接续邀请？\n' + chat))
+          )
+            return;
           await api('/continuity/invitations/' + invite.id + '/revoke', {});
           await redraw();
         }),
@@ -371,7 +378,10 @@ export function createContinuity({ api, refresh, current, selectSession, platfor
           ]
             .filter(Boolean)
             .join('\n');
-          if (!confirm(details + '\n已核对本人身份和范围，确认保存？')) return;
+          if (
+            !(await confirmChange('保存接续设置', details + '\n已核对本人身份和范围，确认保存？'))
+          )
+            return;
           await api('/continuity/links/' + link.id + '/policy', {
             workspace: dir,
             approve: !!dir && approval.input.checked,
@@ -388,7 +398,13 @@ export function createContinuity({ api, refresh, current, selectSession, platfor
         choices,
         save,
         action('解除关联', async () => {
-          if (!confirm('解除该私聊及其全部新增接续授权？已有的原聊天绑定会保留。')) return;
+          if (
+            !(await confirmChange(
+              '解除关联',
+              '解除该私聊及其全部新增接续授权？已有的原聊天绑定会保留。',
+            ))
+          )
+            return;
           await api('/continuity/links/' + link.id + '/revoke', {});
           await redraw();
         }),
@@ -417,7 +433,8 @@ export function createContinuity({ api, refresh, current, selectSession, platfor
         const key = accept ? list.value : undefined;
         if (accept && !key) throw Error('请先核对并选择一个任务。');
         const desc = accept ? '仅批准「' + list.selectedOptions[0].text + '」' : '拒绝此申请';
-        if (!confirm([desc, privateChat(v), '已核对 ' + v.phrase + ' ？'].join('\n'))) return;
+        const detail = [desc, privateChat(v), '已核对 ' + v.phrase + ' ？'].join('\n');
+        if (!(await confirmChange(accept ? '批准申请' : '拒绝申请', detail))) return;
         await api('/continuity/requests/' + v.id + '/decision', {
           key,
           sender: r.sender,
@@ -514,8 +531,8 @@ export function createContinuity({ api, refresh, current, selectSession, platfor
 
       const revoke = (exclude) => async () => {
         const warning = g.locations?.length ? '关联的话题和群聊也将停止接续。' : '';
-        if (!confirm((exclude ? '取消本分支的接续权限？' : '撤销该私聊的整项授权？') + warning))
-          return;
+        const title = exclude ? '取消本分支的接续权限' : '撤销该私聊的整项授权';
+        if (!(await confirmChange(title, title + '？' + warning))) return;
         await api('/continuity/entries/' + g.id + '/revoke', { version: g.version, exclude });
         await redraw();
       };

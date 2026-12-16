@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readdirSync, readFileSync } from 'node:fs';
 import { fixture, incoming, until } from './helpers.js';
+import { confirmAction } from '../src/web/public/action-dialog.js';
 import { createDashboard } from '../src/web/server.js';
 import type { Session } from '../src/core/types.js';
 import type { TopicRouter } from '../src/core/topic-router.js';
@@ -23,6 +25,68 @@ const models = [
   { id: 'fast', label: 'Fast', efforts: [] },
 ];
 const settings = { model: 'analyst', effort: 'high' };
+test('dashboard scripts avoid browser prompts that can interrupt fullscreen', async () => {
+  const ts = await import('typescript');
+  const root = new URL('../src/web/public/', import.meta.url);
+  for (const name of readdirSync(root).filter((file) => file.endsWith('.js'))) {
+    const source = ts.createSourceFile(
+      name,
+      readFileSync(new URL(name, root), 'utf8'),
+      ts.ScriptTarget.Latest,
+    );
+    function visit(node: import('typescript').Node) {
+      if (ts.isCallExpression(node))
+        assert.doesNotMatch(
+          node.expression.getText(source),
+          /^(?:(?:window|globalThis)\.)?(?:alert|confirm|prompt)$/,
+          name,
+        );
+      ts.forEachChild(node, visit);
+    }
+    visit(source);
+  }
+});
+
+test('in-page actions require a fresh explicit confirmation on every opening', async () => {
+  const fields = {
+    h2: { textContent: '' },
+    p: { textContent: '' },
+    '.primary': { textContent: '' },
+  };
+  const dialog = new (class extends EventTarget {
+    open = false;
+    returnValue = '';
+    querySelector(key: keyof typeof fields) {
+      return fields[key];
+    }
+    showModal() {
+      this.open = true;
+    }
+    close(value?: string) {
+      if (value !== undefined) this.returnValue = value;
+      this.open = false;
+      this.dispatchEvent(new Event('close'));
+    }
+  })();
+  const ask = (title: string, detail: string) => confirmAction(title, detail, dialog);
+  const detail = '任务 A · 第 2 版\n任务 B · 第 1 版';
+  const retry = ask('重新验收 2 项', detail);
+  assert.equal(dialog.open, true);
+  assert.equal(await ask('验收通过', '其他任务'), false);
+  assert.equal(fields.p.textContent, detail);
+  assert.equal(fields['.primary'].textContent, '重新验收 2 项');
+  dialog.close('confirm');
+  assert.equal(await ask('发送消息', '重复提交'), false);
+  assert.equal(await retry, true);
+  const escape = ask('发送消息', '草稿版本有变化');
+  assert.equal(fields.h2.textContent, '发送消息');
+  dialog.close();
+  assert.equal(await escape, false);
+  const cancel = ask('重新验收 2 项', detail);
+  dialog.close('cancel');
+  assert.equal(await cancel, false);
+});
+
 test('workbench bounds the sidebar without sacrificing the conversation or losing a saved width', async () => {
   const { sidebarSize } = await import('../src/web/public/workbench.js');
   assert.deepEqual(sidebarSize(1440, 0), { min: 208, max: 520, width: 280 });
@@ -48,6 +112,7 @@ test('workbench and draft catalogs share local authentication, no session create
       ['/work', 'text/html'],
       ['/workbench.css', 'text/css'],
       ['/workbench.js', 'text/javascript'],
+      ['/action-dialog.js', 'text/javascript'],
       ['/history-search.js', 'text/javascript'],
       ['/theme.js', 'text/javascript'],
       ['/work-navigation.js', 'text/javascript'],
