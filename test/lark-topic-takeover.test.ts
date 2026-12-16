@@ -283,3 +283,21 @@ test('entry details distinguish a short-lived private focus from a persistent to
   c.revoke(grant().id, { version: grant().version });
   assert.deepEqual(c.entries('task:' + original.taskId).entries, []);
 });
+
+test('takeover by a user-edited title retains the existing task grant and native context', async (t) => {
+  const f = fixture();
+  t.after(() => f.cleanup());
+  const { original, topics, cards } = await setup(f);
+  const node = f.manager.taskCatalog().find((n) => n.sessionId === original.id)!;
+  f.manager.renameDashboardTask(node.key, '视频去重计划', node.title);
+  await f.manager.receive(dm('在新话题中接管视频去重计划'));
+  assert.equal(topics.length, 1);
+  assert.ok(
+    cards.some(
+      ({ message, view }) =>
+        message.route.thread === topics[0] && view.text.includes('视频去重计划'),
+    ),
+  );
+  assert.equal(f.store.get(original.id)?.nativeId, original.nativeId);
+  assert.equal(f.agent.inputs.length, 1);
+});

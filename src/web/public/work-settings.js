@@ -210,7 +210,7 @@ export function createWorkSettings({ api, refresh, el, button, name, effortNames
         });
       menu.append(
         button(
-          '接力设置与记录…',
+          'Agent 接力…',
           () => {
             close();
             $('agent-relay').click();

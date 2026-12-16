@@ -35,7 +35,7 @@ export function relayKey(crypto = globalThis.crypto) {
 export function showAgentRelay(api, sessionId, agents, onChange = () => {}) {
   const agentNames = Object.fromEntries(agents.map((a) => [a.id, a.name]));
   const dialog = element('dialog'),
-    title = element('h2', 'Agent 接力与执行阶段'),
+    title = element('h2', 'Agent 接力'),
     note = element(
       'p',
       '同一个任务与 Session，每次接力使用新的原生上下文。报告就绪并确认后才交给目标 Agent。',

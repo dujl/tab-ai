@@ -340,6 +340,12 @@ export class Store {
     return row ? (JSON.parse(String(row.data)) as TaskRecord) : undefined;
   }
   saveTask(task: TaskRecord): void {
+    // A running job can still hold a snapshot from before a user rename.
+    const current = this.taskRecord(task.id);
+    if (current?.titleRevision && current.titleRevision > (task.titleRevision ?? 0)) {
+      task.title = current.title;
+      task.titleRevision = current.titleRevision;
+    }
     task.updatedAt = Date.now();
     writeUnifiedTask(this.db, task);
   }
@@ -726,6 +732,10 @@ export class Store {
   save(session: Session): void {
     const before = this.get(session.id),
       stamp = session.updatedAt;
+    if (before?.titleRevision && before.titleRevision > (session.titleRevision ?? 0)) {
+      session.title = before.title;
+      session.titleRevision = before.titleRevision;
+    }
     try {
       this.unit(() => {
         this.stages.sync(session, before);

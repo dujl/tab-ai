@@ -1,4 +1,5 @@
 import { createWorkNavigation, doneCount, recentAt, byProgress } from './work-navigation.js';
+import { preserveConversationScroll } from './transcript-scroll.js';
 import { createWorkSettings } from './work-settings.js';
 import { taskPath } from './task-structure.js';
 import { createContinuity, chatLabel } from './continuity.js';
@@ -33,6 +34,185 @@ const effortNames = {
   max: '最高',
 };
 
+// Preserve the saved preference across narrow windows. Reserve enough space
+// for the task tabs and composer even at the largest sidebar setting.
+export function sidebarSize(available, preferred) {
+  const min = 208;
+  const max = Math.max(min, Math.min(520, available - 520));
+  const initial = Math.min(280, Math.max(224, Math.round(available * 0.2)));
+  const width = Number.isFinite(preferred) && preferred > 0 ? Math.round(preferred) : initial;
+  return { min, max, width: Math.max(min, Math.min(width, max)) };
+}
+
+function setupWorkLayout(lookup) {
+  const lookupAnchor = lookup.nextElementSibling;
+  const body = document.body;
+  const shell = document.querySelector('.shell');
+  const split = $('work-split');
+  const toggle = $('work-toggle-sidebar');
+  const full = $('work-fullscreen');
+  const desktop = matchMedia('(min-width: 761px)');
+  let preferred = Number(read('sidebar-width'));
+  let collapsed = read('sidebar-collapsed') === 'true';
+  let beforeFullscreen = collapsed;
+  let drag;
+  function resize(value = preferred) {
+    const { width, min, max } = sidebarSize(shell.clientWidth, value);
+    shell.style.setProperty('--sidebar-width', width + 'px');
+    split.setAttribute('aria-valuemin', min);
+    split.setAttribute('aria-valuemax', max);
+    split.setAttribute('aria-valuenow', width);
+    split.setAttribute('aria-valuetext', width + ' 像素');
+    return width;
+  }
+  function commit(value) {
+    const width = resize(value);
+    preferred = value === 0 ? 0 : width;
+    save('sidebar-width', preferred || '');
+  }
+  function collapse(value) {
+    const restore = preserveConversationScroll($('messages'));
+    collapsed = value;
+    body.classList.toggle('sidebar-collapsed', value);
+    toggle.setAttribute('aria-expanded', String(!value));
+    toggle.title = value ? '展开任务列表' : '收起任务列表';
+    toggle.setAttribute('aria-label', toggle.title);
+    restore();
+  }
+  toggle.onclick = () => {
+    collapse(!collapsed);
+    if (!body.classList.contains('work-focus')) save('sidebar-collapsed', String(collapsed));
+  };
+  split.onpointerdown = (e) => {
+    if (e.button !== 0 || !e.isPrimary || drag) return;
+    split.setPointerCapture(e.pointerId);
+    const width = resize();
+    drag = {
+      id: e.pointerId,
+      x: e.clientX,
+      width,
+      restore: preserveConversationScroll($('messages')),
+    };
+    body.classList.add('work-resizing');
+  };
+  const draggedWidth = (e) => Math.max(1, drag.width + e.clientX - drag.x);
+  split.onpointermove = (e) => {
+    if (drag?.id === e.pointerId) resize(draggedWidth(e));
+  };
+  function finish(e) {
+    if (!drag || e.pointerId !== drag.id) return;
+    if (e.type === 'pointerup' && e.clientX !== drag.x) commit(draggedWidth(e));
+    else resize();
+    body.classList.remove('work-resizing');
+    drag.restore();
+    drag = undefined;
+  }
+  split.onpointerup = split.onpointercancel = split.onlostpointercapture = finish;
+  function setWidth(value) {
+    const restore = preserveConversationScroll($('messages'));
+    commit(value);
+    restore();
+  }
+  split.ondblclick = () => setWidth(0);
+  split.onkeydown = (e) => {
+    const { width, min, max } = sidebarSize(shell.clientWidth, preferred);
+    const step = e.shiftKey ? 40 : 10;
+    const next = {
+      ArrowLeft: width - step,
+      ArrowRight: width + step,
+      Home: min,
+      End: max,
+      Enter: 0,
+    }[e.key];
+    if (!Number.isFinite(next)) return;
+    e.preventDefault();
+    setWidth(next);
+  };
+  window.addEventListener('resize', () => resize());
+  resize();
+  collapse(collapsed);
+
+  function focusMode(on) {
+    const restore = preserveConversationScroll($('messages'));
+    if (body.classList.contains('work-focus') !== on) {
+      if (on) {
+        beforeFullscreen = collapsed;
+        collapse(false);
+        $('session-browser').prepend(lookup);
+      } else {
+        lookupAnchor.before(lookup);
+        collapse(beforeFullscreen);
+      }
+      body.classList.toggle('work-focus', on);
+    }
+    const label = on ? (document.fullscreenElement ? '退出全屏' : '退出专注') : '全屏';
+    full.querySelector('span').textContent = label;
+    full.title = on ? label + ' (Esc)' : '全屏显示工作台';
+    full.setAttribute('aria-label', label);
+    full.setAttribute('aria-pressed', String(on));
+    restore();
+  }
+  const root = document.documentElement;
+  document.addEventListener('fullscreenchange', () =>
+    focusMode(document.fullscreenElement === root),
+  );
+  async function leave() {
+    focusMode(false);
+    if (document.fullscreenElement === root) {
+      try {
+        await document.exitFullscreen();
+      } catch {
+        // The browser may already be exiting fullscreen via Esc.
+        focusMode(document.fullscreenElement === root);
+      }
+    }
+  }
+  full.onclick = async () => {
+    if (body.classList.contains('work-focus')) return leave();
+    try {
+      await root.requestFullscreen({ navigationUI: 'hide' });
+    } catch {
+      // Keep the same page layout when the browser disallows native fullscreen.
+      focusMode(true);
+    }
+  };
+  document.addEventListener('keydown', (e) => {
+    if (
+      e.key === 'Escape' &&
+      !e.isComposing &&
+      body.classList.contains('work-focus') &&
+      !document.querySelector('dialog[open]')
+    )
+      void leave();
+  });
+  focusMode(false);
+  return function unfold() {
+    if (desktop.matches) {
+      if (collapsed) collapse(false);
+    } else {
+      $('session-browser').classList.remove('narrow-collapsed');
+      $('toggle-browser').setAttribute('aria-expanded', 'true');
+    }
+  };
+}
+
+function setupManagementLink(link) {
+  link.textContent = '管理页 ↗';
+  link.target = '_blank';
+  link.rel = 'noopener noreferrer';
+  // An ordinary noopener tab starts with empty sessionStorage. Bootstrap a
+  // same-origin blank tab, sever its opener before navigation, and keep the
+  // dashboard credential out of URLs, localStorage and cross-tab messages.
+  link.addEventListener('click', (e) => {
+    if (e.defaultPrevented || link.origin !== location.origin || link.pathname !== '/') return;
+    const tab = window.open('about:blank', '_blank');
+    if (!tab) return;
+    tab.opener = null;
+    tab.location.replace(link.href);
+    e.preventDefault();
+  });
+}
+
 export function createWorkbench({
   api,
   refresh,
@@ -66,7 +246,7 @@ export function createWorkbench({
   empty.append(welcome);
   const brand = document.querySelector('.brand');
   brand.href = '/work';
-  $('switch-client').textContent = '管理页 ↗';
+  setupManagementLink($('switch-client'));
   const bar = document.querySelector('.appbar');
   const lookup = el('label', 'work-lookup');
   search.placeholder = '用一句话搜任务目标或历史对话';
@@ -82,6 +262,7 @@ export function createWorkbench({
     button,
   });
   bar.insertBefore(chatContinuity.launch, $('switch-client'));
+  const unfold = setupWorkLayout(lookup);
   const filter = el('details', 'work-filter');
   filters.before(filter);
   filter.append(el('summary', '', '筛选'), filters);
@@ -98,9 +279,8 @@ export function createWorkbench({
   const foldedChildren = new Set();
   const title = $('title'),
     status = el('span', 'work-status'),
-    line = el('div', 'work-title');
-  title.before(line);
-  line.append(title, status);
+    line = title.parentElement;
+  line.append(status);
   $('subtitle').before(heading);
   line.before(trail);
   const meta = el('div', 'work-meta');
@@ -131,7 +311,6 @@ export function createWorkbench({
   document.querySelector('.task-context-bar').append(actions);
   info.ontoggle = () => toggle.setAttribute('aria-expanded', String(info.open));
   $('session-settings').hidden = true;
-  $('agent-relay').textContent = '接力设置与记录…';
   toolbar.append($('agent-relay'));
   const sourceLabel = (n) =>
     n.route.platform === 'local' ? '工作台' : platforms[n.route.platform] || n.route.platform;
@@ -147,10 +326,6 @@ export function createWorkbench({
     for (const entry of $('sessions').querySelectorAll('[data-node-key]')) {
       entry.classList.toggle('has-draft', !!drafts.get(entry.dataset.nodeKey));
     }
-  }
-  function unfold() {
-    $('session-browser').classList.remove('narrow-collapsed');
-    $('toggle-browser').setAttribute('aria-expanded', 'true');
   }
   search.addEventListener('input', unfold);
   search.addEventListener('keydown', (e) => {
@@ -427,7 +602,8 @@ export function taskRecoveryState(session, task) {
         : session?.status === 'interrupted'
           ? '上轮已中断。点击“继续任务”开启新轮，先核对已有进度；保留的未执行补充会进入原任务。'
           : '上轮未完成。核对执行记录后，可点击“继续任务”继续此任务。';
-    if (session?.status === 'closed') text = '请先打开本会话，再点击“继续任务”。';
+    if (session?.status === 'closed')
+      text = '取消归档会重新打开会话。需要继续执行时，再点击“继续任务”。';
     if (session?.status === 'detached') text = '请先从原生终端交回会话，再点击“继续任务”。';
     const failure = task.failure;
     if (failure && canResume) {
@@ -445,13 +621,32 @@ export function taskRecoveryState(session, task) {
         action === 'model'
           ? `当前模型 ${failure.model || '原生默认模型'} 不可用。请修正模型后继续。`
           : action === 'reconcile'
-            ? '上轮操作结果可能已生效，请说明已核对的执行结果和恢复位置，再继续。'
+            ? '上轮操作可能已生效。请先查看执行记录，在下方填写结果和继续位置。'
             : action === 'diagnose'
               ? '登录或授权存在问题，请先诊断并处理所缺配置。'
               : failure.message || text;
     }
   }
   return { needed, canResume, text, action };
+}
+
+// Reconciliation uses the identity the user actually reviewed. Fetching a
+// fresh model catalog here could silently switch to a newer failure.
+export function reconciliationTarget(session, task, input) {
+  const text = input.trim();
+  if (!text) return { error: '请填写上轮已核对的结果，以及从哪一步继续。' };
+  if (
+    !task.failure?.id ||
+    !session.currentStageId ||
+    task.failure.stageId !== session.currentStageId
+  )
+    return { error: '执行阶段已变化，请刷新后核对最新记录。' };
+  return {
+    text,
+    failure: task.failure,
+    expectedStageId: session.currentStageId,
+    expectedRevision: session.settingsRevision ?? 0,
+  };
 }
 
 export function taskEventText(event) {

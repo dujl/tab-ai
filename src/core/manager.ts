@@ -197,7 +197,7 @@ const HELP = `tab-ai 管理命令（不会发送给 agent）：
 /tab bots — 管理员 BOT 单聊：查看 BOT 与角色
 /tab list — 管理员 BOT 单聊：会话列表
 /tab manage <ID> status|history|tools|close|open|stop — 管理可见会话
-/tab rename <名称> — 修改当前会话名称（不发送给 Agent）
+/tab rename <名称> — 修改当前任务和会话的标题（不发送给 Agent）
 /tab sessions — 可见会话数量与状态
 /tab use <会话ID> — 切换历史会话；微信显示该会话的引用入口
 /tab to <会话ID或main> 内容 — 微信、企微、钉钉单次定向发送，不改变主会话
@@ -601,7 +601,7 @@ export class Manager {
     this.store.save(session);
     await this.sendManagement(
       destination,
-      `【tab-ai ${task.parentId ? '子任务' : '主任务'}】\n${task.title}\n${task.objective}\n任务 ID：${task.id}\n会话 ID：${session.id}\n工作目录：${session.workspace}\n在此话题直接补充要求；/tab tasks 查看任务树。${task.deferred ? '任务已建立，尚未执行；发送第一条要求后开始。' : task.parentId ? '问题和审批在当前子会话处理；成果总结按任务关系提交父任务。' : '主 Agent 会自动拆分、验收并汇总。'}`,
+      `【tab-ai ${task.parentId ? '子任务' : '主任务'}】\n${task.title}\n${task.objective}\n任务 ID：${task.id}\n工作目录：${session.workspace}\n在此话题直接补充要求；/tab tasks 查看任务树。${task.deferred ? '任务已建立，尚未执行；发送第一条要求后开始。' : task.parentId ? '问题和审批在当前子任务处理，成果提交给父任务。' : '主 Agent 会自动拆分、验收并汇总。'}`,
       session.id,
       'tasks',
     );
@@ -712,6 +712,38 @@ export class Manager {
       (id) => this.store.latestEvent(id, 'user')?.at,
       (id) => this.store.lastProgressAt(id),
     );
+  }
+  renameDashboardTask(key: string, title: string, expectedTitle: string) {
+    const node = this.taskCatalog().find((n) => n.key === key);
+    if (!node?.sessionId) throw Error('任务尚未建立会话，请稍后再试。');
+    if (node.title !== expectedTitle) throw Error('任务标题已变化，请重新打开改名窗口。');
+    const session = this.store.get(node.sessionId);
+    if (!session || (session.taskId && session.taskId !== node.taskId))
+      throw Error('任务关联已变化，请刷新后重试。');
+    this.renameSessionTask(session, title);
+    return { title: session.title };
+  }
+  private renameSessionTask(session: Session, raw: string) {
+    const title = raw.trim().replace(/\s+/gu, ' ');
+    if (!title || [...title].length > 60 || /[\x00-\x1f\x7f]/.test(title))
+      throw Error('任务标题需为 1～60 个字。');
+    const task = this.store.taskRecord(session.taskId ?? session.id);
+    if ((session.taskId && !task) || (task && task.sessionId !== session.id))
+      throw Error('任务关联已变化，请刷新后重试。');
+    if (session.title === title && (!task || task.title === title)) return;
+    const revision = Math.max(session.titleRevision ?? 0, task?.titleRevision ?? 0) + 1;
+    this.store.atomic(() => {
+      session.title = title;
+      session.titleRevision = revision;
+      if (task && task.executionMode !== 'interactive') {
+        task.title = title;
+        task.titleRevision = revision;
+        this.store.saveTask(task);
+      }
+      // Interactive task records are projected from the session by Store.save.
+      this.store.save(session);
+    });
+    this.controls.refresh(session.id);
   }
   agentCatalog() {
     return agentKinds
@@ -3464,7 +3496,7 @@ export class Manager {
       session &&
       choices?.some((b) => b.command === '/tab rename' && b.mutation)
     )
-      view.renameEditor = { current: sessionName(session) };
+      view.renameEditor = { current: session.title ?? '' };
     if (action === 'workspace' && session && message.route.platform === 'lark')
       view.workspaceEditor = { current: session.workspace };
     if (scope === 'admin' && session)
@@ -4998,7 +5030,7 @@ export class Manager {
         return this.sendManagement(
           message,
           message.route.platform === 'lark'
-            ? '修改当前会话的显示名称；保存后生效，历史和任务关系保持不变。'
+            ? '修改当前任务和会话的标题。保存后可用新标题搜索和接管任务。'
             : `当前名称：${sessionName(current)}\n请发送 /tab rename <新名称>。`,
           current.id,
           'rename',
@@ -5008,9 +5040,6 @@ export class Manager {
                   label: '保存名称',
                   command: '/tab rename',
                   mutation: true,
-                  ...(this.active.has(current.id)
-                    ? { disabledReason: '当前会话正在执行，结束后才可保存名称。' }
-                    : {}),
                 },
                 { label: '取消并返回', command: '/tab menu' },
               ]
@@ -5742,16 +5771,7 @@ export class Manager {
       return;
     }
     if (action === 'rename') {
-      const name = message.text
-        .replace(/^\/tab\s+rename(?:\s+|$)/, '')
-        .trim()
-        .replace(/\s+/g, ' ');
-      if (!name || [...name].length > 60 || /[\x00-\x1f\x7f]/.test(name))
-        throw new Error('用法：/tab rename 名称（1～60 个字）');
-      if (this.active.has(current.id)) throw new Error('请等待当前任务结束后再修改名称。');
-      current.title = name;
-      this.save(current);
-      this.controls.refresh(current.id);
+      this.renameSessionTask(current, message.text.replace(/^\/tab\s+rename(?:\s+|$)/, ''));
       let topicNote = '';
       const channel = this.channels.get(current.route.account);
       if (current.ownedTopicRoot && channel?.renameTopic) {

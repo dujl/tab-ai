@@ -58,11 +58,167 @@
   margin-left: 0;
 }
 .workbench .shell {
-  grid-template-columns: clamp(246px, 23vw, 315px) minmax(0, 1fr);
+  grid-template-columns: var(--sidebar-width, 256px) minmax(0, 1fr);
 }
 .workbench .shell > aside {
+  min-width: 0;
   padding: 18px 13px 12px;
 }
+/* Only /work owns the split view. The management page shares this HTML. */
+.work-layout,
+#work-split {
+  display: none;
+}
+.workbench .work-layout {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+}
+.work-layout button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  font-size: 13px;
+  color: var(--muted);
+  padding: 7px;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 6px;
+}
+.work-layout button:hover,
+.work-layout button[aria-pressed='true'] {
+  background: var(--hover);
+  color: var(--accent);
+}
+.work-layout svg {
+  width: 17px;
+  height: 17px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+@media (min-width: 761px) {
+  .workbench #work-split {
+    display: grid;
+    place-items: center;
+    position: absolute;
+    z-index: 2;
+    inset: 0 -7px 0 auto;
+    width: 13px;
+    cursor: col-resize;
+    touch-action: none;
+    user-select: none;
+  }
+  #work-split::before {
+    content: '';
+    width: 4px;
+    height: 36px;
+    border-radius: 4px;
+    background: var(--stroke);
+  }
+  .work-resizing,
+  .work-resizing * {
+    cursor: col-resize !important;
+    user-select: none;
+  }
+  #work-split:is(:hover, :focus-visible)::before,
+  .work-resizing #work-split::before {
+    background: var(--accent);
+  }
+  .workbench.sidebar-collapsed .shell {
+    display: block;
+  }
+  .workbench.sidebar-collapsed .shell > aside {
+    display: none;
+  }
+}
+@media (max-width: 760px) {
+  .workbench #work-toggle-sidebar {
+    display: none;
+  }
+  .workbench main header {
+    gap: 6px;
+  }
+}
+.workbench.work-focus {
+  --bar-height: 0px;
+}
+.workbench.work-focus .appbar,
+.work-focus .work-trail,
+.work-focus .work-path,
+.work-focus .work-pin,
+.work-focus .work-locate,
+.work-focus #task-rename {
+  display: none;
+}
+.work-focus #session-browser .work-lookup {
+  width: 100%;
+  margin-top: 10px;
+  background: var(--field);
+  border-color: var(--stroke);
+  color: var(--muted);
+}
+.work-focus .work-lookup input {
+  color: var(--text);
+}
+.work-focus .work-lookup input::placeholder {
+  color: var(--muted);
+}
+.work-focus .work-lookup:focus-within {
+  outline: 2px solid var(--accent);
+}
+.work-focus .work-lookup kbd {
+  display: none;
+}
+.workbench.work-focus main:has(#workspace:not([hidden])) {
+  padding-block: 8px 12px;
+  min-height: 0;
+}
+.workbench.work-focus main:has(#workspace:not([hidden])) header,
+.workbench.work-focus main header {
+  margin-bottom: 0;
+}
+.workbench.work-focus h1 {
+  font-size: 17px;
+}
+.work-focus .work-title {
+  flex-wrap: nowrap;
+}
+.work-focus #title {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.work-focus .work-status {
+  flex: none;
+}
+@media (max-width: 760px) {
+  .workbench.work-focus .shell:has(#workspace:not([hidden])):not(:has(.work-info[open])) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+    height: 100dvh;
+  }
+  .work-focus main:has(#workspace:not([hidden])):not(:has(.work-info[open])) {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+  }
+  .work-focus #workspace {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+  }
+  .work-focus .messages {
+    flex: 1;
+    height: auto;
+  }
+}
+
 .workbench #new {
   display: flex;
   align-items: center;
@@ -334,12 +490,13 @@
   text-overflow: ellipsis;
 }
 .workbench main {
-  max-width: 1240px;
-  padding: 24px clamp(22px, 3.4vw, 56px);
+  max-width: none;
+  padding: 18px clamp(16px, 1.7vw, 32px);
   margin: 0 auto;
 }
+.workbench main:has(#workspace:not([hidden])) header,
 .workbench main header {
-  margin-bottom: 16px;
+  margin-bottom: 8px;
 }
 .workbench main header > div {
   min-width: 0;
@@ -717,8 +874,8 @@
 @media (min-width: 761px) {
   .workbench main:has(#workspace:not([hidden])) {
     height: calc(100dvh - var(--bar-height));
-    min-height: 665px;
-    padding-block: 18px 20px;
+    min-height: 560px;
+    padding-block: 12px 14px;
   }
   .workbench main:has(.work-info[open]) {
     height: auto;
