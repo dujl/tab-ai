@@ -758,6 +758,19 @@ h1 {
   letter-spacing: -0.7px;
   margin: 0;
   font-weight: 550;
+  overflow-wrap: anywhere;
+}
+#task-rename {
+  font-size: 13px;
+  color: var(--muted);
+  padding: 4px 7px;
+}
+#task-rename:hover {
+  color: var(--accent);
+}
+#rename-error,
+#rework-error {
+  color: var(--danger);
 }
 header p {
   color: var(--muted);
@@ -3463,7 +3476,36 @@ main {
 
 .task-recovery textarea {
   flex: 1 1 100%;
-  min-height: 80px;
+  min-height: 64px;
+  background: var(--field);
+  padding: 8px 10px;
+  border: 1px solid var(--stroke);
+  border-radius: 6px;
+}
+.task-recovery textarea:focus {
+  border-color: var(--accent);
+  outline: 2px solid var(--accent-line);
+}
+.task-recovery textarea[aria-invalid='true'] {
+  border-color: var(--danger);
+}
+#task-recovery-label {
+  flex-basis: 100%;
+  font-weight: 600;
+}
+#task-recovery-validation {
+  color: var(--danger);
+  font-weight: 600;
+}
+#task-recovery-status {
+  margin: 4px 0 8px;
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+#task-recovery-status[data-error='true'] {
+  color: var(--danger);
+  font-weight: 600;
 }
 .task-recovery select {
   max-width: 100%;

@@ -94,3 +94,20 @@ test('reconciliation drafts are isolated by child session and failure identity',
   assert.equal(drafts.matches('child-a', 'failure-a'), false);
   assert.equal(drafts.select('child-b', 'failure-b'), 'B files were checked');
 });
+
+test('reconciliation rejects blank evidence and stale stages, and binds the reviewed failure', async () => {
+  const { reconciliationTarget } = await module();
+  const session = { currentStageId: 'stage-1', settingsRevision: 7 };
+  const task = { failure: { id: 'failure', stageId: 'stage-1' } };
+  assert.match(reconciliationTarget(session, task, '   ').error, /请填写/);
+  assert.match(
+    reconciliationTarget({ ...session, currentStageId: 'stage-2' }, task, '已核对').error,
+    /变化/,
+  );
+  assert.deepEqual(reconciliationTarget(session, task, ' 已核对 '), {
+    failure: task.failure,
+    expectedStageId: 'stage-1',
+    expectedRevision: 7,
+    text: '已核对',
+  });
+});

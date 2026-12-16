@@ -290,7 +290,7 @@ const parentSessionId = (s) => s.parentSessionId ?? s.topicParentId;
 const sameScope = (a, b) =>
   ['platform', 'account', 'conversation', 'sender'].every((k) => a.route[k] === b.route[k]);
 export const sessionDisplayTitle = (s) =>
-  /^【(?:tab-ai|GenesisBot) (?:话题交付摘要|话题阶段汇报)/.test(s.title || '')
+  !s.titleRevision && /^【(?:tab-ai|GenesisBot) (?:话题交付摘要|话题阶段汇报)/.test(s.title || '')
     ? '群主任务'
     : s.title || `${s.agent} 任务`;
 
@@ -506,6 +506,44 @@ export function createConsole({ api, refresh, selectSession, showError }) {
     historySearch.update(query, event?.isComposing);
   };
   search.oncompositionend = () => search.oninput();
+  const renameDialog = $('rename-dialog'),
+    renameTitle = $('rename-title'),
+    renameError = $('rename-error'),
+    renameSave = $('rename-save');
+  $('rename-cancel').onclick = () => renameDialog.close();
+  renameDialog.oncancel = (event) => {
+    if (renameTitle.readOnly) event.preventDefault();
+  };
+  $('task-rename').onclick = () => {
+    const { key, title: expectedTitle } = tree.nodes.get(selectedKey);
+    renameTitle.value = expectedTitle;
+    renameError.hidden = true;
+    renameTitle.oninput = () => {
+      renameError.hidden = true;
+      renameSave.disabled = !renameTitle.value.trim() || renameTitle.value.trim() === expectedTitle;
+    };
+    renameTitle.oninput();
+    $('rename-form').onsubmit = async (event) => {
+      event.preventDefault();
+      if (renameSave.disabled) return;
+      const title = renameTitle.value.trim().replace(/\s+/gu, ' ');
+      try {
+        if ([...title].length > 60) throw Error('任务标题最多 60 个字。');
+        renameTitle.readOnly = renameSave.disabled = $('rename-cancel').disabled = true;
+        await api('/task-nodes/' + key + '/rename', { title, expectedTitle });
+        renameDialog.close();
+        await refresh();
+        if (query) historySearch.update(query);
+      } catch (error) {
+        renameError.textContent = error.message;
+        renameError.hidden = false;
+      } finally {
+        renameTitle.readOnly = renameSave.disabled = $('rename-cancel').disabled = false;
+      }
+    };
+    renameDialog.showModal();
+    renameTitle.select();
+  };
   bot.onchange = () => {
     botFilter = bot.value;
     render();
@@ -546,6 +584,7 @@ export function createConsole({ api, refresh, selectSession, showError }) {
     const closed = $('session-browser').classList.toggle('narrow-collapsed');
     $('toggle-browser').setAttribute('aria-expanded', String(!closed));
   };
+  const recordsLabel = '审批与记录';
   for (const [key, label] of [
     ...(daily
       ? [
@@ -559,8 +598,8 @@ export function createConsole({ api, refresh, selectSession, showError }) {
           ['results', '交付与经验'],
         ]),
     ['todos', 'Agent 待办'],
-    ['records', '审批与执行'],
-    ['stages', '执行阶段'],
+    ['records', recordsLabel],
+    ['stages', 'Agent 接力'],
   ]) {
     const b = button(label, () => {
       tab = key;
@@ -732,6 +771,7 @@ export function createConsole({ api, refresh, selectSession, showError }) {
       b.disabled = b.dataset.tab === 'records' && !state.executionRecords;
       b.title = b.disabled ? '记录服务将在空闲更新后启用' : '';
     }
+    $('task-rename').hidden = !isTaskView || !n?.session || !state.taskRename;
     if (isTaskView && n) {
       $('title').textContent = n.title;
       $('subtitle').textContent = n.record.objective || '目标待明确，可在对话中补充。';
@@ -2006,7 +2046,7 @@ export function createExecutionRecords({ api, showError }) {
     cancelled: '已结束，未批准',
     ended_unknown: '已结束，结果未记录',
     answered: '已回答',
-    running: '执行中',
+    running: '等待工具结果',
     completed: '执行成功',
     failed: '执行失败',
     interrupted: '已中断',

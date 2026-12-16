@@ -88,9 +88,11 @@ export function taskCatalog(
     const id = sessionParentId(s),
       parent = id ? byId.get(id) : undefined;
     const objective = s.topicObjective?.trim() || firstTask(s.id)?.trim() || '';
-    const title = /^【(?:tab-ai|GenesisBot) (?:话题交付摘要|话题阶段汇报)/.test(s.title ?? '')
-      ? '群主任务'
-      : s.title || `${s.agent} 任务`;
+    const title =
+      !s.titleRevision &&
+      /^【(?:tab-ai|GenesisBot) (?:话题交付摘要|话题阶段汇报)/.test(s.title ?? '')
+        ? '群主任务'
+        : s.title || `${s.agent} 任务`;
     entries.push({
       key: `session:${s.id}`,
       id: s.id,

@@ -77,6 +77,7 @@ export interface Session {
   nativeId?: string;
   ownedTopicRoot?: string;
   title?: string;
+  titleRevision?: number;
   // Per-session additions, editable only before the first task; never user text.
   instructions?: string;
   channelContext?: {

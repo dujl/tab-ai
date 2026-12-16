@@ -118,6 +118,7 @@ export class Tasks {
           key: `adopt-session:${session.id}`,
           originSession: true,
           title: session.title ?? '任务',
+          ...(session.titleRevision ? { titleRevision: session.titleRevision } : {}),
           objective: session.topicObjective ?? this.store.task(session.id, 'first') ?? '',
           criteria: session.topicCriteria ?? '按用户目标完成并提供可核验成果',
           context: '',
