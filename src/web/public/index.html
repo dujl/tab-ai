@@ -94,7 +94,7 @@
           <div id="recent-tasks" class="root-grid"></div>
           <div class="panel-heading">
             <h2>需要你处理</h2>
-            <span class="muted">问题与审批</span>
+            <span class="muted">问题、审批与验收</span>
           </div>
           <div id="attention"></div>
         </section>
@@ -106,6 +106,12 @@
           <div class="task-context-bar">
             <div id="task-states"></div>
             <div id="task-tabs" class="task-tabs" aria-label="任务视图"></div>
+          </div>
+          <div id="acceptance-retries" aria-label="受阻的子任务验收" role="group" hidden></div>
+          <div id="root-review" class="root-review" hidden>
+            <span id="root-review-note" role="status"></span>
+            <button id="root-review-rework" type="button" hidden>要求返工</button>
+            <button id="root-review-action" type="button" class="primary">查看并验收</button>
           </div>
         </section>
         <details id="token-usage-panel" class="usage-panel" hidden>
@@ -501,6 +507,21 @@
           <button id="work-save" type="submit" value="defer">仅创建</button>
           <button id="work-next" type="submit" value="next">发送并新建</button>
           <button id="work-start" class="primary" type="submit" value="start">创建并发送 ↗</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="rework-dialog" aria-labelledby="rework-heading">
+      <form id="rework-form">
+        <h2 id="rework-heading">要求返工</h2>
+        <p id="rework-target"></p>
+        <label
+          >需要修改什么？<textarea id="rework-text" rows="4" required autofocus></textarea>
+        </label>
+        <p>发送后将在原任务继续工作，新交付需要重新验收。</p>
+        <p id="rework-error" role="alert" hidden></p>
+        <div class="dialog-actions">
+          <button type="button" id="rework-cancel">取消</button>
+          <button type="submit" id="rework-send" class="primary">发送返工要求</button>
         </div>
       </form>
     </dialog>

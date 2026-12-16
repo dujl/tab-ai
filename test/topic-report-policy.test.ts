@@ -455,3 +455,30 @@ test('a final that was cancelled before delivery can be freshly completed again 
     await f.cleanup();
   }
 });
+
+test('a follow-up in a completed interactive topic reopens it and retains the old report', async () => {
+  const f = setup();
+  try {
+    f.agent.handler = async (run) => {
+      if (run.session.topicParentId) await tool(run, complete());
+    };
+    await f.manager.receive(msg('完成全部目标', 'om_a'));
+    await f.manager.idle();
+    const previous = f.store.current(msg('', 'om_a').route)!;
+    assert.equal(previous.topicCompleted, true);
+    f.agent.handler = async (run) => {
+      run.hooks.text('补充答复');
+    };
+    await f.manager.receive(msg('追问：还有遗漏吗？', 'om_a'));
+    await f.manager.idle();
+    const current = f.store.get(previous.id)!;
+    assert.equal(current.topicCompleted, false);
+    assert.equal(current.topicReport?.revision, previous.topicReport?.revision);
+    assert.notEqual(
+      f.manager.taskCatalog().find((n) => n.sessionId === previous.id)?.goalState,
+      'completed',
+    );
+  } finally {
+    await f.cleanup();
+  }
+});

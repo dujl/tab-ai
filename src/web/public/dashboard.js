@@ -1,6 +1,6 @@
-import { byProgress, compareCreated } from './work-navigation.js';
+import { awaitingUserReview, byProgress, compareCreated } from './work-navigation.js';
 import { appendMatch, compareMatches, createHistorySearch } from './history-search.js';
-import { createWorkbench } from './workbench.js';
+import { createWorkbench, taskAcceptanceText } from './workbench.js';
 import { showAgentRelay } from './agent-relay.js';
 import { preserveConversationScroll } from './transcript-scroll.js';
 import { renderMarkdown } from './markdown.js';
@@ -178,6 +178,80 @@ export function showReportDocument(doc, { onFileLink } = {}) {
   dialog.addEventListener('close', () => dialog.remove(), { once: true });
   dialog.showModal();
 }
+// Keep explicitly confirmed decisions in this page only while an older server
+// is still running. Never infer acceptance from a report or from browser storage.
+function deliveryKey(task) {
+  return JSON.stringify([task.id, task.sessionId, task.revision, task.title, task.result]);
+}
+export function reviewBlocker(n, interactions = []) {
+  const { task, session } = n;
+  if (!session || !task?.result || !task.revision || session.id !== task.sessionId)
+    return '交付信息不完整，请核对任务记录。';
+  if (session.status === 'waiting' || interactions.some((i) => i.sessionId === session.id))
+    return '请先处理审批或回答问题，再验收交付。';
+  if (session.status === 'detached') return '请先从原生终端交回任务，再验收交付。';
+  if (session.status === 'running' || session.operation) return '当前操作结束后即可验收交付。';
+  if (task.heldJobs) return '请先核对暂存工作，再验收交付。';
+  if (n.record?.presentation && n.record.presentation.action !== 'review')
+    return n.record.presentation.detail || '暂时无法验收。';
+  return '';
+}
+export function pendingReviews() {
+  const decisions = new Map();
+  return {
+    confirm(task) {
+      decisions.set(task.id, deliveryKey(task));
+    },
+    has: (id) => decisions.has(id),
+    cancel: (id) => decisions.delete(id),
+    clear: () => decisions.clear(),
+    sync(tree, state, submit) {
+      if (!decisions.size) return;
+      const nodes = new Map([...tree.nodes.values()].map((n) => [n.task?.id, n]));
+      for (const [id, key] of decisions) {
+        const n = nodes.get(id);
+        if (
+          !awaitingUserReview(n?.task) ||
+          key !== deliveryKey(n.task) ||
+          reviewBlocker(n, state.interactions)
+        ) {
+          decisions.delete(id);
+        } else if (state.rootTaskAcceptance) {
+          // A failed or uncertain POST must not be replayed on the next poll.
+          decisions.delete(id);
+          submit(n.task);
+        }
+      }
+    },
+  };
+}
+// Roll up blocked reviews for navigation, but keep each retry with its direct parent.
+export function acceptanceRetries(tree, n) {
+  const groups = new Map();
+  for (const child of tree.nodes.values()) {
+    const t = child.task,
+      a = t?.acceptance;
+    if (
+      !t?.parentId ||
+      (child.record?.presentation && child.record.presentation.action !== 'retryReview') ||
+      t.state !== 'review' ||
+      a?.state !== 'blocked' ||
+      a.retryable !== false ||
+      !a.jobId ||
+      a.revision !== t.revision ||
+      t.rootId !== n.task?.rootId ||
+      !taskPath(tree, child.key).includes(n)
+    )
+      continue;
+    const parent = tree.nodes.get(child.parentKey);
+    if (parent?.task?.id !== t.parentId || !parent.session) continue;
+    const group = groups.get(parent) ?? { parent, children: [], items: [] };
+    group.children.push(child);
+    group.items.push({ id: t.id, revision: t.revision, jobId: a.jobId });
+    groups.set(parent, group);
+  }
+  return [...groups.values()];
+}
 // Rank actionable native requests, independently of tree ancestry/execution state.
 export function taskInbox(tree, interactions = [], now = Date.now()) {
   const pending = new Map();
@@ -216,6 +290,25 @@ export function taskInbox(tree, interactions = [], now = Date.now()) {
     });
   const preparation = [];
   for (const n of tree.nodes.values()) {
+    if (
+      !pending.has(n.key) &&
+      n.session?.status === 'idle' &&
+      n.task?.state === 'review' &&
+      n.task.acceptance?.state === 'blocked' &&
+      n.task.acceptance.retryable === false
+    ) {
+      attention.push({ node: n, label: '子任务验收受阻', tab: 'results' });
+      continue;
+    }
+    if (!pending.has(n.key) && n.session && awaitingUserReview(n.task)) {
+      if (!reviewBlocker(n, interactions))
+        attention.push({
+          node: n,
+          label: n.pendingReview ? '等待提交验收' : '待你验收',
+          tab: 'results',
+        });
+      continue;
+    }
     if (
       pending.has(n.key) ||
       !n.session ||
@@ -427,6 +520,8 @@ export function taskCreationKey() {
 }
 
 export function createConsole({ api, refresh, selectSession, showError }) {
+  const pending = pendingReviews(),
+    submitting = new Set();
   const daily = location.pathname === '/work';
   const initial = new URLSearchParams(location.search),
     treeMode = (value) => (['outline', 'columns'].includes(value) ? value : 'flow'),
@@ -468,7 +563,12 @@ export function createConsole({ api, refresh, selectSession, showError }) {
         showError(e);
       }
     };
-  const goalLabels = { needs_goal: '待明确目标', active: '进行中', ...taskLabels };
+  const goalLabels = {
+    user_review: '待用户验收',
+    needs_goal: '待明确目标',
+    active: '进行中',
+    ...taskLabels,
+  };
   const nav = [
     ['tasks', daily ? '工作台' : '任务'],
     ['overview', daily ? '动态' : '总览'],
@@ -628,7 +728,15 @@ export function createConsole({ api, refresh, selectSession, showError }) {
           botFilter = bot.value = statusFilter = status.value = search.value = '';
           search.oninput();
         },
-        choose: (n) => choose(n, true),
+        choose: (n) => {
+          if (
+            n.record?.presentation?.action === 'held' ||
+            n.record?.presentation?.action === 'retryReview' ||
+            (awaitingUserReview(n.task) && !reviewBlocker(n, state.interactions))
+          )
+            selectSession(n.session?.id, n.task.id, { tab: 'results', focus: focusKey });
+          else choose(n, true);
+        },
       })
     : null;
   if (work && !selectedKey) selectedKey = work.lastKey();
@@ -685,6 +793,7 @@ export function createConsole({ api, refresh, selectSession, showError }) {
   function sync(next) {
     state = next;
     tree = buildSessionTree(state);
+    pending.sync(tree, state, submitReview);
     const catalog = new Map((state.taskNodes || []).map((n) => [n.key, n]));
     for (const n of tree.nodes.values()) {
       n.record = catalog.get(n.key) || {
@@ -701,6 +810,7 @@ export function createConsole({ api, refresh, selectSession, showError }) {
       };
       n.title = n.record.title || n.title;
       n.agent = n.session?.agent || n.agent;
+      n.pendingReview = pending.has(n.task?.id);
     }
     if (tree.nodes.has(pendingKey)) pendingKey = '';
     if (!tree.nodes.has(selectedKey) && !pendingKey)
@@ -821,7 +931,12 @@ export function createConsole({ api, refresh, selectSession, showError }) {
       });
   }
   function nodeState(n) {
-    return goalLabels[n.record.goalState] || n.record.goalState || '进行中';
+    return (
+      taskAcceptanceText(n.record) ||
+      goalLabels[n.record.goalState] ||
+      n.record.goalState ||
+      '进行中'
+    );
   }
   function nodeButton(n, cls = '', onSelect = () => choose(n)) {
     const b = button('', onSelect, cls);
@@ -932,7 +1047,7 @@ export function createConsole({ api, refresh, selectSession, showError }) {
       botFilter,
       statusFilter,
       listScope,
-      inbox.attention.map((e) => e.node.key),
+      inbox.attention.map((e) => [e.node.key, e.label]),
     ]);
     if (signature === treeSignature) return;
     treeSignature = signature;
@@ -959,7 +1074,7 @@ export function createConsole({ api, refresh, selectSession, showError }) {
         if (!n) continue;
         const old = groups.get(n.key);
         if (old) {
-          if (e.requests) old.requests.push(...e.requests);
+          if (e.requests) (old.requests ??= []).push(...e.requests);
           continue;
         }
         groups.set(n.key, {
@@ -1084,7 +1199,205 @@ export function createConsole({ api, refresh, selectSession, showError }) {
       next.focus();
     }
   };
+  async function submitReview(task) {
+    if (submitting.has(task.id)) return;
+    submitting.add(task.id);
+    try {
+      await api(`/tasks/${task.id}/accept`, { revision: task.revision });
+      await refresh();
+    } catch (error) {
+      showError(error);
+    } finally {
+      submitting.delete(task.id);
+      const current = tree.nodes.get(selectedKey);
+      if (current?.task?.id === task.id) renderRootReview(current);
+    }
+  }
+  function openRework(n) {
+    const task = n.task,
+      dialog = $('rework-dialog'),
+      text = $('rework-text'),
+      send = $('rework-send'),
+      cancel = $('rework-cancel'),
+      error = $('rework-error');
+    const key = taskCreationKey();
+    $('rework-target').textContent = `「${task.title}」第 ${task.revision} 版`;
+    text.value = '';
+    error.hidden = true;
+    send.disabled = true;
+    text.oninput = () => {
+      send.disabled = !text.value.trim();
+      error.hidden = true;
+    };
+    cancel.onclick = () => dialog.close();
+    dialog.oncancel = (e) => {
+      if (text.readOnly) e.preventDefault();
+    };
+    $('rework-form').onsubmit = async (e) => {
+      e.preventDefault();
+      if (send.disabled) return;
+      const current = tree.nodes.get(n.key);
+      try {
+        if (
+          !awaitingUserReview(current?.task) ||
+          deliveryKey(task) !== deliveryKey(current.task) ||
+          reviewBlocker(current, state.interactions) ||
+          selectedKey !== n.key
+        )
+          throw Error('交付或任务状态已变化，请重新核对后再返工。');
+        if (/^追问[：:]/u.test(text.value.trim()))
+          throw Error('返工请直接填写修改要求。要追问，请回到对话。');
+        text.readOnly = send.disabled = cancel.disabled = true;
+        await api(`/sessions/${task.sessionId}/messages`, {
+          key,
+          text: text.value.trim(),
+          ...(state.rootTaskAcceptance ? { reviewRevision: task.revision } : {}),
+        });
+        dialog.close();
+        if (selectedKey === n.key) choose(n, true);
+        await refresh();
+      } catch (cause) {
+        error.textContent = cause.message;
+        error.hidden = false;
+      } finally {
+        text.readOnly = send.disabled = cancel.disabled = false;
+      }
+    };
+    dialog.showModal();
+  }
+  function renderRootReview(n) {
+    const task = n.task;
+    const review = $('root-review');
+    review.hidden = !awaitingUserReview(task);
+    if (review.hidden) return;
+    const action = $('root-review-action'),
+      rework = $('root-review-rework'),
+      note = $('root-review-note'),
+      results = tab === 'results';
+    const blocked = reviewBlocker(n, state.interactions);
+    const waiting = pending.has(task.id);
+    const sending = submitting.has(task.id);
+    const version = `第 ${task.revision} 版`;
+    rework.hidden = !results || !!blocked || waiting || sending;
+    rework.textContent = n.session?.status === 'closed' ? '取消归档后返工' : '要求返工';
+    rework.onclick = () => (n.session.status === 'closed' ? choose(n, true) : openRework(n));
+    action.hidden = false;
+    action.disabled = sending;
+    if (sending) {
+      note.textContent = `正在提交${version}验收…`;
+      action.hidden = true;
+    } else if (waiting) {
+      note.textContent = `${version}已确认，尚未提交验收。请保持本页打开，服务更新后自动提交。刷新或关闭本页会撤回。`;
+      action.textContent = '撤回确认';
+      action.onclick = () => {
+        pending.cancel(task.id);
+        n.pendingReview = false;
+        render();
+      };
+    } else if (blocked) {
+      note.textContent = blocked;
+      const needsInput =
+        n.session?.status === 'waiting' ||
+        state.interactions.some((i) => i.sessionId === task.sessionId);
+      action.hidden = !needsInput || tab === 'conversation';
+      action.textContent = '去处理';
+      action.onclick = () => choose(n, true);
+    } else if (!results) {
+      note.textContent = `主任务${version}待你验收。核对交付后可确认验收或要求返工。`;
+      action.textContent = '查看并验收';
+      action.onclick = () => $('task-tabs').querySelector('[data-tab="results"]').click();
+    } else {
+      const supported = !!state.rootTaskAcceptance;
+      note.textContent = supported
+        ? `请核对${version}交付。通过后归入历史，需要修改可要求返工。`
+        : `${version}待验收。当前后端尚未更新，确认可暂存在本页。服务更新后才能提交验收。`;
+      action.textContent = supported ? '验收通过' : '更新后提交验收';
+      action.onclick = () => {
+        const prompt = `确认验收「${task.title}」${version}并归入历史？`;
+        if (
+          !window.confirm(
+            supported
+              ? prompt
+              : prompt + '\n当前只在本页暂存。服务更新后自动提交本版本，刷新或关闭本页会撤回。',
+          )
+        )
+          return;
+        if (supported) {
+          void submitReview(task);
+          renderRootReview(n);
+        } else {
+          pending.confirm(task);
+          n.pendingReview = true;
+          render();
+        }
+      };
+    }
+  }
+  function renderAcceptanceRetries(n) {
+    const panel = $('acceptance-retries');
+    const groups = state.retryAcceptance ? acceptanceRetries(tree, n) : [];
+    panel.hidden = !groups.length;
+    const signature = JSON.stringify([
+      n.key,
+      groups.map(({ parent, children, items }) => [
+        parent.title,
+        items,
+        children.map((c) => [c.title, c.task.acceptance.reason]),
+      ]),
+    ]);
+    if (panel.dataset.signature === signature) return;
+    panel.dataset.signature = signature;
+    panel.replaceChildren();
+    for (const { parent, children, items } of groups) {
+      const row = el('div', 'root-review');
+      const single = children.length === 1;
+      const note = el(
+        'span',
+        '',
+        single
+          ? (children[0] === n ? '' : children[0].title + ' · ') +
+              (children[0].task.acceptance.reason || '验收受阻。')
+          : parent.title + ' · ' + children.length + ' 项交付验收受阻。',
+      );
+      note.append(' 父 Agent 需重新验证后才能继续。');
+      row.append(note);
+      if (single && (children[0] !== n || tab !== 'results'))
+        row.append(
+          button('查看交付物', () =>
+            selectSession(children[0].session.id, children[0].task.id, { tab: 'results' }),
+          ),
+        );
+      if (!single) row.append(button('逐项查看', () => choose(parent)));
+      const retry = button(
+        single ? '重新验收' : '重新验收 ' + children.length + ' 项',
+        run(async () => {
+          const list = children.map((c) => c.title + ' · 第 ' + c.task.revision + ' 版').join('\n');
+          if (
+            !window.confirm(
+              '请「' +
+                parent.title +
+                '」对以下交付重新独立验收？可能重新运行测试，仍需通过验证。\n' +
+                list,
+            )
+          )
+            return;
+          retry.disabled = true;
+          try {
+            await api('/tasks/' + parent.task.id + '/retry-acceptance', { items });
+            await refresh();
+          } finally {
+            retry.disabled = false;
+          }
+        }),
+        'primary',
+      );
+      row.append(retry);
+      panel.append(row);
+    }
+  }
   function renderDetails(n) {
+    renderRootReview(n);
+    renderAcceptanceRetries(n);
     const path = taskPath(tree, n.key);
     $('task-breadcrumbs').replaceChildren();
     for (const [i, p] of path.entries()) {
@@ -1643,7 +1956,7 @@ export function createConsole({ api, refresh, selectSession, showError }) {
         ? inbox.attention.map((e) => {
             const b = button(
               '',
-              () => selectSession(e.node.session.id, e.node.task?.id, { tab: 'records' }),
+              () => selectSession(e.node.session.id, e.node.task?.id, { tab: e.tab }),
               'attention-item',
             );
             b.append(
@@ -2033,7 +2346,7 @@ export function createConsole({ api, refresh, selectSession, showError }) {
       })();
     };
   }
-  return { render, show, sync, activate };
+  return { render, show, sync, activate, clearPendingReviews: pending.clear };
 }
 
 export function createExecutionRecords({ api, showError }) {

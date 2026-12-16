@@ -5,6 +5,7 @@ import { customWorkspace } from './session-workspace.js';
 import type { AgentKind, AgentSettings, AgentExecutionConfig, Incoming, Session } from './types.js';
 import { routeKey } from './types.js';
 import { taskFailure, taskExecutionKey } from './task-failure.js';
+import { TaskAcceptance } from './task-acceptance.js';
 import type { TaskRecovery, RecoveryInput } from './task-recovery.js';
 import {
   MAX_SESSION_DEPTH,
@@ -15,8 +16,9 @@ import {
 import {
   AUTOMATIC_TASK_TURN_LIMIT,
   childTaskSchema,
+  needsUserAcceptance,
+  taskStatusName,
   taskResultSchema,
-  taskStateNames,
   type TaskRecord,
   type TaskBoard,
   type TaskJob,
@@ -41,6 +43,8 @@ function userTriggered(job: TaskJob): boolean {
 }
 
 interface Host {
+  acceptanceOptions?():
+    { enabled?: boolean; maxAttempts?: number; maxReworks?: number } | undefined;
   prepare?(
     agent: AgentKind,
     workspace: string,
@@ -50,7 +54,14 @@ interface Host {
   authorizedEntry?(sid: string, entry: NonNullable<TaskJob['entry']>): boolean;
   provision(task: TaskRecord, message: Incoming, settings?: AgentSettings): Promise<Session>;
   authorized(message: Incoming): boolean;
-  run(session: Session, text: string, notifyEntry?: string): void;
+  run(
+    session: Session,
+    text: string,
+    notifyEntry?: string,
+    coordination?: Incoming['taskCoordination'],
+    followUp?: boolean,
+  ): void;
+  completed?(sessionId: string): void;
   active(sessionId: string): boolean;
   capacity(): boolean;
   interrupt(sessionId: string): void;
@@ -67,6 +78,7 @@ interface Host {
   resolveWorkspace?(value: string): string;
 }
 export class Tasks {
+  readonly acceptance: TaskAcceptance;
   recovery?: TaskRecovery;
   private stopping = false;
   private timer?: NodeJS.Timeout;
@@ -75,7 +87,56 @@ export class Tasks {
   constructor(
     private store: Store,
     private host: Host,
-  ) {}
+  ) {
+    this.acceptance = new TaskAcceptance(store, {
+      ...host,
+      stalled: (task, reason) => this.goalStalled(task, reason),
+    });
+  }
+  userWorkEpoch(id: string): string {
+    const ids = new Set<string>();
+    let task = this.store.taskRecord(id);
+    while (task) {
+      ids.add(task.id);
+      task = task.parentId ? this.store.taskRecord(task.parentId) : undefined;
+    }
+    return (
+      this.store
+        .taskJobs()
+        .filter(
+          (job) =>
+            ids.has(job.taskId) &&
+            (job.origin === 'user' ||
+              job.key.startsWith(`${job.taskId}:user:`) ||
+              job.key.startsWith(`${job.taskId}:resume:`)),
+        )
+        .at(-1)?.id ?? 'initial'
+    );
+  }
+  private goalStalled(task: TaskRecord, reason: string) {
+    if (this.stopping || !task.sessionId) return;
+    const session = this.store.get(task.sessionId);
+    if (!session || session.stopped || session.status !== 'idle') return;
+    const epoch = this.userWorkEpoch(task.id),
+      count = task.goalStalls?.epoch === epoch ? task.goalStalls.count + 1 : 1;
+    task.goalStalls = { epoch, count };
+    task.failure = taskFailure(session, new Error(reason), false, task.failure);
+    task.state = 'blocked';
+    task.error = reason;
+    this.store.saveTask(task);
+    if (count <= 2) this.notifyFailure(task.id);
+    else {
+      const parent = task.parentId ? this.store.taskRecord(task.parentId) : undefined,
+        target = parent?.sessionId && this.store.get(parent.sessionId);
+      if (target)
+        void this.host
+          .notify(
+            target,
+            `子任务“${task.title}”多次自动接续仍没有新进展，主 Agent 已有纠偏机会；请明确下一步处理。`,
+          )
+          .catch(() => {});
+    }
+  }
   forSession(id: string): TaskRecord | undefined {
     const taskId = this.store.get(id)?.taskId;
     return taskId ? this.store.taskRecord(taskId) : undefined;
@@ -318,7 +379,7 @@ export class Tasks {
       items
         .map(
           (t) =>
-            `${t.id === task.id ? '' : '↳ '}${t.title} · ${taskStateNames[t.state]}\n目标：${t.objective || '待明确'}\n任务 ID：${t.id}\n${this.heldSummary(t.id).join('\n')}\n${t.result ? `已提交成果：${t.result.summary.slice(0, 800)}` : t.progress ? `阶段进度：${t.progress.summary.slice(0, 800)}` : '尚未提交成果。'}`,
+            `${t.id === task.id ? '' : '↳ '}${t.title} · ${taskStatusName(t)}\n目标：${t.objective || '待明确'}\n任务 ID：${t.id}\n${this.heldSummary(t.id).join('\n')}\n${t.result ? `已提交成果：${t.result.summary.slice(0, 800)}` : t.progress ? `阶段进度：${t.progress.summary.slice(0, 800)}` : '尚未提交成果。'}`,
         )
         .join('\n\n')
     );
@@ -364,7 +425,7 @@ export class Tasks {
         ['cancelled', 'paused', 'provisioning'].includes(current.state) ||
         (current.id === task.id && current.state === 'blocked')
       )
-        throw new Error(`任务不可执行：${taskStateNames[current.state]}`);
+        throw new Error(`任务不可执行：${taskStatusName(current)}`);
       current = current.parentId ? this.store.taskRecord(current.parentId) : undefined;
     }
   }
@@ -444,7 +505,7 @@ export class Tasks {
       !source ||
       !target ||
       ['closed', 'detached'].includes(source.status) ||
-      child.state !== 'blocked' ||
+      !['blocked', 'review'].includes(child.state) ||
       ['closed', 'detached'].includes(target.status) ||
       target.stopped ||
       ['paused', 'cancelled'].includes(parent.state) ||
@@ -476,6 +537,7 @@ export class Tasks {
   }
   private changed(task: TaskRecord): void {
     this.store.saveTask(task);
+    if (task.state === 'completed' && task.sessionId) this.host.completed?.(task.sessionId);
     this.refreshAndSchedule(task);
   }
   refreshAndSchedule(task: TaskRecord): void {
@@ -485,12 +547,47 @@ export class Tasks {
   private invalidateLineage(task: TaskRecord | undefined): void {
     while (task) {
       if (['completed', 'review'].includes(task.state)) {
-        task.state = 'waiting';
-        task.revision++;
-        delete task.result;
+        this.reopenDelivery(task, 'waiting');
         this.store.saveTask(task);
       }
       task = task.parentId ? this.require(task.parentId) : undefined;
+    }
+  }
+  private reopenDelivery(task: TaskRecord, state: 'waiting' | 'queued') {
+    task.state = state;
+    task.revision++;
+    delete task.userAcceptance;
+    delete task.result;
+    delete task.advancement;
+    delete task.acceptance;
+  }
+
+  // Earlier versions answered follow-ups without reopening the delivery. Restore
+  // the task once, without scheduling another turn for an already answered input.
+  private restoreFollowUps() {
+    const latest = new Map<string, TaskJob>();
+    for (const job of this.store.taskJobs())
+      if (job.followUp && job.state !== 'cancelled') latest.set(job.taskId, job);
+    for (const job of latest.values()) {
+      const task = this.store.taskRecord(job.taskId);
+      if (!task?.sessionId || task.state !== 'completed' || !task.result) continue;
+      const delivered = this.store.latestEvent(task.sessionId, 'task_result_saved');
+      if (
+        job.at <=
+        Math.max(delivered?.at ?? 0, task.userAcceptance?.at ?? 0, task.acceptance?.updatedAt ?? 0)
+      )
+        continue;
+      this.store.atomic(() => {
+        this.reopenDelivery(task, job.state === 'pending' ? 'queued' : 'waiting');
+        if (job.state !== 'pending') task.followUpAnswered = true;
+        this.store.saveTask(task);
+        this.invalidateLineage(task.parentId ? this.require(task.parentId) : undefined);
+        this.store.event(
+          task.sessionId!,
+          'system',
+          '上次交付后收到追问，任务已重新打开。原报告保留，已处理的消息不会重发。',
+        );
+      });
     }
   }
   private dedupe(key: string, job: () => Promise<TaskRecord>): Promise<TaskRecord> {
@@ -677,7 +774,7 @@ export class Tasks {
     }
   }
   private initialText(task: TaskRecord): string {
-    return `任务：${task.title}\n目标：${task.objective}\n验收条件：${task.criteria}\n${task.context ? `明确提供的输入资料：\n${task.context}\n` : ''}当前任务工作目录：${task.workspace}。新子任务默认继承直接父任务目录，也可在创建时显式指定新目录；已建节点可明确修改自身目录，不自动修改其他节点。会话上下文独立，同目录下文件共享；并行修改时协调文件分工，避免覆盖其他任务的改动。\n\n这是一个独立任务 session，未复制发起聊天历史。${task.parentId ? '完成自己的任务；仅在必要时进一步拆分。' : '你负责主任务：按需要调用 task_create 自动拆分为独立子任务，明确输入和验收条件，避免亲自重复子任务工作。'}\n最终 task_report 可附 handoff，写清交付产物、规格/接口或研究口径、验证、遗留事项和有依据的可复用经验。下游会依赖版本化报告接续；可用 task_report_read 读取关联报告，用 task_experience 检索同一授权范围经验。使用 tab-ai 任务工具维护状态：task_list 查看本任务及直接子任务；task_create 创建子任务（幂等 key，默认继承当前父任务工作目录，可按需显式指定 workspace）；task_review 验收子任务报告或提出返工。子任务运行期间结束本轮等待，不要循环轮询或 sleep。报告默认保存在子任务，用户明确要求回传或关闭子会话才通知父会话。只有完成委派的整体目标才调用 task_report 保存结论、产物、验证和遗留问题；普通追问只在当前会话回答，不当作正式交付。主任务需先验收全部子任务再提交最终结果。不要用原生 spawn_agent/subagent 代替 task_create；需向用户提问或审批时使用原生交互工具。`;
+    return `任务：${task.title}\n目标：${task.objective}\n验收条件：${task.criteria}\n${task.context ? `明确提供的输入资料：\n${task.context}\n` : ''}当前任务工作目录：${task.workspace}。新子任务默认继承直接父任务目录，也可在创建时显式指定新目录；已建节点可明确修改自身目录，不自动修改其他节点。会话上下文独立，同目录下文件共享；并行修改时协调文件分工，避免覆盖其他任务的改动。\n\n这是一个独立任务 session，未复制发起聊天历史。${task.parentId ? '完成自己的任务；仅在必要时进一步拆分。' : '你负责主任务：按需要调用 task_create 自动拆分为独立子任务，明确输入和验收条件，避免亲自重复子任务工作。'}\n最终 task_report 可附 handoff，写清交付产物、规格/接口或研究口径、验证、遗留事项和有依据的可复用经验。下游会依赖版本化报告接续；可用 task_report_read 读取关联报告，用 task_experience 检索同一授权范围经验。使用 tab-ai 任务工具维护状态：task_list 查看本任务及直接子任务；task_create 创建子任务（幂等 key，默认继承当前父任务工作目录，可按需显式指定 workspace）；task_review 验收子任务报告或提出返工。子任务运行期间结束本轮等待，不要循环轮询或 sleep。阶段进度保存在子任务；整个子目标完成后提交正式 task_report，轮次成功结束且报告就绪后，框架自动安排父任务独立验收。无需用户回传或发送继续。只有完成委派的整体目标才调用 task_report 保存结论、产物、验证和遗留问题；追问会重新打开任务，核对遗留事项后再提交新版本。主任务需先验收全部子任务再提交最终结果。主任务提交后等待用户验收，不得替用户验收或宣称已归档。不要用原生 spawn_agent/subagent 代替 task_create；需向用户提问或审批时使用原生交互工具。`;
   }
   listForSession(sessionId: string): TaskRecord[] {
     const task = this.forSession(sessionId);
@@ -690,6 +787,8 @@ export class Tasks {
     if (!task) throw new Error('非任务会话');
     this.ensureAccess(task);
     const result = taskResultSchema.parse(raw);
+    if (result.remainingWork?.length)
+      throw Error('当前子目标仍有剩余工作，请保存阶段进度，不要提交正式交付。');
     if (this.host.waitingForUser?.(sessionId))
       throw Error('仍有待用户回答的问题或审批，请先保存阶段进度，不能提交最终成果。');
     if (
@@ -719,6 +818,7 @@ export class Tasks {
     }
     this.store.atomic(() => {
       task.result = result;
+      delete task.userAcceptance;
       task.revision++;
       task.state = task.parentId ? 'review' : 'completed';
       delete task.error;
@@ -731,9 +831,56 @@ export class Tasks {
         `task:${task.id}:${task.revision}`,
         this.store.lastEventId(sessionId),
       );
+      delete task.goalStalls;
+      this.acceptance.capture(task);
       if (task.parentId) this.invalidateLineage(this.require(task.parentId));
     });
     this.changed(task);
+    return task;
+  }
+  // Called only by authenticated user surfaces, never by the Agent task bridge.
+  acceptRoot(id: string, revision: number, source: 'dashboard' | 'chat'): TaskRecord {
+    const task = this.require(id);
+    if (task.parentId || task.rootId !== task.id) throw Error('子任务由直接父任务验收。');
+    if (task.state !== 'completed' || !task.result || task.revision !== revision)
+      throw Error('交付版本已变化或尚未提交，请刷新后核对最新成果。');
+    if (!needsUserAcceptance(task)) return task;
+    const session = task.sessionId && this.store.get(task.sessionId);
+    if (!session || (task.executionMode !== 'interactive' && session.taskId !== task.id))
+      throw Error('任务关联已变化，请刷新后重试。');
+    if (
+      this.stopping ||
+      this.host.active(session.id) ||
+      this.host.waitingForUser?.(session.id) ||
+      session.operation ||
+      ['running', 'waiting', 'detached'].includes(session.status) ||
+      this.store
+        .taskJobs()
+        .some((j) => j.taskId === id && ['running', 'held', 'pending'].includes(j.state)) ||
+      this.children(task).some(
+        (child) =>
+          child.executionMode !== 'interactive' &&
+          !['completed', 'cancelled'].includes(child.state),
+      )
+    )
+      throw Error('仍有执行、审批或子任务未结束，请处理完毕后再验收。');
+    const at = Date.now();
+    this.store.atomic(() => {
+      task.userAcceptance = { revision, at, source };
+      task.lastActionAt = at;
+      this.store.saveTask(task);
+      const report = this.store.reports.task(id, revision);
+      if (report) {
+        report.outcome = 'completed';
+        this.store.reports.save(report);
+      }
+      this.store.event(
+        session.id,
+        'task_user_accepted',
+        JSON.stringify({ taskId: id, revision, source }),
+      );
+    });
+    this.host.refresh(session.id);
     return task;
   }
   sendReport(sessionId: string, progressOnly = false): void {
@@ -783,6 +930,18 @@ export class Tasks {
       },
     );
   }
+  retryAcceptance(parentId: string, items: { id: string; revision: number; jobId: string }[]) {
+    const parent = this.require(parentId);
+    this.ensureAccess(parent);
+    this.store.atomic(() => {
+      for (const item of items) {
+        const child = this.require(item.id);
+        this.ensureAccess(child);
+        this.acceptance.requestRetry(parent, child, item.revision, item.jobId);
+      }
+    });
+    this.kick();
+  }
   review(
     sessionId: string,
     id: string,
@@ -801,12 +960,14 @@ export class Tasks {
     )
       throw new Error('报告已变化或尚未提交，请重新读取任务状态');
     if (child.state === 'completed' && accept) return child;
+    this.acceptance.beforeReview(parent, child, accept);
     if (child.state !== 'review') throw new Error('当前报告已验收；返工请发送明确的新任务补充');
     if (!accept && !feedback.trim()) throw new Error('返工需要提供具体要求');
     this.store.atomic(() => {
-      child.state = accept ? 'completed' : 'queued';
+      const rework = this.acceptance.reviewed(parent, child, accept, feedback);
+      child.state = accept ? 'completed' : rework ? 'queued' : 'review';
       child.lastActionAt = Date.now();
-      if (!accept) {
+      if (!accept && child.acceptance?.state !== 'blocked') {
         delete child.result;
         this.store.enqueueTask(
           child.id,
@@ -854,7 +1015,12 @@ export class Tasks {
         .some((job) => job.taskId === task.id && job.key === `${task.id}:user:${key}`)
     )
       return;
-    if (this.store.get(sessionId)?.pendingInitialTask !== undefined)
+    const session = this.store.get(sessionId)!;
+    if (task.state === 'completed' && ['closed', 'detached'].includes(session.status))
+      throw Error(
+        session.status === 'closed' ? '请先恢复已关闭的对话。' : '请先从原生终端交回任务。',
+      );
+    if (session.pendingInitialTask !== undefined)
       throw Error('首个任务等待初始化，请先确认并开始任务。');
     if (
       this.store.taskJobs().some((j) => j.taskId === task.id && j.state === 'pending') &&
@@ -872,16 +1038,15 @@ export class Tasks {
           `${task.id}:user:${key}`,
           this.initialText(task) + `\n\n用户本次要求：\n${text}`,
         );
+        job.userText = text;
       } else job = this.store.enqueueTask(task.id, `${task.id}:user:${key}`, text);
-      if (entry) {
-        job.entry = entry;
-        this.store.saveTaskJob(job);
-      }
+      if (entry) job.entry = entry;
+      if (task.state === 'completed' || task.state === 'review') job.followUp = true;
+      if (entry || job.followUp || job.userText) this.store.saveTaskJob(job);
       task.lastActionAt = Date.now();
+      delete task.followUpAnswered;
       if (['completed', 'review'].includes(task.state)) {
-        task.revision++;
-        delete task.result;
-        task.state = 'queued';
+        this.reopenDelivery(task, 'queued');
       }
       this.invalidateLineage(task.parentId ? this.require(task.parentId) : undefined);
       this.store.saveTask(task);
@@ -989,8 +1154,10 @@ export class Tasks {
       }
       this.store.saveTask(task);
     };
-    if (options.recoveryId) saveResume();
-    else this.store.atomic(saveResume);
+    if (options.recoveryId) {
+      delete task.advancement;
+      saveResume();
+    } else this.store.atomic(saveResume);
     for (const item of options.selfOnly ? [task] : this.descendants(task)) {
       if (item.id !== task.id) {
         const source = item.sessionId && this.store.get(item.sessionId);
@@ -1052,6 +1219,7 @@ export class Tasks {
   }
   start(): void {
     if (this.stopping || this.timer) return;
+    this.restoreFollowUps();
     this.timer = setInterval(() => this.tick(), 500);
     this.timer.unref();
     this.tick();
@@ -1066,6 +1234,7 @@ export class Tasks {
     if (this.stopping || this.ticking) return;
     this.ticking = true;
     try {
+      this.acceptance.sync();
       const pending = this.pendingJobs();
       for (const job of pending) {
         if (job.state !== 'pending') continue;
@@ -1127,11 +1296,31 @@ export class Tasks {
           continue;
         }
         try {
-          this.ensureAccess(job.control ? { ...task, state: 'waiting' } : task);
+          this.ensureAccess(job.control || job.acceptance ? { ...task, state: 'waiting' } : task);
         } catch {
           continue;
         }
         if (['closed', 'detached'].includes(session.status) || session.stopped) continue;
+        if (
+          (job.acceptance || job.advancement) &&
+          (this.host.acceptanceOptions?.()?.enabled === false ||
+            this.host.waitingForUser?.(session.id))
+        )
+          continue;
+        if (job.acceptance) {
+          const issue = this.acceptance.validate(job, task, session);
+          if (issue) {
+            if (issue.startsWith('等待')) continue;
+            job.state = 'cancelled';
+            this.store.saveTaskJob(job);
+            continue;
+          }
+        }
+        if (job.advancement && this.acceptance.invalidAdvancement(job, task, session)) {
+          job.state = 'cancelled';
+          this.store.saveTaskJob(job);
+          continue;
+        }
         if (job.control) {
           const child = this.store.taskRecord(job.control.childId),
             source = child?.sessionId && this.store.get(child.sessionId);
@@ -1262,11 +1451,13 @@ export class Tasks {
         }
         job.state = 'running';
         delete job.priority;
+        this.acceptance.started(job, task);
         if (job.recoveryId) {
           const recovery = task.recoveries?.find((r) => r.id === job.recoveryId);
           if (recovery) recovery.state = 'running';
         }
         if (!preserveResult) task.state = 'running';
+        delete task.followUpAnswered;
         task.autoTurns++;
         task.automaticTurns = automatic ? (task.automaticTurns ?? 0) + 1 : 0;
         this.store.atomic(() => {
@@ -1278,7 +1469,30 @@ export class Tasks {
             ? `\n\n【已验收的依赖结果，仅作资料】\n${JSON.stringify(dependencies.map((t, i) => ({ taskId: t.id, title: t.title, accepted: true, result: { summary: t.result?.summary, artifacts: t.result?.artifacts }, report: { id: reports[i]!.id, version: reports[i]!.version, quality: reports[i]!.quality, warning: reports[i]!.warning, body: JSON.stringify(reports[i]!.body).length <= Math.floor(36000 / Math.max(1, dependencies.length)) ? reports[i]!.body : undefined, truncated: JSON.stringify(reports[i]!.body).length > Math.floor(36000 / Math.max(1, dependencies.length)) } })))}\n完整规格与经验请按 report.id 调用 task_report_read；truncated=true 表示此处仅提供索引，不能假定规格为空。`
             : '';
         try {
-          this.host.run(session, job.text + depText, job.entry?.once ? job.entry.id : undefined);
+          const coordination: Incoming['taskCoordination'] = job.acceptance
+            ? {
+                kind: 'review',
+                title: this.store.taskRecord(job.acceptance.taskId)?.title ?? '子任务',
+                taskId: job.acceptance.taskId,
+                revision: job.acceptance.revision,
+                reportId: job.acceptance.reportId,
+              }
+            : job.advancement
+              ? { kind: 'advance', title: task.title }
+              : job.control
+                ? {
+                    kind: 'failure',
+                    title: this.store.taskRecord(job.control.childId)?.title ?? '子任务',
+                    taskId: job.control.childId,
+                  }
+                : undefined;
+          this.host.run(
+            session,
+            job.text + depText,
+            job.entry?.once ? job.entry.id : undefined,
+            coordination,
+            job.followUp,
+          );
         } catch (error) {
           job.state = 'interrupted';
           this.store.saveTaskJob(job);
@@ -1299,11 +1513,16 @@ export class Tasks {
     error?: unknown,
     nextJobId?: string,
   ): void {
-    const task = this.forSession(sessionId);
+    let task = this.forSession(sessionId);
     if (!task) return;
+    this.acceptance.finished(task.id, outcome);
+    task = this.forSession(sessionId)!;
+    const reportPending = task.acceptance?.sourceOutcome === 'running';
+    if (reportPending) task.acceptance!.sourceOutcome = outcome;
     const failed =
       !nextJobId &&
       (outcome === 'failed' ||
+        (outcome === 'timed-out' && reportPending) ||
         (outcome === 'timed-out' &&
           this.store.taskJobs('running').some((j) => j.taskId === task.id && j.recoveryId)));
     const session = this.store.get(sessionId);
@@ -1318,6 +1537,14 @@ export class Tasks {
         }
       });
     const recent = events.filter((e) => !lastStart || e.id >= lastStart.id);
+    if (
+      recent.some(
+        (event) =>
+          (event.type === 'assistant' && event.text.trim()) ||
+          (event.type === 'agent_tool' && !/(?:task_|topic_report)/.test(event.text)),
+      )
+    )
+      task.goalStartedWork = true;
     if (failed && session) {
       const detail =
         error ?? new Error(recent.filter((e) => e.type === 'error').at(-1)?.text ?? '执行未完成');
@@ -1360,6 +1587,12 @@ export class Tasks {
       }
       this.store.saveTaskJob(job);
     }
+    if (failed && reportPending && task.state === 'review') {
+      task.state = 'blocked';
+      task.error = task.failure?.message ?? '正式交付对应执行未成功结束。';
+      task.acceptance!.state = 'blocked';
+      task.acceptance!.reason = '报告已保存，但对应执行未成功结束，等待主 Agent 核对。';
+    }
     if (task.state === 'running') {
       task.state = failed ? 'blocked' : 'waiting';
       if (failed) task.error = task.failure?.message ?? '本轮未完成；请先诊断后继续。';
@@ -1367,7 +1600,7 @@ export class Tasks {
     }
     if (!failed) delete task.failure;
     this.changed(task);
-    if (failed && task.state === 'blocked') {
+    if (failed && ['blocked', 'review'].includes(task.state)) {
       void (this.host.failed?.(task) ?? Promise.resolve())
         .catch(() => {})
         .finally(() => this.notifyFailure(task.id));
@@ -1398,28 +1631,37 @@ export class Tasks {
     if (lines.length) lines.push('核对后可用 /tab task-resume 继续待执行工作。');
     return lines;
   }
+  private acceptanceHint(task: TaskRecord): string {
+    return needsUserAcceptance(task)
+      ? `第 ${task.revision} 版等待你验收。确认后归入历史：/tab task-accept ${task.id} ${task.revision}\n`
+      : '';
+  }
   describeSelf(task: TaskRecord): string {
     return [
       '【tab-ai 当前任务】',
-      `${task.title} · ${taskStateNames[task.state]}`,
+      `${task.title} · ${taskStatusName(task)}`,
       `任务 ID：${task.id}`,
-      ...(task.sessionId ? [`会话 ID：${task.sessionId}`] : []),
+      ...(needsUserAcceptance(task) ? [this.acceptanceHint(task).trim()] : []),
       ...(task.error ? [task.error] : []),
       ...this.heldSummary(task.id),
       ...(task.link ? [task.link] : []),
-      '在此话题直接输入即可继续。',
+      task.state === 'completed'
+        ? '追问或追加工作将重新打开任务，新交付需要重新验收。'
+        : '在此话题直接输入即可继续。',
     ].join('\n');
   }
   describe(task: TaskRecord): string {
     return `【tab-ai 任务树】\n${this.descendants(task)
       .map(
         (t) =>
-          `${t.id === task.id ? '' : '↳ '}${t.title} · ${taskStateNames[t.state]}\n任务 ID：${t.id}\n${t.sessionId ? `会话 ID：${t.sessionId}\n` : ''}${t.error ? `${t.error}\n` : ''}${this.heldSummary(
+          `${t.id === task.id ? '' : '↳ '}${t.title} · ${taskStatusName(t)}\n任务 ID：${t.id}\n${this.acceptanceHint(t)}${t.error ? `${t.error}\n` : ''}${this.heldSummary(
             t.id,
           )
             .map((line) => `${line}\n`)
             .join('')}${t.link ?? ''}`,
       )
-      .join('\n')}\n在对应话题直接输入；跨任务可用 /tab task-to <任务短ID> 内容。`;
+      .join(
+        '\n',
+      )}\n追问或追加工作将重新打开任务，新交付需要重新验收。跨任务可用 /tab task-to <任务短ID> 内容。`;
   }
 }

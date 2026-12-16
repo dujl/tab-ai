@@ -12,8 +12,14 @@ export interface TaskCatalogEntry {
   title: string;
   objective: string;
   criteria: string;
+  inputVersion?: string;
   goalState: string;
   executionState: string;
+  acceptance?: Pick<
+    NonNullable<TaskRecord['acceptance']>,
+    'state' | 'reason' | 'revision' | 'retryable'
+  >;
+  advancement?: { state: string; reason?: string };
   agent: AgentKind;
   route: Route;
   workspace: string;
@@ -23,8 +29,24 @@ export interface TaskCatalogEntry {
   report?: TaskResult | TopicReport;
   capabilities: { scheduled: boolean; canCreateChild: boolean; canQueueInput: boolean };
 }
-import type { TaskRecord } from './task-model.js';
+import { needsUserAcceptance, type TaskRecord } from './task-model.js';
 import { sessionParentId, sameSessionScope } from './session-hierarchy.js';
+
+// Bind a draft to a delivery, not to transient queue or activity changes.
+export function inputVersion(session: Session, task?: TaskRecord) {
+  return JSON.stringify([
+    session.id,
+    session.currentStageId,
+    task?.id,
+    task?.revision ?? session.topicReport?.revision,
+    task
+      ? ['completed', 'review'].includes(task.state)
+        ? task.state
+        : null
+      : session.topicCompleted === true,
+    task?.userAcceptance?.revision,
+  ]);
+}
 
 // One product-level task catalog, without mutating/resuming native contexts.
 // Scheduler records and historical conversations remain their durable sources.
@@ -47,6 +69,7 @@ export function taskCatalog(
       key: taskKey(t),
       id: t.id,
       sessionId: s?.id,
+      inputVersion: s ? inputVersion(s, t) : undefined,
       taskId: t.id,
       parentKey: t.parentId
         ? byTask.has(t.parentId)
@@ -56,8 +79,9 @@ export function taskCatalog(
       title: t.title,
       objective: t.objective,
       criteria: t.criteria,
-      goalState:
-        t.executionMode === 'interactive'
+      goalState: needsUserAcceptance(t)
+        ? 'user_review'
+        : t.executionMode === 'interactive'
           ? ['completed', 'paused', 'cancelled'].includes(t.state)
             ? t.state
             : t.objective.trim()
@@ -66,13 +90,29 @@ export function taskCatalog(
           : !t.objective.trim() && ['waiting', 'queued', 'provisioning'].includes(t.state)
             ? 'needs_goal'
             : t.state,
+      acceptance: t.acceptance
+        ? {
+            state: t.acceptance.state,
+            reason: t.acceptance.reason,
+            revision: t.acceptance.revision,
+            retryable: t.acceptance.retryable,
+          }
+        : undefined,
+      advancement: t.advancement
+        ? { state: t.advancement.state, reason: t.advancement.reason }
+        : undefined,
       executionState: s?.operation === 'compact' ? 'compacting' : (s?.status ?? 'provisioning'),
       agent: t.agent,
       route: t.route,
       workspace: t.workspace,
       updatedAt: Math.max(t.updatedAt, s?.updatedAt ?? 0),
       lastUserAt: s ? lastUserAt(s.id) : undefined,
-      lastProgressAt: Math.max(t.createdAt, t.lastActionAt ?? 0, (s && progress(s.id)) ?? 0),
+      lastProgressAt: Math.max(
+        t.createdAt,
+        t.acceptance?.updatedAt ?? 0,
+        t.lastActionAt ?? 0,
+        (s && progress(s.id)) ?? 0,
+      ),
       report:
         t.result ??
         (t.progress
@@ -99,6 +139,7 @@ export function taskCatalog(
       key: `session:${s.id}`,
       id: s.id,
       sessionId: s.id,
+      inputVersion: inputVersion(s),
       taskId: undefined,
       parentKey: parent && sameSessionScope(s, parent) ? keyFor(parent.id) : undefined,
       title,

@@ -23,7 +23,7 @@ const high = (reason: string, rule = 'external-or-destructive'): Assessment => (
 // Authorization grammar, deliberately independent of the presentation parser.
 // Quotes produce literal argv. Expansion, redirection, pipes, background jobs,
 // globs and shell programs are not treated as literal commands.
-function parse(source: string): Parsed {
+function parse(source: string, evidenceOnly = false): Parsed {
   const commands: string[][] = [];
   let argv: string[] = [],
     word = '',
@@ -79,6 +79,16 @@ function parse(source: string): Parsed {
       i++;
       continue;
     }
+    // Only after execution: a literal output file and optional stderr merge leave
+    // the command's exit status intact. Never use this for permission decisions.
+    if (
+      evidenceOnly &&
+      !started &&
+      argv.length &&
+      (c === '>' || c === '1') &&
+      /^1?>>?[ \t]*[a-zA-Z0-9_./-]+(?:[ \t]+2>&1)?[ \t]*$/.test(source.slice(i))
+    )
+      break;
     if ('|&<>$`*?{}()~'.includes(c) || (c === '#' && !started)) complete = false;
     if (/\s/.test(c)) {
       token();
@@ -94,9 +104,9 @@ function parse(source: string): Parsed {
   return { commands, complete };
 }
 const shells = new Set(['sh', 'bash', 'zsh']);
-function expand(source: string, depth = 0): Parsed {
+function expand(source: string, depth = 0, evidenceOnly = false): Parsed {
   if (depth > 3) return { commands: [], complete: false };
-  const parsed = parse(source),
+  const parsed = parse(source, evidenceOnly),
     commands: string[][] = [];
   let complete = parsed.complete;
   for (const argv of parsed.commands) {
@@ -111,12 +121,18 @@ function expand(source: string, depth = 0): Parsed {
         complete = false;
         continue;
       }
-      const nested = expand(argv[2]!, depth + 1);
+      const nested = expand(argv[2]!, depth + 1, evidenceOnly);
       commands.push(...nested.commands);
       complete &&= nested.complete;
     } else commands.push(argv);
   }
   return { commands, complete };
+}
+// Consumers of execution evidence need literal invocations, not words appearing
+// in echo/which output or scripts whose control flow cannot be established.
+export function validationCommandArguments(source: string): string[][] | undefined {
+  const parsed = expand(source, 0, true);
+  return parsed.complete ? parsed.commands : undefined;
 }
 function bounded(path: string, cwd: string, root: string): boolean {
   try {

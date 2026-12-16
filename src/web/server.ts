@@ -9,6 +9,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { z } from 'zod';
+import { inputVersion } from '../core/task-catalog.js';
 import { Manager } from '../core/manager.js';
 import { errorMessage } from '../core/types.js';
 import { type SetupService } from '../setup/service.js';
@@ -17,6 +18,7 @@ import { agentSettingsSchema } from '../core/session-settings.js';
 import { recoveryInputSchema } from '../core/task-recovery.js';
 import { instructionsSchema } from '../core/session-instructions.js';
 import { searchTasks } from '../core/task-search.js';
+import { isTaskFollowUp, needsUserAcceptance } from '../core/task-model.js';
 import { workspaceDocument } from '../core/workspace-document.js';
 
 const publicFiles = new Map([
@@ -458,11 +460,43 @@ export function createDashboard(manager: Manager, token: string, setup?: SetupSe
         return json(response, 200, await manager.tasks.diagnose(task.sessionId, task.id));
       }
       const taskMatch =
-        /^\/api\/tasks\/([0-9a-f-]{36})\/(message|pause|resume|cancel|recover)$/.exec(path);
+        /^\/api\/tasks\/([0-9a-f-]{36})\/(message|pause|resume|cancel|recover|accept|retry-acceptance)$/.exec(
+          path,
+        );
       if (taskMatch && request.method === 'POST') {
         const task = manager.store.taskRecord(taskMatch[1]!);
         if (!task) return json(response, 404, { error: '任务不存在' });
         const operation = taskMatch[2];
+        if (operation === 'retry-acceptance') {
+          const { items } = z
+            .object({
+              items: z
+                .array(
+                  z
+                    .object({
+                      id: z.string().uuid(),
+                      revision: z.number().int().positive(),
+                      jobId: z.string().uuid(),
+                    })
+                    .strict(),
+                )
+                .min(1)
+                .max(100),
+            })
+            .strict()
+            .parse(await body(request));
+          manager.tasks.retryAcceptance(task.id, items);
+          return json(response, 200, { requested: items.length });
+        }
+        if (operation === 'accept') {
+          const { revision } = z
+            .object({ revision: z.number().int().positive() })
+            .strict()
+            .parse(await body(request));
+          return json(response, 200, {
+            task: manager.tasks.acceptRoot(task.id, revision, 'dashboard'),
+          });
+        }
         if (operation === 'recover') {
           if (!task.sessionId) throw Error('任务会话不存在');
           return json(response, 200, {
@@ -495,6 +529,10 @@ export function createDashboard(manager: Manager, token: string, setup?: SetupSe
           interactions: manager.interactions(),
           sessionReportStates: manager.store.reports.statuses(),
           unifiedTaskModel: manager.store.taskModelUnified(),
+          taskFollowUps: true,
+          followUpReopensTask: true,
+          rootTaskAcceptance: true,
+          retryAcceptance: true,
           taskRename: true,
           taskNodes: manager.taskCatalog(),
           continuity: manager.continuity.state(),
@@ -913,7 +951,12 @@ export function createDashboard(manager: Manager, token: string, setup?: SetupSe
             manager.interruptAndContinue(id, data.runningId, data.jobId);
           } else if (action === 'messages') {
             const data = z
-              .object({ text: z.string(), key: z.string().uuid().optional() })
+              .object({
+                text: z.string(),
+                key: z.string().uuid().optional(),
+                reviewRevision: z.number().int().positive().optional(),
+                inputVersion: z.string().max(1024).optional(),
+              })
               .parse(await body(request));
             const receipt = data.key && 'web:' + id + ':' + data.key;
             const prior = receipt
@@ -922,9 +965,59 @@ export function createDashboard(manager: Manager, token: string, setup?: SetupSe
             const digest = createHash('sha256').update(data.text).digest('hex');
             if (prior && prior !== digest) throw Error('相同请求标识不能用于不同的内容。');
             if (!prior) {
+              if (data.inputVersion !== undefined) {
+                const session = manager.store.get(id);
+                const task = manager.store.taskRecord(session?.taskId ?? id);
+                if (!session || inputVersion(session, task) !== data.inputVersion)
+                  throw Error('任务或交付版本已变化，草稿已保留。请核对后重新发送。');
+                if (
+                  session.status === 'waiting' ||
+                  manager
+                    .interactions()
+                    .some(
+                      (r) =>
+                        r.sessionId === id &&
+                        (r.expiresAt === undefined || r.expiresAt > Date.now()),
+                    )
+                )
+                  throw Error('请先在卡片上处理审批或回答问题，草稿已保留。');
+                if (
+                  ['closed', 'detached'].includes(session.status) ||
+                  task?.state === 'paused' ||
+                  task?.state === 'cancelled'
+                )
+                  throw Error('当前任务不能发送，请核对任务状态。');
+              }
+              if (data.reviewRevision !== undefined) {
+                const session = manager.store.get(id);
+                const task = manager.store.taskRecord(session?.taskId ?? id);
+                if (
+                  !session ||
+                  !task ||
+                  !needsUserAcceptance(task) ||
+                  task.sessionId !== id ||
+                  task.revision !== data.reviewRevision ||
+                  !task.result ||
+                  session.status !== 'idle' ||
+                  session.operation
+                )
+                  throw Error('交付或任务状态已变化，请重新核对后再返工。');
+                if (!data.text.trim() || isTaskFollowUp(data.text))
+                  throw Error('请直接填写返工要求。');
+              }
               manager.submit(id, data.text, data.key);
               if (receipt) manager.store.continuitySave('receipt', receipt, digest);
               manager.continuity.record(id, '工作台', '已提交要求');
+            }
+            if (data.inputVersion !== undefined) {
+              const taskId = manager.store.get(id)?.taskId;
+              const queued =
+                !!taskId &&
+                !!data.key &&
+                manager.store
+                  .taskJobs('pending')
+                  .some((j) => j.taskId === taskId && j.key === taskId + ':user:' + data.key);
+              return json(response, 200, { ok: true, queued });
             }
           } else if (action === 'begin') manager.startInitial(id);
           else if (action === 'stop') manager.stop(id);

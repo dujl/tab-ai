@@ -97,6 +97,14 @@ const schema = z
         agy: { command: 'agy' },
         pi: { command: 'pi' },
       }),
+    taskAcceptance: z
+      .object({
+        enabled: z.boolean().default(true),
+        maxAttempts: z.number().int().min(1).max(3).default(2),
+        maxReworks: z.number().int().min(0).max(3).default(2),
+      })
+      .strict()
+      .optional(),
     maxConcurrentRuns: z.number().int().min(1).max(32).default(4),
     taskRecovery: z
       .object({

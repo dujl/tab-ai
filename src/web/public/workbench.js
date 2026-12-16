@@ -1,4 +1,11 @@
-import { createWorkNavigation, doneCount, recentAt, byProgress } from './work-navigation.js';
+import {
+  awaitingUserReview,
+  isArchived,
+  createWorkNavigation,
+  doneCount,
+  recentAt,
+  byProgress,
+} from './work-navigation.js';
 import { preserveConversationScroll } from './transcript-scroll.js';
 import { createWorkSettings } from './work-settings.js';
 import { taskPath } from './task-structure.js';
@@ -480,7 +487,9 @@ export function createWorkbench({
     if (signature === lastSummary) return;
     lastSummary = signature;
     status.textContent =
-      s?.status === 'closed' ? '会话已关闭' : s?.status === 'running' ? '执行中' : nodeState(n);
+      s?.status === 'closed'
+        ? '会话已关闭'
+        : taskAcceptanceText(n.record) || (s?.status === 'running' ? '执行中' : nodeState(n));
     trail.replaceChildren();
     const ancestors = taskPath(tree, n.key).slice(0, -1);
     for (const p of ancestors) {
@@ -583,6 +592,82 @@ export function createWorkbench({
     revealSelected: navigation.revealSelected,
   });
   return { sidebar, render, create, lastKey: () => read('last') };
+}
+
+export function executionIssue(n) {
+  if (
+    isArchived(n) ||
+    n.session?.stopped ||
+    n.session?.operation ||
+    ['completed', 'paused', 'user_review'].includes(n.record?.goalState) ||
+    ['completed', 'paused'].includes(n.task?.state)
+  )
+    return '';
+  if (n.session?.status === 'error') return '上轮执行出错，核对记录后可发送消息继续';
+  if (n.session?.status === 'interrupted') return '上轮意外中断，核对进度后可发送消息继续';
+  return '';
+}
+
+export function taskDisplayState(n, needsInput) {
+  if (isArchived(n)) return 'archived';
+  const { record, session, task } = n;
+  const goal = record.goalState;
+  if (needsInput) return 'attention';
+  const p = record.presentation;
+  if (p?.state) {
+    if (p.action === 'request' && needsInput === false) return p.runningJobs ? 'active' : 'paused';
+    if (p.state === 'pending') return executionIssue(n) ? 'attention' : 'paused';
+    return p.state;
+  }
+  // Earlier servers supply only the current turn warning.
+  if (p?.warning && session?.status === 'running')
+    return p.warning.extended ? 'active' : 'attention';
+  if (goal === 'completed' && !awaitingUserReview(task)) return 'completed';
+  if (session?.status === 'running' || session?.operation) return 'active';
+  if (session?.status === 'waiting') return 'paused';
+  if (session?.status === 'detached') return 'paused';
+  if (goal === 'user_review' || awaitingUserReview(task)) return 'attention';
+  if (goal === 'paused' || session?.stopped) return 'paused';
+  if (goal === 'blocked' || task?.heldJobs || acceptanceNeedsUser(record) || executionIssue(n))
+    return 'attention';
+  if (goal === 'needs_goal' || task?.deferred) return 'ready';
+  if (
+    goal === 'provisioning' ||
+    goal === 'queued' ||
+    (goal === 'review' &&
+      (['running', 'queued'].includes(record.acceptance?.state) || record.acceptance?.retryable))
+  )
+    return 'active';
+  return 'paused';
+}
+
+export function taskAcceptanceText(task) {
+  if (task?.goalState === 'completed' || task?.state === 'completed') return '';
+  const status = task?.acceptance;
+  if (status)
+    return (
+      {
+        waiting_report: '等待交付报告与子任务结束',
+        waiting_parent: '等待主任务接续',
+        queued: '已交付，主 Agent 验收已排队',
+        running: '主 Agent 验收中',
+        passed: '已通过独立验收',
+        rework: '正在按验收反馈返工',
+        stale: '产物变化，正在重新核对',
+        blocked: status.retryable ? '正在接续验收' : '验收受阻',
+      }[status.state] || ''
+    );
+  return task?.advancement?.state === 'blocked'
+    ? '主任务需要核对后续计划'
+    : task?.advancement?.state === 'queued'
+      ? '已验收，继续主任务已排队'
+      : '';
+}
+export function acceptanceNeedsUser(task) {
+  return (
+    task?.advancement?.state === 'blocked' ||
+    (task?.acceptance?.state === 'blocked' && task.acceptance.retryable === false)
+  );
 }
 
 export function taskRecoveryState(session, task) {
