@@ -22,7 +22,8 @@ import {
   taskRecoveryState,
   reconciliationTarget,
   taskEventText,
-  taskAcceptanceText,
+  completedTaskActions,
+  composerState,
   createRecoveryEvidenceDrafts,
 } from '/workbench.js';
 const $ = (id) => document.getElementById(id);
@@ -58,7 +59,7 @@ const labels = {
   interrupted: '已中断',
   error: '发生错误',
   detached: '原生终端中',
-  closed: '已关闭',
+  closed: '已归档',
 };
 const platformNames = {
   local: '本地',
@@ -102,6 +103,15 @@ $('transcript-stage').onchange = () => {
 const drafts = new Map(),
   sending = new Set();
 const unconfirmedInputs = new Map();
+const draftVersions = new Map(),
+  queuedInputs = new Set();
+const selectedNode = (id) => state?.taskNodes?.find((n) => n.sessionId === id);
+$('prompt').addEventListener('input', () => {
+  if (!selected) return;
+  if (!$('prompt').value.trim()) draftVersions.delete(selected);
+  else if (!draftVersions.has(selected))
+    draftVersions.set(selected, selectedNode(selected)?.inputVersion);
+});
 const approvalPolicyFeedback = new Map();
 const taskRecoverySaving = new Set(),
   taskRecoveryFeedback = new Map();
@@ -359,11 +369,14 @@ function renderState() {
     agy: 'ANTIGRAVITY CLI',
     pi: 'PI',
   }[session.agent];
-  const acceptedTask = state.tasks?.find((t) => t.sessionId === session.id);
-  $('status').textContent =
-    session.operation === 'compact'
-      ? '压缩中'
-      : taskAcceptanceText(acceptedTask) || labels[session.status];
+  const task = state.tasks?.find((t) => t.sessionId === session.id);
+  renderTurnWarning(session, selectedNode(session.id)?.presentation?.warning);
+  renderQueue(session, task);
+  const completed = completedTaskActions(session, task);
+  const cancelled = task?.state === 'cancelled';
+  $('status').hidden =
+    cancelled || (!session.operation && !['interrupted', 'error'].includes(session.status));
+  $('status').textContent = session.operation === 'compact' ? '压缩中' : labels[session.status];
   $('status').className = `status ${session.status}`;
   $('im-entry-status').hidden = !session.imEntry;
   $('im-entry-note').textContent = session.imEntry?.detail || '';
@@ -377,13 +390,12 @@ function renderState() {
     ? `${session.settings.model} · ${session.settings.effort || '无可选思考档位'}`
     : '沿用原生会话 / 本机配置';
   $('instructions-text').textContent = session.instructions || '未设置，沿用原生指令。';
-  const task = (state.tasks || []).find((t) => t.sessionId === session.id),
-    busy = !!session.operation || ['running', 'waiting'].includes(session.status);
-  const entry = state.taskNodes?.find((n) => n.sessionId === session.id);
-  renderTurnWarning(session, entry?.presentation?.warning);
-  renderQueue(session, task);
+  const busy = !!session.operation || ['running', 'waiting'].includes(session.status);
   const recovery = taskRecoveryState(session, task);
-  $('task-recovery').hidden = !recovery.needed;
+  const automaticRecovery =
+    task?.state === 'blocked' &&
+    state.taskNodes?.some((n) => n.taskId === task.id && n.presentation?.state === 'active');
+  $('task-recovery').hidden = session.status === 'closed' || !recovery.needed || automaticRecovery;
   $('task-recovery-text').textContent = recovery.text;
   $('task-resume').disabled = !recovery.canResume || taskRecoverySaving.has(session.id);
   $('task-resume').textContent =
@@ -467,44 +479,46 @@ function renderState() {
   $('compose-target').textContent =
     `发送给：${task?.title || sessionDisplayTitle(session)} · ${session.id.slice(0, 8)}`;
   $('reset-session').hidden = !state.dualEntryTasks;
-  $('reset-session').disabled = busy || session.status === 'detached';
+  $('reset-session').disabled = cancelled || busy || session.status === 'detached';
   $('workspace-settings').disabled = busy || session.status === 'detached';
-  $('agent-relay').hidden = !state.agentRelay;
+  $('agent-relay').hidden = cancelled || !state.agentRelay;
   $('agent-relay').onclick = () =>
     showAgentRelay(api, session.id, state.agentCatalog, () => void refresh());
   $('workspace-settings').title =
     '仅修改本节点；已存在的子任务保持原目录。Agent 不支持保留上下文时会明确提示。';
-  $('compact-session').disabled = busy || !session.nativeId || session.status === 'detached';
+  $('compact-session').disabled =
+    cancelled || busy || !session.nativeId || session.status === 'detached';
   $('session-loops').disabled = session.status === 'detached';
   $('stop').textContent = session.operation === 'compact' ? '停止压缩' : '停止当前轮';
   $('stop').disabled = !busy;
-  $('native').disabled = busy || !session.nativeId || session.status === 'closed';
+  $('native').disabled = cancelled || busy || !session.nativeId || session.status === 'closed';
   $('attach').hidden = session.status !== 'detached';
-  $('open-session').hidden = session.status !== 'closed';
-  $('close-session').hidden = session.status === 'closed';
+  $('open-session').hidden = cancelled || session.status !== 'closed';
+  $('close-session').hidden = cancelled || session.status === 'closed';
   $('close-session').disabled = session.status === 'detached';
-  $('send').disabled =
-    sending.has(session.id) ||
-    (!task && busy) ||
-    ['detached', 'closed'].includes(session.status) ||
-    task?.state === 'cancelled' ||
-    task?.state === 'paused';
+  const record = selectedNode(session.id);
+  $('pause-task').hidden =
+    !task ||
+    record?.presentation?.state === 'paused' ||
+    task.executionMode === 'interactive' ||
+    ['paused', 'completed', 'cancelled', 'blocked'].includes(task.state) ||
+    ['closed', 'detached'].includes(session.status);
+  const compose = composerState(session, task, state.interactions);
+  $('send').disabled = sending.has(session.id) || compose.disabled;
+  $('prompt').placeholder = completed ? '输入问题或新的工作要求…' : '输入任务要求或后续指令…';
+  if (!record?.presentation?.queuedJobs) queuedInputs.delete(session.id);
+  const target =
+    session.route.platform === 'local'
+      ? ''
+      : '结果将回传' + platformNames[session.route.platform] + '会话';
+  const hint =
+    record?.presentation?.warning && !compose.disabled
+      ? '进展未确认，发送后可在队列中选择“中断并执行”。'
+      : queuedInputs.has(session.id) && !compose.disabled && $('message-queue').hidden
+        ? '补充已排队，当前轮结束后处理。'
+        : compose.hint;
   $('compose-hint').textContent =
-    task?.state === 'cancelled'
-      ? '任务已取消 · 历史记录保留'
-      : recovery.needed
-        ? '上轮未完成 · 可补充诊断说明，修正后继续'
-        : session.status === 'closed'
-          ? '会话已关闭 · 点击“打开 / 恢复”后继续'
-          : busy
-            ? task
-              ? '运行中 · 补充将排队'
-              : '运行中 · 等待完成或停止后继续'
-            : session.status === 'interrupted'
-              ? '上轮已中断 · 输入新的要求可继续同一会话'
-              : session.route.platform === 'local'
-                ? '原文发送 · 不附加管理提示词'
-                : `原文发送 · 结果将回传${platformNames[session.route.platform]}会话`;
+    [hint, target].filter(Boolean).join(' · ') || 'Enter 发送，Shift + Enter 换行';
 }
 const messageFormats = new Map();
 async function openWorkspaceDocument(reference, caller, stageId) {
@@ -1052,16 +1066,7 @@ async function chooseFutureTurns(card, request, origin) {
 }
 const interactionCards = new WeakMap();
 function renderInteractions() {
-  const currentTask = (state.tasks || []).find((t) => t.sessionId === selected);
-  const pending = state.interactions.filter(
-      (i) =>
-        i.sessionId === selected ||
-        (currentTask &&
-          !currentTask.parentId &&
-          (state.tasks || []).some(
-            (t) => t.rootId === currentTask.id && t.sessionId === i.sessionId,
-          )),
-    ),
+  const pending = consoleUI.pendingInteractions(),
     signature = JSON.stringify(pending);
   if (approvalReaderRequest && !pending.some((request) => request.id === approvalReaderRequest))
     closeApprovalReader();
@@ -1601,12 +1606,6 @@ async function refresh() {
     if (!$('agent-plans-panel').hidden) agentPlansUI.refresh(selected);
     else agentPlansUI.hide();
     const recordsVisible = !$('records-panel').hidden;
-    const parent = $(recordsVisible ? 'records-pending' : 'conversation-interactions');
-    if ($('interactions').parentElement !== parent) {
-      const restoreScroll = preserveConversationScroll($('messages'));
-      parent.append($('interactions'));
-      restoreScroll();
-    }
     if (recordsVisible && state.executionRecords) executionRecordsUI.refresh(selected);
     else {
       executionRecordsUI.hide();
@@ -1683,25 +1682,41 @@ $('composer').onsubmit = (event) => {
   const task = state?.tasks.find((t) => t.sessionId === selected);
   void safe(async () => {
     const id = selected,
-      text = $('prompt').value;
-    if (!id || !text.trim() || sending.has(id)) return;
+      draft = $('prompt').value,
+      text = draft,
+      inputVersion = selectedNode(id)?.inputVersion;
+    if (!id || !draft.trim() || sending.has(id) || $('send').disabled) return;
+    if (inputVersion && draftVersions.get(id) && draftVersions.get(id) !== inputVersion) {
+      if (
+        !window.confirm(
+          '编辑草稿时任务或交付版本已变化。确认将消息发送给当前版本？如已交付，发送将重新打开任务。',
+        )
+      )
+        return;
+      draftVersions.set(id, inputVersion);
+    }
     sending.add(id);
     renderState();
     try {
       const previous = unconfirmedInputs.get(id);
       const key = previous?.text === text ? previous.key : taskCreationKey();
       unconfirmedInputs.set(id, { text, key });
-      await api(`/sessions/${id}/messages`, { text, key });
+      const response = await api(`/sessions/${id}/messages`, { text, key, inputVersion });
+      if (response?.queued) queuedInputs.add(id);
       unconfirmedInputs.delete(id);
       if (task?.state === 'blocked')
         taskRecoveryFeedback.set(id, {
           text: '补充说明已保存到故障诊断；修正执行条件后会带入原任务。',
           at: Date.now(),
         });
-      if (selected === id && $('prompt').value === text) {
+      if (selected === id && $('prompt').value === draft) {
         $('prompt').value = '';
         drafts.delete(id);
-      } else if (selected !== id && drafts.get(id) === text) drafts.delete(id);
+        draftVersions.delete(id);
+      } else if (selected !== id && drafts.get(id) === draft) {
+        drafts.delete(id);
+        draftVersions.delete(id);
+      }
       $('error').hidden = true;
       await refresh();
     } finally {
@@ -1867,6 +1882,12 @@ $('task-resume').onclick = safe(async () => {
 $('begin-session').onclick = safe(async () => {
   const id = selected;
   await api(`/sessions/${id}/begin`, {});
+  await refresh();
+});
+$('pause-task').onclick = safe(async () => {
+  const task = state.tasks?.find((t) => t.sessionId === selected);
+  if (!task || task.executionMode === 'interactive') return;
+  await api('/tasks/' + task.id + '/pause', {});
   await refresh();
 });
 $('close-session').onclick = safe(async () => {

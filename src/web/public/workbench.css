@@ -301,6 +301,10 @@
   color: var(--caution);
   background: var(--hover);
 }
+.work-tools .work-history-fold {
+  color: var(--accent);
+  font-size: 12px;
+}
 .work-filter {
   margin-left: auto;
   padding: 4px 3px;
@@ -388,7 +392,7 @@
   border: 2px solid var(--accent);
   border-right-color: transparent;
 }
-.work-item[data-kind='done']:before {
+.work-item[data-kind='done']:first-child:before {
   content: '✓';
   color: #348763;
   top: 8px;
@@ -408,6 +412,36 @@
 }
 .work-nav-row.selected strong {
   font-weight: 620;
+}
+.history-row .work-item-top {
+  align-items: baseline;
+}
+.history-row .work-item-top strong {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.history-row:not(.nested) strong {
+  font-weight: 620;
+}
+.history-row.nested::after {
+  content: '';
+  position: absolute;
+  left: calc(var(--level) * 15px - 5px);
+  width: 8px;
+  border-top: 1px solid var(--stroke);
+  pointer-events: none;
+}
+.work-history-meta {
+  display: block;
+  font-size: 12px;
+  color: var(--muted);
+  margin-top: 2px;
+}
+.work-item[data-path-only] .work-time {
+  color: var(--accent);
 }
 .work-time,
 .work-parent {
@@ -530,6 +564,18 @@
   font-size: 12px;
   padding: 3px 7px;
   border-radius: 4px;
+}
+.work-status[data-state='attention'] {
+  color: var(--caution);
+  background: color-mix(in srgb, currentColor 10%, transparent);
+}
+.work-status[data-state='completed'] {
+  color: #237552;
+  background: #e3f5eb;
+}
+.work-status:is([data-state='archived'], [data-state='paused'], [data-state='ready']) {
+  background: var(--rail);
+  color: var(--muted);
 }
 .work-status::before {
   content: '●';
@@ -757,6 +803,45 @@
 }
 .workbench #send {
   margin-left: auto;
+}
+.work-management {
+  position: relative;
+}
+.work-management > summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--muted);
+}
+.work-management > div {
+  position: absolute;
+  z-index: 15;
+  inset-inline-end: 0;
+  top: calc(100% + 6px);
+  min-width: 158px;
+  display: grid;
+  gap: 3px;
+  border: 1px solid var(--line);
+  padding: 6px;
+  background: var(--panel, Canvas);
+  border-radius: 10px;
+  box-shadow: 0 6px 25px #0002;
+}
+.work-management > div button {
+  padding: 8px;
+  text-align: start;
+  color: var(--text, CanvasText);
+}
+.work-management > div button:hover {
+  background: var(--rail);
+}
+.work-management > div small {
+  font-size: 11px;
+  color: var(--muted);
+  padding: 4px 8px;
+}
+.work-actions #open-session,
+.work-actions #attach {
+  color: var(--accent);
 }
 .workbench #recent-tasks {
   display: grid;
@@ -1292,4 +1377,16 @@
   max-height: min(48dvh, 520px);
   flex: 0 0 auto;
   scrollbar-gutter: stable;
+}
+
+.work-reason {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.work-status {
+  white-space: normal;
+  overflow-wrap: anywhere;
 }

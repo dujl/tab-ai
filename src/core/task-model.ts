@@ -172,6 +172,7 @@ export interface TaskBoard {
 }
 // Read-only queue information for cards and the Dashboard, never persisted on a task.
 export interface TaskView extends TaskRecord {
+  presentation?: import('./task-status.js').TaskPresentation;
   heldJobs: number;
 }
 export const childTaskSchema = z

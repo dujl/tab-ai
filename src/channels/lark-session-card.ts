@@ -6,7 +6,9 @@ import {
   projectLink,
   toCard2,
 } from './lark-menu-layout.js';
-import { taskStateNames } from '../core/task-model.js';
+import { statusText } from '../core/task-status.js';
+import type { TaskView } from '../core/task-model.js';
+import { taskStatusName, needsUserAcceptance } from '../core/task-model.js';
 import { sessionName } from '../core/session-title.js';
 import { agentNames } from '../core/types.js';
 import { z } from 'zod';
@@ -14,6 +16,11 @@ import { type SessionCardClick, type SessionCardView } from '../core/types.js';
 const plain = (content: string) => ({ tag: 'plain_text', content });
 export function larkSessionCard(view: SessionCardView) {
   const { session, card } = view;
+  const cancelled = view.taskBoard?.current.state === 'cancelled';
+  const completed = view.taskBoard
+    ? view.taskBoard.current.state === 'completed'
+    : session.topicCompleted;
+  const pendingReview = view.taskBoard && needsUserAcceptance(view.taskBoard.current);
   const place = session.route.thread ? '话题' : '主对话';
   const button = (label: string, action: SessionCardClick['action'], type = 'default') => ({
     tag: 'button',
@@ -26,25 +33,34 @@ export function larkSessionCard(view: SessionCardView) {
     button('最近对话', 'history'),
     button(card.view === 'settings' ? '刷新模型列表' : '模型 / 思考', 'settings'),
   ];
-  if (session.status !== 'detached') {
+  if (session.status !== 'detached' && !cancelled) {
     if (session.status === 'closed' || !view.current)
-      actions.push(button('打开 / 恢复', 'open', 'primary'));
-    if (session.status !== 'closed') actions.push(button('关闭会话', 'close', 'danger'));
+      actions.push(
+        button(
+          view.taskBoard && session.status === 'closed' ? '取消归档' : '打开 / 恢复',
+          'open',
+          'primary',
+        ),
+      );
+    if (session.status !== 'closed' && (view.taskBoard || !completed))
+      actions.push(button(view.taskBoard ? '归档任务' : '关闭会话', 'close', 'danger'));
   }
   const taskElements: object[] = [];
   if (view.taskBoard) {
     const board = view.taskBoard;
+    const display = (t: TaskView) =>
+      t.presentation ? statusText(t.presentation) : taskStatusName(t);
     taskElements.push({
       tag: 'div',
       text: plain(
-        `tab-ai 任务树 · ${board.current.parentId ? '子任务' : '主任务'}\n${taskStateNames[board.current.state]} · ${board.tasks.filter((t) => t.state === 'completed').length}/${board.tasks.length} 已完成\n任务 ID：${board.current.id}`,
+        `tab-ai 任务树 · ${board.current.parentId ? '子任务' : '主任务'}\n${display(board.current)} · ${board.tasks.filter((t) => t.state === 'completed' && !needsUserAcceptance(t)).length}/${board.tasks.length} 已完成\n任务 ID：${board.current.id}`,
       ),
     });
     for (const task of board.tasks) {
       taskElements.push({
         tag: 'div',
         text: plain(
-          `${task.parentId ? '↳ ' : ''}${task.title} · ${task.waitingForUser ? '等待用户回答' : taskStateNames[task.state]}\n${task.id.slice(0, 8)}${task.error ? '\n' + task.error.slice(0, 200) : ''}${task.heldJobs ? `\n${task.heldJobs} 项暂存工作；新消息可继续，核对后用 /tab task-resume ${task.id.slice(0, 8)} 恢复暂存工作。` : ''}`,
+          `${task.parentId ? '↳ ' : ''}${task.title} · ${display(task)}\n${task.id.slice(0, 8)}${task.error ? '\n' + task.error.slice(0, 200) : ''}${task.heldJobs ? `\n${task.heldJobs} 项暂存工作；新消息可继续，核对后用 /tab task-resume ${task.id.slice(0, 8)} 恢复暂存工作。` : ''}`,
         ),
       });
       if (task.link && /^https:\/\/applink\.(feishu\.cn|larksuite\.com)\//.test(task.link))
@@ -69,7 +85,11 @@ export function larkSessionCard(view: SessionCardView) {
       tag: 'note',
       elements: [
         plain(
-          '在此话题输入即交给当前任务。/tab tasks 查看任务树；/tab task-to <任务短ID> 内容 定向补充；/tab task-pause、task-resume、task-cancel 管理任务。',
+          cancelled
+            ? '任务已取消，仅可查看历史。新工作请创建新任务。'
+            : session.status === 'closed'
+              ? '从历史取消归档后可重新打开会话，原有记录保留。'
+              : '在此话题输入即交给当前任务。/tab tasks 查看任务树；/tab task-to <任务短ID> 内容 定向补充；/tab task-pause、task-resume、task-cancel 管理任务。',
         ),
       ],
     });
@@ -268,18 +288,25 @@ export function larkSessionCard(view: SessionCardView) {
         ),
       });
   }
+  const information = view.information ?? sessionInformation(session);
   return {
     schema: '2.0',
     config: { width_mode: 'default', update_multi: true, enable_forward: false },
     header: {
-      title: plain(`本会话设置 · ${sessionName(session)}`),
-      template: session.status === 'closed' ? 'grey' : 'blue',
+      title: plain(`${view.taskBoard ? '任务设置' : '本会话设置'} · ${sessionName(session)}`),
+      template: cancelled || session.status === 'closed' ? 'grey' : 'blue',
     },
     body: {
       elements: [
-        ...informationElements(view.information ?? sessionInformation(session)),
+        ...informationElements(
+          view.taskBoard?.current.presentation
+            ? { ...information, status: statusText(view.taskBoard.current.presentation) }
+            : completed && session.status === 'idle'
+              ? { ...information, status: pendingReview ? '待用户验收' : '已完成' }
+              : information,
+        ),
         { tag: 'hr' },
-        heading('会话管理'),
+        heading(view.taskBoard ? '任务管理' : '会话管理'),
         ...toCard2([
           ...taskElements,
           ...(card.view === 'settings'
@@ -298,7 +325,13 @@ export function larkSessionCard(view: SessionCardView) {
             tag: 'note',
             elements: [
               plain(
-                `${footer}\n仅会话发起人可操作。关闭保留历史，恢复后等待新消息；设置修改从下一轮生效。`,
+                cancelled
+                  ? footer
+                  : pendingReview
+                    ? `${footer}\n确认交付后发送 /tab task-accept ${view.taskBoard!.current.id} ${view.taskBoard!.current.revision} 归入历史。需要返工时直接发送新要求。`
+                    : completed && session.status === 'idle'
+                      ? `${footer}\n追问或追加工作会重新打开任务。原报告保留，新交付需要重新验收。`
+                      : `${footer}\n仅会话发起人可操作。关闭保留历史，恢复后等待新消息；设置修改从下一轮生效。`,
               ),
             ],
           },
@@ -393,7 +426,9 @@ export function larkSessionAction(
                       : action.value.action === 'settings'
                         ? '正在读取模型选项'
                         : action.value.action === 'close'
-                          ? '会话已关闭，历史已保留'
+                          ? view.taskBoard
+                            ? '任务已归档，会话已关闭'
+                            : '会话已关闭，历史已保留'
                           : action.value.action === 'open'
                             ? `会话已打开，可在${view.session.route.thread ? '原话题' : '主对话'}继续发送消息`
                             : view.card.view === 'history'

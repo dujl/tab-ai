@@ -530,6 +530,7 @@ export function createDashboard(manager: Manager, token: string, setup?: SetupSe
           sessionReportStates: manager.store.reports.statuses(),
           unifiedTaskModel: manager.store.taskModelUnified(),
           taskFollowUps: true,
+          taskPresentation: true,
           followUpReopensTask: true,
           rootTaskAcceptance: true,
           retryAcceptance: true,

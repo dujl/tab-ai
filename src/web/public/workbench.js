@@ -314,7 +314,24 @@ export function createWorkbench({
     'work-toggle',
   );
   const add = button('＋ 子任务', () => $('create-child-session').click());
-  actions.append(add, toggle);
+  const more = el('details', 'work-management'),
+    menu = el('div', '');
+  more.append(el('summary', '', '更多'), menu);
+  menu.append(
+    $('pause-task'),
+    $('close-session'),
+    el('small', '', '归档会停止当前轮并关闭会话。对话和成果保留在历史中。'),
+  );
+  actions.append($('open-session'), $('attach'), add, toggle, more);
+  document.addEventListener('pointerdown', (event) => {
+    if (!more.contains(event.target)) more.open = false;
+  });
+  more.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') more.open = false;
+  });
+  menu.addEventListener('click', () => {
+    more.open = false;
+  });
   document.querySelector('.task-context-bar').append(actions);
   info.ontoggle = () => toggle.setAttribute('aria-expanded', String(info.open));
   $('session-settings').hidden = true;
@@ -341,7 +358,7 @@ export function createWorkbench({
       e.preventDefault();
       historySearch.whenReady(() => {
         if (document.activeElement !== search) return;
-        const first = $('sessions').querySelector('[data-node-key]');
+        const first = $('sessions').querySelector('[data-node-key]:not([data-path-only])');
         if (e.key === 'Enter') first?.click();
         else first?.focus();
       });
@@ -363,7 +380,7 @@ export function createWorkbench({
       openTaskForm();
     } else if (e.target === $('prompt') && e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
-      if (!$('send').disabled) $('composer').requestSubmit();
+      if (!$('send').disabled) $('composer').requestSubmit($('send'));
     }
   });
   const navigation = createWorkNavigation({
@@ -461,7 +478,9 @@ export function createWorkbench({
       lastView = view;
       return;
     }
+    more.hidden = !n.session || ($('pause-task').hidden && $('close-session').hidden);
     if (n.key !== selected || lastView !== view) {
+      more.open = false;
       info.open = false;
       selected = n.key;
       save('last', n.key);
@@ -474,22 +493,23 @@ export function createWorkbench({
       n.key,
       tab,
       n.record,
+      n.displayState,
+      n.pendingReview,
       taskPath(tree, n.key).map((p) => p.title),
       s?.settings,
       s?.status,
       s?.imEntry,
       n.task?.link,
-      n.children.map((c) => [c.key, c.record, c.agent]),
+      n.children.map((c) => [c.key, c.record, c.agent, c.displayState]),
       state.interactions,
       state.channels,
       state.agentStageStates?.[s?.id],
     ]);
     if (signature === lastSummary) return;
     lastSummary = signature;
-    status.textContent =
-      s?.status === 'closed'
-        ? '会话已关闭'
-        : taskAcceptanceText(n.record) || (s?.status === 'running' ? '执行中' : nodeState(n));
+    status.dataset.state = n.displayState;
+    status.title = taskStatusDetail(n);
+    status.textContent = nodeState(n);
     trail.replaceChildren();
     const ancestors = taskPath(tree, n.key).slice(0, -1);
     for (const p of ancestors) {
@@ -513,6 +533,20 @@ export function createWorkbench({
       },
     );
     heading.append(folder, el('span', '', '来源'), origin);
+    const action = n.record.presentation?.action;
+    if (action === 'held')
+      heading.prepend(
+        button('核对暂存工作', () => selectSession(s.id, n.task.id, { tab: 'results' })),
+      );
+    if (action === 'dependency' && n.parentKey) {
+      const parent = tree.nodes.get(n.parentKey);
+      if (parent?.session)
+        heading.prepend(
+          button('到父任务调整计划', () =>
+            selectSession(parent.session.id, parent.task.id, { tab: 'conversation' }),
+          ),
+        );
+    }
     const stage = state.agentStageStates?.[s?.id]?.find((t) => t.id === s?.currentStageId);
     if (stage?.ordinal > 1) heading.append(el('span', '', '第 ' + stage.ordinal + ' 阶段'));
     const total = n.children.length;
@@ -550,18 +584,10 @@ export function createWorkbench({
             'work-more',
           ),
         );
-      const requests = new Map(inbox.attention.map((e) => [e.node.key, e.label]));
       for (const child of n.children.slice(0, 3)) {
-        const reason = requests.get(child.key);
-        const label =
-          reason ||
-          (child.session?.status === 'closed'
-            ? '会话已关闭'
-            : child.session?.status === 'running'
-              ? '执行中'
-              : child.task?.deferred
-                ? '待执行'
-                : nodeState(child));
+        const branch = inbox.branches.get(child.key);
+        const reason = branch || child.displayState === 'attention';
+        const label = branch?.label || nodeState(child);
         const row = button('', () => choose(child), 'direct-child');
         row.append(
           el('strong', '', child.title),
@@ -576,6 +602,40 @@ export function createWorkbench({
       el('p', '', n.record.objective || '目标待明确，可在对话中补充。'),
       el('p', '', '工作目录 · ' + (directory || '未指定')),
     );
+    const presentation = n.record.presentation;
+    if (presentation?.state) {
+      const diagnosis = el('details', 'work-diagnostics');
+      diagnosis.append(
+        el('summary', '', '运行详情'),
+        el(
+          'p',
+          '',
+          '目标 ' +
+            n.record.goalState +
+            ' · 会话 ' +
+            n.record.executionState +
+            (n.record.acceptance ? ' · 验收 ' + n.record.acceptance.state : ''),
+        ),
+        el(
+          'p',
+          '',
+          '执行中 ' +
+            presentation.runningJobs +
+            ' · 队列 ' +
+            presentation.queuedJobs +
+            ' · 活跃子任务 ' +
+            presentation.activeChildren +
+            ' · 下级待办 ' +
+            presentation.descendantActions,
+        ),
+      );
+      if (n.record.lastProgressAt)
+        diagnosis.append(
+          el('p', '', '最近进展 ' + new Date(n.record.lastProgressAt).toLocaleString('zh-CN')),
+        );
+      meta.append(diagnosis);
+    }
+    if (status.title) meta.prepend(el('p', '', status.title));
     displayOrigin(n);
     toolbar.hidden = !s;
     document.querySelector('.session-tools').hidden = !s;
@@ -594,6 +654,22 @@ export function createWorkbench({
   return { sidebar, render, create, lastKey: () => read('last') };
 }
 
+// One status per task across navigation, filters, headings and child lists.
+// Native session and acceptance states are retained for diagnostics and controls.
+export const taskStatusLabels = {
+  ready: '待开始',
+  active: '进行中',
+  attention: '待我处理',
+  paused: '已暂停',
+  completed: '已完成',
+  archived: '已归档',
+};
+
+export function taskDisplayLabel(n) {
+  return taskStatusLabels[n.displayState];
+}
+
+// Older servers have no recovery action for interrupted interactive sessions.
 export function executionIssue(n) {
   if (
     isArchived(n) ||
@@ -639,6 +715,77 @@ export function taskDisplayState(n, needsInput) {
   )
     return 'active';
   return 'paused';
+}
+
+export function taskStatusDetail(n) {
+  if (isArchived(n)) return '';
+  const { record, session, task } = n;
+  const p = record.presentation;
+  if (p?.action === 'request' && n.displayState !== 'attention') return '正在核对交互结果';
+  if (!p || p.state === 'pending') {
+    const issue = executionIssue(n);
+    if (issue) return issue;
+  }
+  if (p?.state) return p.detail;
+  if (p?.warning && session?.status === 'running')
+    return p.warning.extended ? '已延长等待，进展未确认' : '进展未确认';
+  if (session?.status === 'waiting')
+    return n.displayState === 'attention' ? '请处理审批或回答问题。' : '正在核对交互结果';
+  if (n.pendingReview) return '本页已暂存验收确认，等待服务更新。';
+  if (awaitingUserReview(task) && (session?.status === 'running' || session?.operation))
+    return '当前操作结束后即可验收交付。';
+  if (session?.status === 'detached') return '正在原生终端中操作，退出后交回即可继续。';
+  if (record.goalState === 'user_review' || awaitingUserReview(task))
+    return '交付已提交，等待你验收。';
+  if (session?.stopped) return '已手动停止，需确认后继续。';
+  if (record.goalState === 'completed' || record.goalState === 'cancelled') return '';
+  if (task?.heldJobs) return '自动工作已暂存，核对后可继续任务。';
+  if (task?.followUpAnswered) return '上次交付后有追问，任务已重新打开，可继续补充要求。';
+  if (session?.pendingInitialTask) return '请确认首条要求并开始任务。';
+  if (record.goalState === 'needs_goal') return '补充目标后即可开始。';
+  if (task?.deferred) return '发送第一条要求后开始。';
+  return (
+    taskAcceptanceText(record) ||
+    {
+      provisioning: '正在创建任务。',
+      queued: '任务已排队，等待执行。',
+      review: '等待父任务验收。',
+      waiting: '本轮已结束，等待后续结果或补充要求。',
+    }[record.goalState] ||
+    ''
+  );
+}
+
+export function completedTaskActions(session, task) {
+  const completed = task ? task.state === 'completed' : session.topicCompleted;
+  return !!completed && !['closed', 'detached'].includes(session.status);
+}
+
+export function composerState(session, task, requests = [], now = Date.now()) {
+  const disabled = (hint) => ({ disabled: true, hint });
+  const enabled = (hint) => ({ disabled: false, hint });
+  if (task?.state === 'cancelled') return disabled('任务已取消，仅可查看历史。');
+  if (session.status === 'closed') return disabled('取消归档后可重新打开会话。');
+  if (session.status === 'detached') return disabled('终端接管中，请先交回会话。');
+  if (task?.state === 'paused') return disabled('任务已暂停，请先继续任务。');
+  if (session.pendingInitialTask !== undefined) return disabled('请先确认并开始首条要求。');
+  if (
+    requests.some(
+      (r) => r.sessionId === session.id && (!Number.isFinite(r.expiresAt) || r.expiresAt > now),
+    )
+  )
+    return disabled('请在卡片上审批或回答问题，草稿会保留。');
+  if (session.status === 'waiting') return disabled('正在核对交互结果，草稿会保留。');
+  if (session.operation) return disabled('正在整理上下文，完成后可发送。');
+  const busy = session.status === 'running';
+  if (busy && (!task || task.executionMode === 'interactive'))
+    return disabled('当前轮结束后可发送，草稿会保留。');
+  if (task?.state === 'blocked') return enabled('发送仅补充故障说明，恢复执行请使用上方操作。');
+  if (awaitingUserReview(task)) return enabled('发送将退出当前版本验收，保留报告并继续原任务。');
+  if (task?.state === 'review') return enabled('发送会撤回本次子任务交付，继续原任务。');
+  if (completedTaskActions(session, task))
+    return enabled('发送将重新打开原任务，保留原报告，新交付需重新验收。');
+  return enabled(busy ? '正在执行，发送后会排队。' : '');
 }
 
 export function taskAcceptanceText(task) {

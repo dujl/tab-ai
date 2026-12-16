@@ -99,6 +99,7 @@ API 与 Dashboard 使用同一服务，默认 `http://127.0.0.1:4317`。请求�
 
 - `sessions` 保存执行与原生上下文；`tasks` 保存目标与调度状态。
 - `taskNodes` 以稳定 key/parentKey 表达任务层级。独立任务的 sourceSessionId 只记录聊天来源。lastUserAt 取用户发言时间，lastProgressAt 取最近一次任务推进时间，忽略浏览、工具输出与常规同步。
+- `taskNodes[].presentation.state` 为 `ready`、`active`、`attention`、`paused`、`completed` 或 `archived`。用 `label` 展示单一状态，用 `detail` 和 `action` 展示原因和操作。等待补充归入 `paused`，取消归入 `archived`。判断是否可继续时仍须检查任务的实际状态和会话状态。历史列表使用 `presentation.history`，归档不改变 `goalState` 对应的验收或取消结果。
 - `channels[].connection` 为 starting/ready/error，表示启动状态，不是持续健康检测；不返回凭证。
 - `sessionCapabilities[id].plans` 决定原生待办入口，不能只看 Agent 名称。
 - `sessionReportStates` 只含报告更新时间索引，正文单独分页读取。
@@ -115,7 +116,7 @@ API 与 Dashboard 使用同一服务，默认 `http://127.0.0.1:4317`。请求�
 | `/transcript`              | GET `?before=&stage=`                     | 实际输入、公开回复与工具事件，120 条分页；可按本 Session 的执行阶段 UUID 筛选 |
 | `/messages`                | POST `{text}`                             | 本节点工作输入；编排节点排队                                                  |
 | `/begin`                   | POST                                      | 开始已保存的初始化任务                                                        |
-| `/stop`、`/close`、`/open` | POST                                      | 停止本轮、关闭、打开                                                          |
+| `/stop`、`/close`、`/open` | POST                                      | 停止本轮、归档任务并关闭会话、取消归档并打开会话                              |
 | `/settings`                | GET / POST `{settings,revision}`          | 原生模型能力与本会话设置，乐观版本校验                                        |
 | `/replace-workspace`       | POST `{workspace}`                        | 当前绑定的空闲节点原地改目录，返回 201 Session；已有历史要求适配器支持        |
 | `/reset`                   | GET / POST `{revision}`                   | 查询能否重置或确认重置；任务节点保持身份，交互节点接续关系并归档原记录        |
@@ -132,11 +133,23 @@ API 与 Dashboard 使用同一服务，默认 `http://127.0.0.1:4317`。请求�
 
 ## 审批与提问
 
-`POST /api/sessions/:id/answer` 接受 `{id,answer}`。审批答案为 `{allow:boolean,scope?:"once"|"session"|"auto"|"class",cancel?:boolean}`，只允许请求实际提供的决定；问题答案为 `{answers:{问题ID:[答案]}}`。MCP 表单可附 action 为 accept/decline/cancel，拒绝或取消时答案为空，按原 schema 还原类型。无效答案不结算原请求。
+`POST /api/sessions/:id/answer` 接受 `{id,answer}`。审批答案为 `{allow:boolean,scope?:"once"|"session"|"class",offerId?:string,cancel?:boolean}`，只允许请求实际提供的决定；问题答案为 `{answers:{问题ID:[答案]}}`。MCP 表单可附 action 为 accept/decline/cancel，拒绝或取消时答案为空，按原 schema 还原类型。无效答案不结算原请求。
 
-`GET /api/sessions/:id/approval-policy` 返回 `frameworkMode/frameworkModes`、`nativeSource`（inherit/session）、`nativeModes/nativeOptionsLoaded`、最近 `nativeState`、覆盖说明及 `mode/defaulted/revision/canRevoke`。普通读取不探测 Agent；显式加 `?refresh=1` 才读取支持的原生策略，不发起用户任务。POST `{mode,frameworkMode?,revision,revoke?}` 保存，`frameworkMode` 为 risk-based/manual/native；原生沿用使用 mode=native，不需要第二次选择。原生细分选项需先发现并核验。原生审批细项不修改共享配置或沙箱，状态版本不匹配拒绝。结构化执行策略使用同一地址 POST `{executionPolicy:{version:1,preset,boundary},revision}`，与旧字段互斥；GET 还返回 executionPolicy、executionPlan、executionCapabilities、executionPresets、executionLabel。执行范围只在明确设置时传给原生，保存后下一轮核验，详见[会话执行策略](execution-policy.md)。运行中可关闭分级自动，其他修改需空闲。`scope:auto` 仅开启后续逐条分级，`scope:class` 仅授权已核验的受限类别，两者向原生只回传单次允许。详见[审批策略](session-approvals.md)、[MCP 交互](mcp-elicitation.md)。
+`GET /api/sessions/:id/approval-policy` 返回 `frameworkMode/frameworkModes`、`nativeSource`（inherit/session）、`nativeModes/nativeOptionsLoaded`、最近的 `nativeState`、覆盖说明及 `mode/defaulted/revision/canRevoke`。执行策略字段包括 `executionPolicy`、`executionPlan`、`executionCapabilities`、`executionPresets` 和 `executionLabel`。普通读取不探测 Agent。加 `?refresh=1` 可核验当前版本支持的策略，不启动用户任务。
 
-`GET /api/sessions/:id/approval-audit` 返回 `{items}`，最多 100 条最近请求，含请求身份、最新风险/规则、决定来源及原生回执状态；不返回原始证据载荷。不重放操作。认证与会话范围沿用其他 Dashboard 管理接口。
+向同一地址 POST 时，使用最新的 `revision`，以下三种请求只能选一种。
+
+| 用途                       | 请求体                                                   | 生效范围                                                                                                                                                       |
+| -------------------------- | -------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 设置执行策略               | `{executionPolicy:{version:1,preset,boundary},revision}` | 显式选择执行范围时才传给原生。运行中保存会排队，下一轮启动时核验                                                                                               |
+| 首次审批时设置后续轮次     | `{futureTurns:{requestId,preset},revision}`              | 仅限带 `futureTurnChoice` 的待审批请求。先读取原生能力，从支持的 `risk`、`ask`、`quiet` 中选择。服务端固定沙箱类型，只设置本会话后续轮次，当前请求仍需单独答复 |
+| 调整原有审批设置或撤销授权 | `{mode,frameworkMode?,revision,revoke?}`                 | `frameworkMode` 可选 risk-based、manual 或 native。使用 `mode=native` 沿用原生配置。指定其他原生选项前需核验能力。此操作不修改共享配置或沙箱                   |
+
+工具答复的旧选项 `scope:auto` 已停用。使用 `scope:class` 时必须将当前请求的 `approvalOffer.id` 作为 `offerId` 提交，框架只向原生回传单次允许。详见[会话执行策略](execution-policy.md)、[审批策略](session-approvals.md)和 [MCP 交互](mcp-elicitation.md)。
+
+`GET /api/sessions/:id/approval-grants` 返回 `{items,automation,revision,releasePending}`。使用最新 `{revision,epoch:automation.epoch}` 向同一会话的 `/approval-grants/:grantId/revoke`、`/approval-automation/pause` 或 `/approval-automation/resume` 发 POST。返回最新审批策略。版本过期、跨会话或过期授权会被拒绝。批量清除仍使用审批策略接口的 `revoke:true`，不会修改排队设置。
+
+`GET /api/sessions/:id/approval-audit` 返回 `{items,metrics}`。指标针对整个会话，口径见[审批设计](risk-based-approvals-design.md)。列表最多返回 100 条最近请求，含请求身份、最新风险/规则、决定来源及原生回执状态；不返回原始证据载荷。不重放操作。认证与会话范围沿用其他 Dashboard 管理接口。
 
 ## 记录、待办与交付
 

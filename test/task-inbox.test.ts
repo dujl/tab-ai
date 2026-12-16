@@ -109,3 +109,130 @@ test('catalog exposes latest real user event rather than system updates without 
     await f.cleanup();
   }
 });
+
+test('every ancestor sees simultaneous branch approvals without duplicating inbox tasks, leaking siblings or keeping stale requests', () => {
+  const tasks = [
+    ['root'],
+    ['parent', 'root'],
+    ['parallel', 'parent'],
+    ['other', 'parent'],
+    ['sibling', 'root'],
+    ['foreign'],
+    ['closed', 'parent'],
+    ['detached', 'parent'],
+  ].map(([id, parentId]) => ({
+    id,
+    parentId,
+    rootId: id === 'foreign' ? 'foreign' : 'root',
+    title: id,
+    sessionId: id,
+    state: 'running',
+    route: s('stub').route,
+  }));
+  const tree = buildSessionTree({
+    tasks,
+    sessions: tasks.map(({ id }) =>
+      s(id!, { status: id === 'closed' || id === 'detached' ? id : 'idle' }),
+    ),
+  });
+  const approval = (id: string, sessionId: string, expiresAt = 200) => ({
+    id,
+    sessionId,
+    kind: 'approval',
+    createdAt: 1,
+    expiresAt,
+  });
+  const parent = approval('p', 'parent', 150),
+    parallel = approval('g', 'parallel'),
+    other = { ...approval('q', 'other'), kind: 'question' };
+  const inbox = taskInbox(
+    tree,
+    [
+      parent,
+      parallel,
+      other,
+      approval('s', 'sibling'),
+      approval('f', 'foreign'),
+      approval('c', 'closed'),
+      approval('d', 'detached'),
+      approval('expired', 'parallel', 99),
+    ],
+    100,
+  );
+  const branch = (id: string) => inbox.branches.get('task:' + id);
+  assert.equal(inbox.attention.length, 5);
+  assert.equal(branch('root').label, '待审批 3 · 待回答 1');
+  assert.equal(branch('parent').label, '待审批 2 · 待回答 1');
+  assert.equal(branch('parallel').label, '待审批 1');
+  assert.equal(branch('sibling').label, '待审批 1');
+  assert.deepEqual(
+    branch('parent')
+      .requests.map((r: any) => r.id)
+      .sort(),
+    ['g', 'p', 'q'],
+  );
+  assert.equal(branch('parent').sources[0].node.key, 'task:parent');
+  assert.equal(
+    branch('root').sources.find((v: any) => v.node.key === 'task:parallel').requests[0],
+    parallel,
+  );
+  assert.equal(branch('root').requests.includes(parallel), true);
+  assert.deepEqual(taskInbox(tree, [parent, parallel], 160).branches.get('task:root').requests, [
+    parallel,
+  ]);
+  assert.equal(taskInbox(tree, [], 160).branches.size, 0);
+});
+
+test('legacy pending records distinguish unexpected errors from manual stops and idle conversations', async () => {
+  const { taskDisplayState, taskStatusDetail } = await import('../src/web/public/workbench.js');
+  const tree = buildSessionTree({
+    sessions: [
+      s('failed', { status: 'error' }),
+      s('stopped', { status: 'interrupted', stopped: true }),
+      s('idle'),
+    ],
+    tasks: [],
+  });
+  for (const n of tree.nodes.values())
+    n.record = { goalState: 'waiting', presentation: { state: 'pending' } };
+  const inbox = taskInbox(tree);
+  assert.equal(inbox.attention.length, 1);
+  const failed = inbox.attention[0].node;
+  assert.equal(failed.session.id, 'failed');
+  assert.equal(taskDisplayState(failed), 'attention');
+  assert.match(taskStatusDetail(failed), /出错/);
+  assert.equal(taskDisplayState(tree.nodes.get('session:stopped')), 'paused');
+  assert.equal(taskDisplayState(tree.nodes.get('session:idle')), 'paused');
+});
+
+test('a legacy inactivity warning appears once and leaves the inbox when extended', async () => {
+  const { taskDisplayState, taskStatusDetail } = await import('../src/web/public/workbench.js');
+  const { statusText } = await import('../src/core/task-status.js');
+  const tree = buildSessionTree({ sessions: [s('silent', { status: 'running' })], tasks: [] });
+  const node = tree.nodes.get('session:silent');
+  const warning = {
+    id: 'w',
+    extended: false,
+    evidence: '无输出',
+    lastActivityAt: 1,
+    deadlineAt: 10,
+  };
+  node.record = { goalState: 'running', presentation: { warning } };
+  assert.equal(taskDisplayState(node), 'attention');
+  assert.equal(taskStatusDetail(node), '进展未确认');
+  assert.equal(statusText({ warning }), '待我处理 · 进展未确认');
+  assert.deepEqual(
+    taskInbox(tree).attention.map((item: any) => item.label),
+    ['进展未确认'],
+  );
+  assert.equal(
+    taskInbox(tree, [{ id: 'a', sessionId: 'silent', kind: 'approval', expiresAt: 200 }], 100)
+      .attention.length,
+    1,
+  );
+  warning.extended = true;
+  assert.equal(taskInbox(tree).attention.length, 0);
+  assert.equal(taskDisplayState(node), 'active');
+  assert.match(taskStatusDetail(node), /已延长/);
+  assert.match(statusText({ warning }), /^进行中/);
+});
