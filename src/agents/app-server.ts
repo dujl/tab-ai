@@ -295,6 +295,7 @@ export class AppServerAdapter implements AgentAdapter {
         session.workspace,
         agentEnvironment(this.secretKeys),
       );
+    hooks.observeProcess?.(() => rpc.processAlive);
     let nativePolicy = prior?.nativePolicy;
     let keep = !!prior,
       completed = false;

@@ -47,7 +47,7 @@ import {
 import { agentPlanSchema, agentPlansText, priorAgentPlan } from './agent-plans.js';
 import { setMaxListeners } from 'node:events';
 import { deliveryDeadline } from './delivery-deadline.js';
-import { TurnDeadline, TurnTimeoutError } from './turn-deadline.js';
+import { TurnDeadline, TurnTimeoutError, timeSpan } from './turn-deadline.js';
 import type { ChannelState } from '../channels/lifecycle.js';
 import { ManagementDeliveryError } from '../channels/lark-management-delivery.js';
 import {
@@ -234,6 +234,8 @@ export class Manager {
       promise: Promise<void>;
       kind?: 'compact';
       interruptRequested?: boolean;
+      nextJobId?: string;
+      deadline?: TurnDeadline;
     }
   >();
   private pending = new Map<string, Pending>();
@@ -712,13 +714,18 @@ export class Manager {
     );
   }
   taskCatalog() {
-    return taskCatalog(
+    const entries = taskCatalog(
       this.store.list(),
       this.store.taskRecords(),
       (id) => this.store.task(id, 'first'),
       (id) => this.store.latestEvent(id, 'user')?.at,
       (id) => this.store.lastProgressAt(id),
     );
+    for (const entry of entries) {
+      const warning = entry.sessionId && this.active.get(entry.sessionId)?.deadline?.alert;
+      if (warning) entry.presentation = { warning };
+    }
+    return entries;
   }
   renameDashboardTask(key: string, title: string, expectedTitle: string) {
     const node = this.taskCatalog().find((n) => n.key === key);
@@ -2795,13 +2802,31 @@ export class Manager {
           if (this.store.get(session.id)?.pendingExecutionPolicy)
             await this.applyPendingExecutionPolicy(session.id, ownsTurn);
         } finally {
+          const active = this.active.get(session.id);
+          const nextJobId = active?.nextJobId;
+          const last = this.store.get(session.id);
+          const handoff =
+            nextJobId &&
+            !this.closing &&
+            !active?.interruptRequested &&
+            last &&
+            !last.stopped &&
+            (last.status === 'interrupted' || last.status === 'idle') &&
+            this.tasks.forSession(session.id)?.state === 'running' &&
+            this.store
+              .taskJobs('pending')
+              .some((j) => j.id === nextJobId && j.priority && j.taskId === last.taskId);
+          if (handoff && last) {
+            last.status = 'idle';
+            this.save(last);
+          }
           this.active.delete(session.id);
           void this.resumeInbox();
           this.controls.refresh(session.id);
           if (this.store.get(session.id)?.status !== 'idle') outcome = 'failed';
           const taskError = this.taskErrors.get(session.id);
           this.taskErrors.delete(session.id);
-          this.tasks.turnFinished(session.id, outcome, taskError);
+          this.tasks.turnFinished(session.id, outcome, taskError, handoff ? nextJobId : undefined);
           this.topics.turnFinished(message.topicUpdateId, outcome === 'completed');
         }
       }
@@ -2874,11 +2899,35 @@ export class Manager {
             limitMs: error.limitMs,
             elapsedMs: error.elapsedMs,
             lastActivityAt: error.lastActivityAt,
+            evidence: error.evidence,
           }),
         );
         controller.abort(error);
       },
+      {
+        unconfirmedMs: this.config.turnUnconfirmedTimeoutMs,
+        warn: (warning) => {
+          if (!isCurrentStage()) return;
+          this.store.event(
+            session.id,
+            'turn_warning',
+            JSON.stringify({ runId: run.runId, ...warning }),
+          );
+          this.controls.refresh(session.id);
+          const seconds = Math.max(1, Math.floor((Date.now() - warning.lastActivityAt) / 1000));
+          const limit = timeSpan(warning.deadlineAt - warning.lastActivityAt);
+          void this.send(
+            message,
+            `进展未确认。已 ${seconds} 秒未收到新进展，最后记录为${warning.evidence}。连续等待 ${limit} 后会中断本轮。` +
+              (warning.extendUntil ? '可在工作台延长等待，或' : '可') +
+              '发送 /tab stop 停止。远端命令可能仍在执行。',
+            session.id,
+          );
+        },
+      },
     );
+    const activeTurn = this.active.get(session.id);
+    if (activeTurn) activeTurn.deadline = deadline;
     const isCurrentStage = () =>
       !controller.signal.aborted &&
       this.active.get(session.id)?.controller === controller &&
@@ -3103,7 +3152,7 @@ export class Manager {
         receipt,
       ) => {
         if (!isCurrentStage() || accepted) return;
-        deadline.activity();
+        deadline.activity('Agent 已接收请求');
         accepted = true;
         receipt = { ...receipt, nativeId: receipt.nativeId ?? session.nativeId };
         const event = this.store.event(
@@ -3123,7 +3172,7 @@ export class Manager {
         if (!isCurrentStage()) throw Error('报告读取不属于当前有效执行轮');
         const report = this.reports.readForTask(session.id, reportId);
         if (report.state !== 'ready' || !report.body) throw Error('报告尚未就绪，未返回全文');
-        deadline.activity();
+        deadline.activity('Agent 已读取报告');
         const event = this.store.event(
           session.id,
           'task_report_read',
@@ -3163,6 +3212,9 @@ export class Manager {
             }
           : {}),
         hooks: {
+          observeProcess: (alive) => {
+            if (isCurrentStage()) deadline.processAlive = alive;
+          },
           executionConfig: (value) => {
             if (!isCurrentStage()) return;
             session.executionConfig = value;
@@ -3240,7 +3292,7 @@ export class Manager {
           },
           nativeId: (id) => {
             if (!isCurrentStage()) return;
-            deadline.activity();
+            deadline.native(id);
             this.store.atomic(() => {
               session.nativeId = id;
               this.save(session);
@@ -3271,13 +3323,13 @@ export class Manager {
           },
           usage: (value) => {
             if (isCurrentStage()) {
-              deadline.activity();
+              deadline.usage(value);
               this.recordUsage(session, value, run.runId);
             }
           },
           tool: (event) => {
             if (!isCurrentStage()) return;
-            deadline.activity();
+            deadline.tool(event);
             event = sanitizeToolActivity(event, Infinity);
             this.store.event(
               session.id,
@@ -3303,7 +3355,7 @@ export class Manager {
             capabilities({ plans: true });
             const signature = JSON.stringify(parsed.data);
             if (signature === planSignature) return;
-            deadline.activity();
+            deadline.activity('执行计划更新');
             planSignature = signature;
             this.store.event(
               session.id,
@@ -4411,6 +4463,46 @@ export class Manager {
     });
   }
 
+  handleTurnWarning(sessionId: string, warningId: string, action: 'extend' | 'stop') {
+    const deadline = this.active.get(sessionId)?.deadline;
+    const warning = deadline?.alert;
+    if (
+      !deadline ||
+      !warning ||
+      warning.id !== warningId ||
+      Date.now() >= warning.deadlineAt ||
+      this.store.get(sessionId)?.status !== 'running' ||
+      this.interactions().some((i) => i.sessionId === sessionId)
+    )
+      throw Error('执行进展或轮次已变化，请刷新后核对。');
+    if (action === 'stop') return this.stop(sessionId);
+    if (!deadline.extend(warningId)) throw Error('当前等待无法再延长，请刷新后核对。');
+    this.store.event(
+      sessionId,
+      'turn_extended',
+      JSON.stringify({ warningId, deadlineAt: warning.extendUntil }),
+    );
+    this.controls.refresh(sessionId);
+  }
+
+  interruptAndContinue(sessionId: string, runningId: string, jobId: string) {
+    const current = this.active.get(sessionId);
+    if (
+      this.closing ||
+      !current ||
+      current.kind ||
+      current.controller.signal.aborted ||
+      current.interruptRequested ||
+      current.nextJobId ||
+      this.relay.locked(sessionId)
+    )
+      throw Error('当前轮已结束或正在切换，请刷新队列。');
+    this.tasks.selectNext(sessionId, runningId, jobId);
+    current.nextJobId = jobId;
+    current.controller.abort(
+      new Error('用户已中断当前轮，准备执行队列中的指定消息。已发生的操作不会回滚。'),
+    );
+  }
   private interruptRun(sessionId: string, reason: Error): void {
     const active = this.active.get(sessionId);
     if (!active) return;

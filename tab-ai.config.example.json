@@ -17,6 +17,7 @@
   "maxConcurrentRuns": 4,
   "turnTimeoutMs": 14400000,
   "turnIdleTimeoutMs": 1800000,
+  "turnUnconfirmedTimeoutMs": 300000,
   "interactionTimeoutMs": 600000,
   "channels": [
     {
