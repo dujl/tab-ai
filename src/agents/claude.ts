@@ -382,6 +382,9 @@ export class ClaudeAdapter implements AgentAdapter {
           acceptInput('SDK tool request');
           if (
             taskBridge &&
+            options.mcpServer?.source === 'sdk' &&
+            options.mcpServer.name === TASK_MCP_SERVER &&
+            !options.decisionReason &&
             /^mcp__tab_ai_tasks__(?:task_(list|create|report|review|cancel|progress|report_read|experience)|topic_report)$/.test(
               tool,
             )
@@ -439,7 +442,12 @@ export class ClaudeAdapter implements AgentAdapter {
           // Native rules are reapplied through SDK options on later turns. Any
           // callback that still arrives must be shown again (e.g. enforced ask).
           const presentation = approvalPresentation(
-            { ...input, ...(updates.length ? { sessionPermissionRules: updates } : {}) },
+            {
+              ...input,
+              ...(options.blockedPath ? { blockedPath: options.blockedPath } : {}),
+              ...(options.decisionReason ? { decisionReason: options.decisionReason } : {}),
+              ...(updates.length ? { sessionPermissionRules: updates } : {}),
+            },
             session.workspace,
             false,
             tool === 'Bash',
@@ -448,20 +456,25 @@ export class ClaudeAdapter implements AgentAdapter {
           const answer = await ask(
             {
               kind: 'approval',
-              approvalEvidence: approvalEvidence(
-                'claude',
-                options.toolUseID,
-                tool === 'Bash'
-                  ? 'command'
-                  : tool === 'Read'
-                    ? 'read'
-                    : ['Edit', 'Write', 'MultiEdit'].includes(tool)
-                      ? 'edit'
-                      : 'unknown',
-                input,
-                options.toolUseID,
-                tool,
-              ),
+              approvalEvidence: {
+                ...approvalEvidence(
+                  'claude',
+                  options.toolUseID,
+                  tool === 'Bash'
+                    ? 'command'
+                    : tool === 'Read'
+                      ? 'read'
+                      : ['Edit', 'Write', 'MultiEdit'].includes(tool)
+                        ? 'edit'
+                        : 'unknown',
+                  input,
+                  options.toolUseID,
+                  tool,
+                ),
+                requireHuman: options.blockedPath
+                  ? '原生报告受限路径，需人工确认。'
+                  : '原生权限回调无法排除强制询问，需本人确认。',
+              },
               title: `Claude Code 请求使用 ${tool}`,
               ...presentation,
               approvalOptions: approvalChoices(updates.length > 0, true),

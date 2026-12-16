@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { chmodSync, copyFileSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fixture, incoming, until } from './helpers.js';
-import { autoApprovalChoice, approvalChoices } from '../src/core/approval-decisions.js';
+import { approvalChoices } from '../src/core/approval-decisions.js';
 import { nativeApprovalPolicy, nativeApprovalReviewer } from '../src/core/approval-policy.js';
 import { executionRecords } from '../src/core/execution-records.js';
 import { CardRegistry } from '../src/channels/cards.js';
@@ -28,7 +28,7 @@ const request = (cwd = process.cwd()) => ({
   approvalOptions: approvalChoices(false, true).filter((o) => o.id !== 'deny'),
 });
 
-test('one explicit auto choice handles current, already pending and later requests in the same turn; questions and other sessions still wait', async () => {
+test('a run grant applies only to later requests, never to already pending items, questions or another session', async () => {
   const f = fixture(),
     answers: Answer[] = [];
   f.agent.handler = async (run) => {
@@ -62,24 +62,31 @@ test('one explicit auto choice handles current, already pending and later reques
     const first = f.manager.interactions()[0]!;
     assert.deepEqual(
       first.approvalOptions?.map((o) => o.id),
-      ['allow', 'auto', 'cancel', 'class'],
+      ['allow', 'cancel', 'class'],
     );
-    assert.ok(
-      first.approvalOptions
-        ?.find((o) => o.id === 'auto')
-        ?.description?.includes(first.sessionId.slice(0, 8)),
-    );
+    assert.ok(first.approvalOffer);
     assert.throws(
       () => f.manager.answer('foreign-session', first.id, { allow: true, scope: 'auto' }),
       /不属于/,
     );
-    f.manager.answer(first.sessionId, first.id, { allow: true, scope: 'auto' });
+    assert.throws(
+      () => f.manager.answer(first.sessionId, first.id, { allow: true, scope: 'auto' }),
+      /不支持/,
+    );
+    f.manager.answer(first.sessionId, first.id, {
+      allow: true,
+      scope: 'class',
+      offerId: first.approvalOffer!.id,
+    });
+    assert.equal(f.manager.interactions().length, 1);
+    const second = f.manager.interactions()[0]!;
+    f.manager.answer(second.sessionId, second.id, { allow: true });
     await until(
       () => answers.length === 3 && f.manager.interactions().some((r) => r.kind === 'question'),
       5_000,
     );
     assert.deepEqual(answers, [{ allow: true }, { allow: true }, { allow: true }]);
-    assert.equal(f.store.get(first.sessionId)?.approvalControl?.mode, 'risk-based');
+    assert.equal(f.store.get(first.sessionId)?.approvalControl?.mode, undefined);
     const question = f.manager.interactions().find((r) => r.kind === 'question')!;
     assert.equal(question.approvalOptions, undefined);
     await f.manager.receive(incoming('other', 'alice', 'other-topic'));
@@ -95,8 +102,8 @@ test('one explicit auto choice handles current, already pending and later reques
     );
     const approved = records.items.filter((r: any) => r.status === 'allowed');
     assert.equal(approved.length, 3);
-    assert.equal(approved.filter((r: any) => r.automatic).length, 2);
-    assert.equal(approved.filter((r: any) => r.answer.scope === 'auto').length, 1);
+    assert.equal(approved.filter((r: any) => r.automatic).length, 1);
+    assert.equal(approved.filter((r: any) => r.answer.scope === 'class').length, 1);
     f.manager.answer(other.sessionId, other.id, { allow: true });
     f.manager.answer(question.sessionId, question.id, { answers: { q: ['one'] } });
     await f.manager.idle();
@@ -105,7 +112,7 @@ test('one explicit auto choice handles current, already pending and later reques
   }
 });
 
-test('automatic mode can be revoked while a turn is running, then the next request asks again', async () => {
+test('run grants can be revoked while a turn is running, then the next request asks again', async () => {
   const f = fixture();
   let resume!: () => void;
   f.agent.handler = async (run) => {
@@ -117,17 +124,22 @@ test('automatic mode can be revoked while a turn is running, then the next reque
     await f.manager.receive(incoming('work'));
     await until(() => f.manager.interactions().length === 1);
     const first = f.manager.interactions()[0]!;
-    f.manager.answer(first.sessionId, first.id, { allow: true, scope: 'auto' });
-    await until(() => !!resume);
-    await f.manager.setApprovalPolicy(
-      first.sessionId,
-      'on-request',
-      f.manager.approvalPolicyInfo(first.sessionId).revision,
+    assert.throws(
+      () => f.manager.answer(first.sessionId, first.id, { allow: true, scope: 'auto' }),
+      /不支持/,
     );
+    f.manager.answer(first.sessionId, first.id, {
+      allow: true,
+      scope: 'class',
+      offerId: first.approvalOffer!.id,
+    });
+    await until(() => !!resume);
+    const policy = f.manager.approvalPolicyInfo(first.sessionId);
+    await f.manager.setApprovalPolicy(first.sessionId, 'on-request', policy.revision, true);
     resume();
     await until(() => f.manager.interactions().length === 1);
     const next = f.manager.interactions()[0]!;
-    assert.equal(f.store.get(first.sessionId)?.approvalPolicy, 'on-request');
+    assert.equal(f.store.get(first.sessionId)?.approvalPolicy, undefined);
     f.manager.answer(next.sessionId, next.id, { allow: true });
     await f.manager.idle();
   } finally {
@@ -179,7 +191,7 @@ test('auto scope cannot be forged on an unsupported or expired request; close cl
   }
 });
 
-test('Feishu and WeCom offer explicit auto action; foreign/stale callbacks cannot enable it and Feishu rows stay bounded', () => {
+test('Feishu and WeCom bind a run grant to its offer; foreign/stale callbacks cannot enable it and Feishu rows stay bounded', () => {
   const registry = new CardRegistry(),
     answers: Answer[] = [];
   const r: Interaction = {
@@ -187,7 +199,11 @@ test('Feishu and WeCom offer explicit auto action; foreign/stale callbacks canno
     id: randomUUID(),
     sessionId: randomUUID(),
     createdAt: Date.now(),
-    approvalOptions: [...approvalChoices(true, true), autoApprovalChoice],
+    approvalOffer: { id: 'offer', epoch: 0 },
+    approvalOptions: [
+      ...approvalChoices(false, true),
+      { id: 'class', label: '本轮允许此类', description: '仅当前目录' },
+    ],
   };
   const p = registry.open(incoming(''), r, (_sender, answer) => answers.push(answer)).cards[0]!;
   p.messageId = 'om_card';
@@ -195,19 +211,19 @@ test('Feishu and WeCom offer explicit auto action; foreign/stale callbacks canno
   assert.ok(
     card.elements.filter((e: any) => e.tag === 'action').every((e: any) => e.actions.length <= 3),
   );
-  assert.match(JSON.stringify(card), /开启风险分级自动/);
-  assert.match(JSON.stringify(wecomCard(p)), /风险分级自动/);
+  assert.match(JSON.stringify(card), /本轮允许此类/);
+  assert.match(JSON.stringify(wecomCard(p)), /本轮允许此类/);
   const raw = {
     operator: { open_id: 'alice' },
     context: { open_chat_id: 'chat-1', open_message_id: 'om_card' },
-    action: { value: { id: p.id, action: 'auto' } },
+    action: { value: { id: p.id, action: 'class' } },
   };
   assert.equal(
     larkCardAction(registry, { ...raw, operator: { open_id: 'stranger' } }).toast.type,
     'error',
   );
   assert.equal(larkCardAction(registry, raw).toast.type, 'success');
-  assert.deepEqual(answers, [{ allow: true, scope: 'auto' }]);
+  assert.deepEqual(answers, [{ allow: true, scope: 'class', offerId: 'offer' }]);
   assert.equal(larkCardAction(registry, raw).toast.type, 'error');
   assert.equal(larkCard(p).header.template, 'green');
 });
@@ -229,8 +245,8 @@ test('a native Codex approval carries the server-issued automation capability an
     await until(() => f.manager.interactions().length === 1, 10000);
     const r = f.manager.interactions()[0]!;
     assert.equal(r.approvalAutomation, 'codex-command-file');
-    assert.ok(r.approvalOptions?.some((o) => o.id === 'auto'));
-    f.manager.answer(r.sessionId, r.id, { allow: true, scope: 'auto' });
+    assert.ok(!r.approvalOptions?.some((o) => o.id === 'auto'));
+    f.manager.answer(r.sessionId, r.id, { allow: true });
     await f.manager.idle();
     const trace = readFileSync(join(f.dir, 'scope-trace.jsonl'), 'utf8')
       .trim()
@@ -238,14 +254,14 @@ test('a native Codex approval carries the server-issued automation capability an
       .map((s) => JSON.parse(s));
     assert.ok(trace.some((m) => m.result?.decision === 'accept'));
     assert.ok(!trace.some((m) => m.result?.decision === 'auto'));
-    assert.equal(f.store.get(r.sessionId)?.approvalControl?.mode, 'risk-based');
+    assert.equal(f.store.get(r.sessionId)?.approvalControl?.mode, undefined);
   } finally {
     await adapter.close();
     await f.cleanup();
   }
 });
 
-test('AGY auto-allow applies to this session command/file requests, excludes other permissions and revokes during the run', async () => {
+test('AGY bounded run grant applies only to later requests, excludes other permissions and revokes during the run', async () => {
   const f = fixture();
   try {
     const s = f.store.create(incoming('').route, 'agy', f.dir);
@@ -287,11 +303,16 @@ test('AGY auto-allow applies to this session command/file requests, excludes oth
     f.manager.submit(s.id, 'work');
     await until(() => f.manager.interactions().length === 2);
     const first = f.manager.interactions()[0]!;
-    assert.ok(first.approvalOptions?.some((o) => o.id === 'auto'));
-    f.manager.answer(s.id, first.id, { allow: true, scope: 'auto' });
+    const second = f.manager.interactions()[1]!;
+    f.manager.answer(s.id, first.id, {
+      allow: true,
+      scope: 'class',
+      offerId: first.approvalOffer!.id,
+    });
+    f.manager.answer(s.id, second.id, { allow: true });
     await until(() => !!resume);
     assert.deepEqual(answers, [{ allow: true }, { allow: true }, { allow: true }]);
-    assert.equal(f.store.get(s.id)!.approvalControl?.mode, 'risk-based');
+    assert.equal(f.store.get(s.id)!.approvalControl?.mode, undefined);
     const other = f.store.create(incoming('', 'alice', 'other').route, 'agy', f.dir);
     assert.equal(other.approvalPolicy, undefined);
     await f.manager.setApprovalPolicy(
@@ -300,7 +321,7 @@ test('AGY auto-allow applies to this session command/file requests, excludes oth
       f.manager.approvalPolicyInfo(s.id).revision,
       true,
     );
-    assert.equal(f.store.get(s.id)!.approvalPolicy, 'default');
+    assert.equal(f.store.get(s.id)!.approvalPolicy, undefined);
     resume();
     await until(() => f.manager.interactions().length === 1);
     const next = f.manager.interactions()[0]!;
@@ -315,7 +336,7 @@ test('AGY auto-allow applies to this session command/file requests, excludes oth
       .events(s.id)
       .filter((e) => e.type === 'decision')
       .map((e) => JSON.parse(e.text));
-    assert.equal(decisions.filter((x) => x.automatic).length, 2);
+    assert.equal(decisions.filter((x) => x.automatic).length, 1);
   } finally {
     await f.cleanup();
   }

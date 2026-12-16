@@ -165,6 +165,7 @@ export interface Interaction {
   kind: 'approval' | 'question';
   // Set only by the trusted adapter for native command/file approval callbacks.
   approvalRunId?: string;
+  approvalOffer?: { id: string; epoch: number };
   approvalEvidence?: import('./approval-risk.js').ApprovalEvidence;
   approvalRisk?: import('./approval-risk.js').ApprovalRisk;
   approvalBoundary?: string;
@@ -193,7 +194,12 @@ export interface InteractionDelivery {
   close(status: string): Promise<void>;
 }
 export type Answer =
-  | { allow: boolean; scope?: 'once' | 'session' | 'auto' | 'class'; cancel?: boolean }
+  | {
+      allow: boolean;
+      scope?: 'once' | 'session' | 'auto' | 'class';
+      offerId?: string;
+      cancel?: boolean;
+    }
   | { answers: Record<string, string[]>; action?: 'accept' | 'decline' | 'cancel' };
 export interface ToolActivity {
   id: string;

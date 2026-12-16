@@ -52,6 +52,7 @@ export function wecomCard(prompt: CardPrompt): TemplateCard {
       sub_title_text: Array.from(
         [
           approvalPreview(prompt, 96),
+          prompt.request.approvalSummary?.caution ?? '',
           prompt.request.approvalRisk ? `风险原因：${prompt.request.approvalRisk.reason}` : '',
           prompt.request.approvalContext ? `策略：${prompt.request.approvalContext.label}` : '',
         ]
@@ -73,11 +74,11 @@ export function wecomCard(prompt: CardPrompt): TemplateCard {
           })) ?? []),
         {
           keyname: '授权范围',
-          value: approvalOptions(prompt.request).some((o) => o.id === 'auto')
-            ? '可开启风险分级自动；高风险和信息不足仍需确认，不自动回答问题或登录授权。'
-            : approvalOptions(prompt.request).some((o) => o.id === 'session')
+          value:
+            approvalOptions(prompt.request).find((o) => o.id === 'class')?.description ??
+            (approvalOptions(prompt.request).some((o) => o.id === 'session')
               ? '允许本次；或本会话内按原生范围复用，并非所有工具。'
-              : '本次未提供会话内授权，不能扩大为允许所有。',
+              : '本次未提供会话内授权，不能扩大为允许所有。'),
         },
         { keyname: '审批', value: approvalReference(prompt) },
       ],
@@ -88,11 +89,7 @@ export function wecomCard(prompt: CardPrompt): TemplateCard {
                 text: o.label,
                 key: o.id,
                 style:
-                  o.id === 'allow' || o.id === 'session' || o.id === 'auto' || o.id === 'class'
-                    ? (1 as const)
-                    : o.id === 'deny'
-                      ? (2 as const)
-                      : (3 as const),
+                  o.id === 'allow' ? (1 as const) : o.id === 'deny' ? (2 as const) : (3 as const),
               })),
               { text: '查看原文', key: 'details', style: 3 as const },
             ],

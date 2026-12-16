@@ -821,7 +821,7 @@ test('retained Codex native grants keep the verified execution receipt on later 
     await adapter.run(input);
     await adapter.run({ ...input, text: 'other' });
     assert.equal(states.length, 2);
-    assert.deepEqual(states[0], states[1]);
+    assert.deepEqual({ ...(states[0] as object), reused: true }, states[1]);
     assert.equal((states[1] as any).policy, 'on-request');
     assert.equal((states[1] as any).reviewer, 'user');
     const trace = readFileSync(join(f.dir, 'scope-trace.jsonl'), 'utf8')

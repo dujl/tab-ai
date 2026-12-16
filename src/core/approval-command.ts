@@ -133,7 +133,13 @@ function project(cwd: string, root: string): string | undefined {
       try {
         const path = join(dir, name);
         const size = statSync(path).size;
-        if (!bounded(path, cwd, root) || size > 256000) return;
+        if (
+          canonical(path) !== path ||
+          !inside(path, root) ||
+          !statSync(path).isFile() ||
+          size > 256000
+        )
+          return;
         const text = readFileSync(path, 'utf8');
         if (
           name === 'pyproject.toml'
@@ -378,7 +384,8 @@ function testPermissions(e: ApprovalEvidence, cwd: string, root: string): Assess
       (network.enabled != null && typeof network.enabled !== 'boolean')
     )
       return unknown('测试网络权限格式未适配。');
-    // `enabled` is broad native networking, not an enforceable loopback grant.
+    if (network.enabled === true)
+      return high('本次新增通用网络权限，无法仅限本机。需单独确认。', 'network-expansion');
   }
   if (extra.fileSystem != null) {
     const fs = record(extra.fileSystem);
@@ -413,6 +420,7 @@ function testPermissions(e: ApprovalEvidence, cwd: string, root: string): Assess
       }
     }
   }
+  if (extra.fileSystem != null) return unknown('本次另申请文件系统权限，需核对完整读写范围。');
 }
 function processRead(argv: string[]): boolean {
   return (
@@ -557,6 +565,14 @@ export function assessCommand(evidence: ApprovalEvidence, cwd: string, root: str
   const unresolved = results.find((r) => r.level === 'unknown');
   if (unresolved) return unresolved;
   if (results.length > 1) {
+    if (
+      results.some(
+        (r) =>
+          r.category !== results[0]?.category ||
+          r.profile?.project !== results[0]?.profile?.project,
+      )
+    )
+      return unknown('组合中包含不同操作，不能复用单项授权。');
     const highest = results.find((r) => r.level === 'medium') ?? results[0]!;
     return {
       ...highest,

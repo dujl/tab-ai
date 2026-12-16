@@ -299,6 +299,13 @@ function isTaskBridgeTool(toolCall: z.infer<typeof permissionRequestSchema>['too
     const input = raw as Record<string, unknown>,
       server = input.ServerName ?? input.serverName,
       tool = input.ToolName ?? input.toolName;
+    if (
+      (input.ServerName != null &&
+        input.serverName != null &&
+        input.ServerName !== input.serverName) ||
+      (input.ToolName != null && input.toolName != null && input.ToolName !== input.toolName)
+    )
+      return false;
     // Current AGY names the display "MCP Tool task_review" and carries the
     // server identity in structured input. An explicit foreign server wins
     // over a task-looking display title.
@@ -309,15 +316,6 @@ function isTaskBridgeTool(toolCall: z.infer<typeof permissionRequestSchema>['too
         TASK_TOOL_PATTERN.test(`${server}__${tool}`)
       );
   }
-  const metaName =
-    typeof toolCall._meta?.toolName === 'string'
-      ? toolCall._meta.toolName
-      : typeof toolCall._meta?.name === 'string'
-        ? toolCall._meta.name
-        : undefined;
-  if (metaName && TASK_TOOL_PATTERN.test(metaName)) return true;
-  if (typeof toolCall.title === 'string' && TASK_TOOL_PATTERN.test(toolCall.title.trim()))
-    return true;
   return false;
 }
 
@@ -349,9 +347,13 @@ function permissionPayload(
         ? rawInput.path
         : typeof rawInput.Path === 'string'
           ? rawInput.Path
-          : toolCall?.locations?.length === 1
-            ? toolCall.locations[0]!.path
-            : undefined;
+          : typeof rawInput.TargetFile === 'string'
+            ? rawInput.TargetFile
+            : typeof rawInput.AbsolutePath === 'string'
+              ? rawInput.AbsolutePath
+              : toolCall?.locations?.length === 1
+                ? toolCall.locations[0]!.path
+                : undefined;
   const summary =
     typeof rawInput.description === 'string' && rawInput.description.trim()
       ? rawInput.description
@@ -360,14 +362,11 @@ function permissionPayload(
         : toolCall?.title && toolCall.title !== command
           ? toolCall.title
           : undefined;
-  delete rawInput.CommandLine;
-  delete rawInput.Cwd;
-  delete rawInput.Path;
-  delete rawInput.path;
+
   delete rawInput.toolSummary;
   delete rawInput.WaitMsBeforeAsync;
   delete rawInput.NotificationTimeoutSeconds;
-  delete rawInput.IsDaemon;
+
   return {
     ...rawInput,
     ...(command !== undefined ? { command } : {}),
@@ -416,12 +415,17 @@ export class AgyAdapter implements AgentAdapter {
         'inherit',
         ...(help.includes('--sandbox') ? (['sandbox', 'unrestricted'] as const) : []),
       ],
+      unsupported: [
+        { preset: 'quiet', boundary: 'sandbox' },
+        { preset: 'native-auto', boundary: 'unrestricted' },
+      ],
       source: 'AGY ACP help + session options',
       detail:
         'ACP 启动参数可跳过权限询问；原生沙箱提供终端限制。启动参数已设置不等于原生报告了完整执行边界。',
     };
   }
   resumeCommand(session: Session): string[] {
+    verifyAgyPolicy(session);
     return [
       this.command,
       ...(session.nativeId ? ['--resume', session.nativeId] : []),
@@ -440,6 +444,7 @@ export class AgyAdapter implements AgentAdapter {
     ];
   }
   private startRpc(cwd: string, session?: Session) {
+    if (session) verifyAgyPolicy(session);
     const diagnostics = new AgyDiagnostics();
     const rpc = new RpcProcess(
       this.command,
@@ -557,6 +562,7 @@ export class AgyAdapter implements AgentAdapter {
       hooks.inputAccepted?.({ nativeId: activeSessionId, evidence });
     };
 
+    const proposals = new Map<string, Record<string, unknown>>();
     const handlePermission = async (message: RpcMessage) => {
       const parsed = permissionRequestSchema.safeParse(message.params);
       if (!parsed.success || !activeSessionId || parsed.data.sessionId !== activeSessionId) {
@@ -571,7 +577,47 @@ export class AgyAdapter implements AgentAdapter {
       }
       flushText();
       acceptInput('ACP permission request');
-      const { toolCall, options } = parsed.data;
+      const { options } = parsed.data;
+      let { toolCall } = parsed.data;
+      if (toolCall?.toolCallId) {
+        const prior = proposals.get(toolCall.toolCallId);
+        if (prior) {
+          const raw = toolCall.rawInput;
+          const old = prior.rawInput;
+          if (
+            old &&
+            raw &&
+            typeof old === 'object' &&
+            typeof raw === 'object' &&
+            !Array.isArray(old) &&
+            !Array.isArray(raw)
+          ) {
+            for (const key of Object.keys(old))
+              if (
+                Object.hasOwn(raw, key) &&
+                JSON.stringify((old as Record<string, unknown>)[key]) !==
+                  JSON.stringify((raw as Record<string, unknown>)[key])
+              )
+                throw Error('AGY 工具提案已变化，请重新发起。');
+            toolCall = { ...toolCall, rawInput: { ...old, ...raw } };
+          }
+          if (raw == null && old && typeof old === 'object' && !Array.isArray(old))
+            toolCall = { ...toolCall, rawInput: old };
+          if (prior.kind && toolCall.kind && prior.kind !== toolCall.kind)
+            throw Error('AGY 工具类型不一致');
+          if (
+            prior.locations &&
+            toolCall.locations?.length &&
+            JSON.stringify(prior.locations) !== JSON.stringify(toolCall.locations)
+          )
+            throw Error('AGY 目标位置不一致');
+          if (!toolCall.locations?.length && prior.locations)
+            toolCall = {
+              ...toolCall,
+              locations: z.array(z.object({ path: z.string() })).parse(prior.locations),
+            };
+        }
+      }
       const allowOnce = options.find((o) => o.kind === 'allow_once');
       // Persistent native decisions may outlive this logical Session. Never
       // present them as one-time or session-local permission.
@@ -641,6 +687,12 @@ export class AgyAdapter implements AgentAdapter {
                 toolCall?.toolCallId,
                 toolLabel,
               ),
+              ...(!toolCall?.toolCallId ||
+              (toolCall.rawInput &&
+                typeof toolCall.rawInput === 'object' &&
+                ('ServerName' in toolCall.rawInput || 'serverName' in toolCall.rawInput))
+                ? { requireHuman: '工具来源或调用身份需人工确认。' }
+                : {}),
               nativeGrantMatched: this.grants.has(session, range),
             },
             title: `Antigravity CLI 请求：${toolLabel}`,
@@ -709,6 +761,10 @@ export class AgyAdapter implements AgentAdapter {
       } else if (kind === 'tool_call' || kind === 'tool_call_update') {
         if (kind === 'tool_call') flushText();
         const id = typeof update.toolCallId === 'string' ? update.toolCallId : undefined;
+        if (id && proposals.size < 500) {
+          if (['completed', 'failed'].includes(String(update.status))) proposals.delete(id);
+          else proposals.set(id, { ...proposals.get(id), ...update });
+        }
         const prior = id ? tools.get(id) : undefined;
         const tool = acpTool(update, prior);
         if (tool) {
@@ -1005,4 +1061,13 @@ export class AgyAdapter implements AgentAdapter {
       diagnostics.close();
     }
   }
+}
+
+function verifyAgyPolicy(session: Session) {
+  const p = session.executionPolicy;
+  if (
+    (p?.preset === 'quiet' && p.boundary === 'sandbox') ||
+    (p?.preset === 'native-auto' && p.boundary === 'unrestricted')
+  )
+    throw Error('AGY 无法核验此审批与沙箱组合，未启动。');
 }

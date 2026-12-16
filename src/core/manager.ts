@@ -10,6 +10,7 @@ import {
   type ExecutionCapabilities,
   type ExecutionPolicy,
 } from './execution-policy.js';
+import { eligibleApproval } from './approval-risk.js';
 import { ApprovalService } from './approval-service.js';
 import {
   approvalBoundary,
@@ -57,7 +58,6 @@ import {
   approvalAnswer,
   approvalDecisionText,
   approvalOptions,
-  autoApprovalChoice,
   type ApprovalAction,
 } from './approval-decisions.js';
 import QRCode from 'qrcode';
@@ -210,7 +210,7 @@ const HELP = `tab-ai 管理命令（不会发送给 agent）：
 /tab history — 查看最近对话
 /tab tools [序号] — 查看最近一轮工具调用、状态和结果
 /tab files — 查看附件及下载状态；/tab files download <序号|all> 按需下载；/tab files sync 仅同步旧附件列表
-/tab approve <请求ID> allow|session|auto|class|deny|cancel — 本次、原生范围、分级自动或受限类别授权
+/tab approve <请求ID> allow|session|class <授权ID>|deny|cancel — 本次、原生范围或本轮授权
 /tab approval [策略|clear] — 当前会话审批策略与临时授权
 /tab todos — 查看 Agent 原生待办与执行步骤
 /tab answer <请求ID> {"问题ID":["答案"]} — 回答原生提问
@@ -236,6 +236,7 @@ export class Manager {
   >();
   private pending = new Map<string, Pending>();
   private taskErrors = new Map<string, unknown>();
+  private releaseAfterRun = new Set<string>();
   private interactionJobs = new Set<Promise<void>>();
   private closing = false;
   private usageRefreshTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -277,7 +278,7 @@ export class Manager {
     private managementPolicy?: ManagementPolicy,
     reportWriter?: ReportWriter,
   ) {
-    this.approvals = new ApprovalService(store);
+    this.approvals = new ApprovalService(store, config.approvalReuse);
     this.continuity = new TaskContinuity(
       this,
       (route) => this.authorized({ id: '', text: '', route }),
@@ -1436,6 +1437,9 @@ export class Manager {
             .filter(
               (b) =>
                 caps.boundaries.includes(b.id) &&
+                !caps.unsupported?.some(
+                  (x) => x.preset === selectedPreset && x.boundary === b.id,
+                ) &&
                 (selectedPreset !== 'inherit' || b.id === 'inherit'),
             )
             .map((b) => ({
@@ -1705,6 +1709,18 @@ export class Manager {
   ) {
     const session = this.store.get(id);
     if (!session) throw Error('会话不存在');
+    if (revoke) {
+      if (managementRevision(session) !== revision) throw Error('会话状态已变化，请刷新审批设置');
+      this.store.approvals.revoke(id);
+      if (this.active.has(id)) this.releaseAfterRun.add(id);
+      else await this.agents[session.agent].release?.(id);
+      this.store.event(
+        id,
+        'system',
+        '已撤销框架临时授权，审批策略与排队设置不变。原生实例内许可需等实例退出。',
+      );
+      return this.approvalPolicyInfo(id);
+    }
     const previousControl = approvalControlMode(session);
     if (
       !frameworkMode &&
@@ -1713,11 +1729,7 @@ export class Manager {
       mode === manualApprovalPolicy(session.agent)
     )
       frameworkMode = 'manual';
-    const clearAuto =
-      ((revoke || frameworkMode === 'manual') && previousControl === 'risk-based') ||
-      ((session.agent === 'codex' || session.agent === 'traecli' || session.agent === 'agy') &&
-        selectedApprovalPolicy(session) === 'auto-allow' &&
-        (revoke || mode === manualApprovalPolicy(session.agent)));
+    const clearAuto = frameworkMode === 'manual' && previousControl === 'risk-based';
     if (
       !clearAuto &&
       (this.active.has(id) ||
@@ -1738,28 +1750,19 @@ export class Manager {
     )
       throw Error('请先读取当前 Agent 支持的原生策略；未更改设置');
     this.store.approvals.revoke(id);
-    if (!revoke) delete session.executionPolicy;
     if (clearAuto && session.executionPolicy)
       session.executionPolicy = { ...session.executionPolicy, preset: 'ask' };
-    if (!frameworkMode && !revoke) frameworkMode = 'native';
-    if (frameworkMode || revoke) {
-      session.approvalControl = {
-        mode: revoke
-          ? previousControl === 'risk-based'
-            ? 'manual'
-            : previousControl
-          : frameworkMode!,
-        revision: (session.approvalControl?.revision ?? 0) + 1,
-      };
-      delete session.nativeApprovalState;
-    }
-    if (!revoke) {
-      if (mode === 'native' && session.agent !== 'codex' && session.agent !== 'traecli')
-        delete session.approvalPolicy;
-      else session.approvalPolicy = mode;
-    }
+    else delete session.executionPolicy;
+    session.approvalControl = {
+      mode: frameworkMode ?? 'native',
+      revision: (session.approvalControl?.revision ?? 0) + 1,
+    };
+    delete session.nativeApprovalState;
+    if (mode === 'native' && session.agent !== 'codex' && session.agent !== 'traecli')
+      delete session.approvalPolicy;
+    else session.approvalPolicy = mode;
     if (clearAuto) session.approvalPolicy = manualApprovalPolicy(session.agent);
-    if ((!revoke || clearAuto) && session.pendingExecutionPolicy) {
+    if (session.pendingExecutionPolicy) {
       session.executionPolicyQueueResult = {
         id: session.pendingExecutionPolicy.id,
         state: 'superseded',
@@ -1771,16 +1774,26 @@ export class Manager {
     this.store.event(
       id,
       'system',
-      revoke
-        ? '已清除本会话内的临时授权；后续按当前原生策略重新审批。'
-        : '已修改本会话审批策略：' + mode + '；原临时授权已清除，仅影响此 session。',
+      '已修改本会话审批策略：' + mode + '；原临时授权已清除，仅影响此 session。',
     );
     if (!this.active.has(id)) await this.agents[session.agent].release?.(id);
     this.controls.refresh(id);
     return this.approvalPolicyInfo(id);
   }
   interactions(): Interaction[] {
-    return [...this.pending.values()].map((p) => ({ ...p.request, approvalEvidence: undefined }));
+    return [...this.pending.values()].map(({ request }) => {
+      const view: Interaction = { ...request, approvalEvidence: undefined };
+      if (
+        view.approvalOffer &&
+        view.approvalOffer.epoch !== this.store.approvals.control(view.sessionId).epoch
+      ) {
+        delete view.approvalOffer;
+        view.approvalOptions = view.approvalOptions?.filter(
+          (o) => o.id !== 'session' && o.id !== 'class',
+        );
+      }
+      return view;
+    });
   }
   private trackInteraction(job: Promise<void>): void {
     const settled = job
@@ -2995,7 +3008,10 @@ export class Manager {
               stageId: current.currentStageId,
               executionPolicy: current.executionPolicy,
               executionRevision: current.approvalControl?.revision,
-              at: Date.now(),
+              at:
+                value.reused && current.nativeApprovalState
+                  ? current.nativeApprovalState.at
+                  : Date.now(),
             };
             this.store.save(current);
             if (current.executionPolicy)
@@ -3108,7 +3124,11 @@ export class Manager {
             if (!isCurrentStage()) throw Error('执行阶段已结束，忽略迟到的审批');
             const nativeRequestId =
               request.kind === 'approval' ? request.approvalEvidence?.nativeRequestId : undefined;
-            const signature = JSON.stringify(request.approvalEvidence);
+            const signature = JSON.stringify([
+              request.approvalEvidence,
+              request.approvalOptions,
+              request.kind,
+            ]);
             const existing = nativeRequestId ? approvalReplies.get(nativeRequestId) : undefined;
             if (existing) {
               if (existing.signature !== signature)
@@ -3257,6 +3277,9 @@ export class Manager {
       }
       // Clear unresolved interaction promises even if an adapter exited unexpectedly.
       controller.abort(new Error('本轮已结束'));
+      this.store.approvals.endRun(session.id, run.runId);
+      if (this.releaseAfterRun.delete(session.id))
+        await this.agents[session.agent].release?.(session.id);
       this.save(session);
     }
     return outcome;
@@ -3647,21 +3670,6 @@ export class Manager {
     const now = Date.now();
     const interaction: Interaction = {
       ...request,
-      ...(canAuto
-        ? {
-            approvalOptions: approvalOptions(request).flatMap((o) =>
-              o.id === 'allow'
-                ? [
-                    o,
-                    {
-                      ...autoApprovalChoice,
-                      description: `目标会话：${sessionName(session)} · ${session.id.slice(0, 8)}。${autoApprovalChoice.description}`,
-                    },
-                  ]
-                : [o],
-            ),
-          }
-        : {}),
       ...(request.kind === 'approval' && !request.approvalContext
         ? { approvalContext: approvalPolicyContext(session.agent, selectedApprovalPolicy(session)) }
         : {}),
@@ -3674,29 +3682,49 @@ export class Manager {
     if (request.kind === 'approval') {
       const assessed = this.approvals.inspect(currentApprovalSession, interaction);
       interaction.approvalRisk = assessed.risk;
-      if (approvalControlMode(currentApprovalSession) === 'risk-based')
+      const control = this.store.approvals.control(session.id);
+      const mode = approvalControlMode(currentApprovalSession);
+      if (mode === 'risk-based' || control.paused)
         interaction.approvalContext = {
-          label: '风险分级自动',
-          description: `原生：${request.approvalContext?.label ?? manualApprovalPolicy(session.agent)}。包含可信项目测试及本次原生执行权限，不保证沙箱隔离；高风险和未知仍需确认。`,
+          label: control.paused ? '框架自动批准已暂停' : '风险分级自动',
+          description: '仅处理原生上送的审批。更改策略不会批准已有请求。',
         };
       interaction.approvalBoundary = assessed.boundary;
-      if (approvalControlMode(currentApprovalSession) === 'risk-based')
-        interaction.approvalOptions = approvalOptions(interaction).filter(
-          (o) => o.id !== 'session',
-        );
+      const risk = assessed.risk;
+      interaction.approvalOptions = approvalOptions(interaction).filter(
+        (o) =>
+          o.id !== 'class' &&
+          o.id !== 'auto' &&
+          (o.id !== 'session' ||
+            (mode === 'native' &&
+              !control.paused &&
+              !this.releaseAfterRun.has(session.id) &&
+              eligibleApproval(risk) &&
+              risk.automatic &&
+              !!risk.scope &&
+              ['codex', 'traecli'].includes(session.agent))),
+      );
       if (
         canAuto &&
-        assessed.risk.automatic &&
-        approvalOptions(interaction).some((o) => o.id === 'allow')
-      )
-        interaction.approvalOptions = [
-          ...approvalOptions(interaction).filter((o) => o.id !== 'class'),
-          {
-            id: 'class',
-            label: '本会话允许此类',
-            description: `仅 ${{ 'workspace-read': '工作区读取', 'workspace-edit': '工作区修改', 'project-test': '可信项目 pytest 测试（含插件及本次原生执行权限，非隔离保证）', 'process-inspection': '进程查询', 'local-inspection': '限定本机接口检查', 'bounded-commands': '已适配操作的组合（每次逐项核验）' }[assessed.risk.category!]}，绑定当前阶段及工作区，有效期4小时，可随时撤销；高风险仍需确认。`,
-          },
-        ];
+        eligibleApproval(risk) &&
+        risk.scope &&
+        this.approvals.reuseEnabled(currentApprovalSession, risk) &&
+        interaction.approvalRunId &&
+        !control.paused &&
+        (mode !== 'risk-based' || !risk.automatic)
+      ) {
+        interaction.approvalOffer = { id: randomUUID(), epoch: control.epoch };
+        interaction.approvalOptions.push({
+          id: 'class',
+          label: '本轮允许此类',
+          description:
+            '允许当前操作及之后的新请求。' +
+            risk.scope.label +
+            '，本轮结束或 4 小时后失效，可随时撤销。',
+        });
+      }
+      if (interaction.approvalOptions.some((o) => o.id === 'session'))
+        interaction.approvalOffer ??= { id: randomUUID(), epoch: control.epoch };
       const automatic = this.approvals.automatic(currentApprovalSession, interaction);
       if (automatic) {
         this.store.atomic(() => {
@@ -3737,6 +3765,26 @@ export class Manager {
           );
         });
         return Promise.resolve({ allow: true });
+      }
+      if (interaction.approvalRunId && !control.paused) {
+        const grants = this.store.approvals.list(session.id, assessed.boundary);
+        if (grants.length) {
+          const reason =
+            interaction.approvalEvidence?.extraPermissions ||
+            interaction.approvalEvidence?.kind === 'network'
+              ? '本次还申请额外权限，已有授权不包含这些权限。'
+              : risk.scope && grants.some((g) => g.category === risk.category)
+                ? '目标目录或操作范围与已有授权不同。'
+                : '本轮已有授权未覆盖本次操作。';
+          const summary = interaction.approvalSummary ?? {
+            operation: interaction.title,
+            facts: [],
+          };
+          interaction.approvalSummary = {
+            ...summary,
+            caution: [reason, summary.caution].filter(Boolean).join(' '),
+          };
+        }
       }
       this.store.approvals.state(interaction.id, 'awaiting_human');
     }
@@ -3855,7 +3903,13 @@ export class Manager {
             this.send(interactionMessage, interactionTimeoutText(interaction), session.id),
           );
         }
-        if (request.mode !== 'async' && session.status === 'waiting') {
+        if (
+          request.mode !== 'async' &&
+          session.status === 'waiting' &&
+          ![...this.pending.values()].some(
+            (p) => p.request.sessionId === session.id && p.request.mode !== 'async',
+          )
+        ) {
           session.status = 'running';
           this.save(session);
         }
@@ -3982,37 +4036,36 @@ export class Manager {
       throw new Error('请求已过期，未自动批准。');
     validateAnswer(pending.request, answer);
     const session = this.store.get(sessionId)!;
-    const enableAuto = 'allow' in answer && answer.allow && answer.scope === 'auto';
     const grantClass = 'allow' in answer && answer.allow && answer.scope === 'class';
-    if (enableAuto && !supportsAutoApproval(session.agent, pending.request))
-      throw Error('此请求不支持风险分级自动');
     if (pending.request.kind === 'approval') {
       this.store.atomic(() => {
+        if (
+          'allow' in answer &&
+          answer.allow &&
+          answer.scope === 'session' &&
+          pending.request.approvalOffer?.epoch !== this.store.approvals.control(sessionId).epoch
+        )
+          throw Error('授权已失效，请刷新后仅处理本次请求。');
         this.approvals.decide(session, pending.request, answer, 'human');
         if (grantClass) {
           const risk = pending.request.approvalRisk;
-          if (!risk?.automatic || !risk.category) throw Error('此请求不支持按类授权');
+          const { approvalRunId, approvalOffer } = pending.request;
+          if (
+            !risk?.scope ||
+            !eligibleApproval(risk) ||
+            !risk.category ||
+            !approvalRunId ||
+            !approvalOffer ||
+            approvalOffer.epoch !== this.store.approvals.control(session.id).epoch
+          )
+            throw Error('授权已失效，请刷新后仅处理本次请求。');
           this.store.approvals.grant(
             session.id,
             approvalBoundary(session),
             risk.category,
             pending.request.id,
-          );
-        }
-        if (enableAuto) {
-          if (session.executionPolicy)
-            session.executionPolicy = { ...session.executionPolicy, preset: 'risk' };
-          delete session.nativeApprovalState;
-          session.approvalControl = {
-            mode: 'risk-based',
-            revision: (session.approvalControl?.revision ?? 0) + 1,
-          };
-          session.approvalPolicy = manualApprovalPolicy(session.agent);
-          this.store.save(session);
-          this.store.event(
-            sessionId,
-            'system',
-            '已开启本会话风险分级自动；仅已接管且证据完整的低/中风险请求自动处理，高风险和未知仍需用户确认。',
+            approvalRunId,
+            risk.scope,
           );
         }
         this.store.event(
@@ -4023,34 +4076,6 @@ export class Manager {
       });
     } else this.store.event(sessionId, 'decision', JSON.stringify({ id, answer }));
     pending.settle(answer);
-    if (enableAuto || grantClass)
-      for (const other of [...this.pending.values()]) {
-        if (other.request.sessionId !== sessionId || other.request.kind !== 'approval') continue;
-        const automatic = this.approvals.automatic(this.store.get(sessionId)!, other.request);
-        if (!automatic) continue;
-        this.store.atomic(() => {
-          this.approvals.decide(
-            this.store.get(sessionId)!,
-            other.request,
-            { allow: true },
-            automatic.source,
-            automatic.grantId,
-          );
-          this.store.event(
-            sessionId,
-            'decision',
-            JSON.stringify({
-              id: other.request.id,
-              answer: { allow: true },
-              automatic: true,
-              source: automatic.source,
-              grantId: automatic.grantId,
-              risk: other.request.approvalRisk,
-            }),
-          );
-        });
-        other.settle({ allow: true });
-      }
   }
 
   private interruptRun(sessionId: string, reason: Error): void {
@@ -6002,17 +6027,12 @@ export class Manager {
       );
     }
     if (action === 'approve') {
-      if (
-        !args[0] ||
-        !['allow', 'session', 'auto', 'class', 'deny', 'cancel'].includes(args[1] ?? '')
-      )
-        throw new Error('用法: /tab approve <ID> allow|session|auto|class|deny|cancel');
-      this.answerFromSession(current.id, args[0], approvalAnswer(args[1] as ApprovalAction));
-      return reply(
-        args[1] === 'auto'
-          ? '已允许本次并开启风险分级自动；高风险及未知仍需确认，可用 /tab approval mode manual 恢复人工确认。'
-          : '已提交本次决定。',
-      );
+      if (!args[0] || !['allow', 'session', 'class', 'deny', 'cancel'].includes(args[1] ?? ''))
+        throw new Error('用法: /tab approve <ID> allow|session|class <授权ID>|deny|cancel');
+      const answer = approvalAnswer(args[1] as ApprovalAction);
+      if ('allow' in answer && answer.scope === 'class') answer.offerId = args[2];
+      this.answerFromSession(current.id, args[0], answer);
+      return reply('已提交本次决定。');
     }
     if (action === 'answer') {
       if (!args[0]) throw new Error('缺少请求 ID');

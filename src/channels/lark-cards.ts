@@ -37,15 +37,10 @@ export function larkCard(prompt: CardPrompt) {
       ...approvalOptions(prompt.request).map((o) => ({
         tag: 'button',
         text: plain(o.label),
-        type:
-          o.id === 'allow' || o.id === 'session' || o.id === 'auto' || o.id === 'class'
-            ? 'primary'
-            : o.id === 'deny'
-              ? 'danger'
-              : 'default',
+        type: o.id === 'allow' ? 'primary' : o.id === 'deny' ? 'danger' : 'default',
         value: { id: prompt.id, action: o.id },
-        ...(o.id === 'auto'
-          ? { confirm: { title: plain('开启风险分级自动？'), text: plain(o.description ?? '') } }
+        ...(o.id === 'class' || o.id === 'session'
+          ? { confirm: { title: plain('确认授权范围？'), text: plain(o.description ?? '') } }
           : {}),
       })),
       { tag: 'button', text: plain('查看完整请求'), value: { id: prompt.id, action: 'details' } },

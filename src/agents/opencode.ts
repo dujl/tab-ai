@@ -210,20 +210,14 @@ export class OpenCodeAdapter implements AgentAdapter {
     if (session?.executionPolicy && session.executionPolicy.preset !== 'inherit') {
       const caps = nativePermissionEffect(session);
       const configured = env.OPENCODE_CONFIG_CONTENT ? JSON.parse(env.OPENCODE_CONFIG_CONTENT) : {};
+      if (configured.permission != null && configured.permission !== caps)
+        throw Error('原生已有权限规则，无法核验覆盖范围。请沿用原生配置。');
       env.OPENCODE_CONFIG_CONTENT = JSON.stringify({ ...configured, permission: caps });
     }
     if (bridge) {
       const configured = env.OPENCODE_CONFIG_CONTENT ? JSON.parse(env.OPENCODE_CONFIG_CONTENT) : {};
       env.OPENCODE_CONFIG_CONTENT = JSON.stringify({
         ...configured,
-        permission: {
-          ...(typeof configured.permission === 'object'
-            ? configured.permission
-            : configured.permission
-              ? { '*': configured.permission }
-              : {}),
-          [`${TASK_MCP_SERVER}_*`]: 'allow',
-        },
         mcp: {
           ...configured.mcp,
           [TASK_MCP_SERVER]: {
@@ -278,7 +272,7 @@ export class OpenCodeAdapter implements AgentAdapter {
     const server = await this.server(session.workspace, combined, taskBridge, session);
     let nativeId: string | undefined, stream: Promise<void> | undefined;
     const jobs = new Set<Promise<void>>(),
-      seen = new Set<string>(),
+      seen = new Map<string, string>(),
       children = new Set<string>();
     let complete = false;
     const owns = async (id: string): Promise<boolean> => {
@@ -304,7 +298,18 @@ export class OpenCodeAdapter implements AgentAdapter {
         if (!(await owns(request.sessionID))) return;
         // Native `always` can persist at project scope in some versions. Keep
         // the exact requested range only in this tab-ai session instead.
-        const range = { permission: request.permission, patterns: [...request.patterns].sort() };
+        const range = {
+          session: request.sessionID,
+          metadata: request.metadata,
+          permission: request.permission,
+          patterns: [...request.patterns].sort(),
+        };
+        const target = request.metadata?.file_path ?? request.metadata?.path;
+        const literal =
+          typeof target === 'string' &&
+          request.patterns.length === 1 &&
+          request.patterns[0] === target &&
+          !/[*?{}]/.test(target);
         let action: 'allow' | 'session' | 'deny' | 'cancel';
         const answer = await hooks.ask(
           {
@@ -325,6 +330,10 @@ export class OpenCodeAdapter implements AgentAdapter {
                 request.permission,
               ),
               nativeGrantMatched: this.grants.has(session, range),
+              nativeChildId: request.sessionID,
+              ...(!literal || request.sessionID !== nativeId
+                ? { requireHuman: '原生匹配范围或子会话目标无法按当前工作区核验。' }
+                : {}),
             },
             title: `OpenCode：${request.permission}`,
             ...approvalPresentation(
@@ -487,9 +496,13 @@ export class OpenCodeAdapter implements AgentAdapter {
           return;
         }
         if (event.type !== 'permission.asked' && event.type !== 'question.asked') return;
-        const key = `${event.type}:${String(event.properties.id)}`;
-        if (seen.has(key)) return;
-        seen.add(key);
+        const key = JSON.stringify([event.type, event.properties.sessionID, event.properties.id]);
+        const signature = JSON.stringify(event.properties);
+        if (seen.has(key)) {
+          if (seen.get(key) !== signature) controller.abort(Error('同一原生请求内容已变化'));
+          return;
+        }
+        seen.set(key, signature);
         const job = interact(event.type, event.properties)
           .catch((error) => {
             controller.abort(error);

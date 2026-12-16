@@ -1,11 +1,5 @@
 import type { Answer, Interaction } from './types.js';
 export type ApprovalAction = 'allow' | 'session' | 'auto' | 'class' | 'deny' | 'cancel';
-export const autoApprovalChoice = {
-  id: 'auto' as const,
-  label: '开启风险分级自动',
-  description:
-    '允许当前操作，并为本 Session 开启风险分级：包含可信工作区的 pytest 测试、插件及本次原生执行/网络权限，不保证沙箱隔离；高风险和信息不足仍确认，不跨会话。',
-};
 export const approvalChoices = (
   session = false,
   cancel = false,
@@ -67,7 +61,7 @@ export function approvalDecisionText(answer: Answer) {
   return {
     allow: '已允许本次操作',
     auto: '已允许本次，并开启风险分级自动',
-    class: '已允许本次，并授予本会话内这一类受限操作',
+    class: '已允许本次及本轮后续同范围操作',
     session: '已允许本会话内的原生授权范围',
     deny: '已拒绝本次操作',
     cancel: '已取消当前请求，未批准',

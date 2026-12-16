@@ -57,6 +57,7 @@ for (const kind of ['question', 'approval'] as const)
   });
 
 class Socket extends EventEmitter {
+  readonly sentCard = Promise.withResolvers<void>();
   sent: any[] = [];
   updated: any[] = [];
   connect() {
@@ -65,6 +66,7 @@ class Socket extends EventEmitter {
   disconnect() {}
   async sendMessage(...args: any[]) {
     this.sent.push(args);
+    this.sentCard.resolve();
     return { errcode: 0 };
   }
   async updateTemplateCard(...args: any[]) {
@@ -73,66 +75,76 @@ class Socket extends EventEmitter {
   }
 }
 
-test('WeCom approval timeout proactively notifies the original group without waiting for another click', async () => {
-  const f = fixture();
-  f.config.interactionTimeoutMs = 35;
-  f.config.channels = [
-    {
-      type: 'wecom',
-      id: 'test-lark',
-      allowedUsers: ['alice'],
-      botIdEnv: 'ID',
-      secretEnv: 'SECRET',
-    },
-  ];
-  const channel = new WecomChannel(f.config.channels[0], () => 'fixture'),
-    socket = new Socket();
-  Object.assign(channel, { client: socket });
-  await channel.start(async () => {});
-  Object.assign(f.channel, { sendInteraction: channel.sendInteraction.bind(channel) });
-  let approved = false;
-  f.agent.handler = async (run) => {
-    await run.hooks.ask(approval, run.signal);
-    approved = true;
-  };
-  try {
-    const message = incoming('original', 'alice', '');
-    message.route.platform = 'wecom';
-    message.route.conversation = 'original-group';
-    await f.manager.receive(message);
-    await until(() => socket.sent.length === 1);
-    await f.manager.idle();
-    await until(() => f.channel.sent.some((m) => m.text.includes('审批已超时')));
-    const notices = f.channel.sent.filter((m) => m.text.includes('审批已超时'));
-    assert.equal(notices.length, 1);
-    assert.equal(f.channel.sent.length, 1);
-    assert.equal(notices[0]!.message.route.conversation, 'original-group');
-    assert.match(notices[0]!.text, /未获批准/);
-    assert.match(notices[0]!.text, /旧卡片已失效/);
-    assert.match(notices[0]!.text, /系统服务重启/);
-    assert.match(notices[0]!.text, /com\.example\.worker/);
-    assert.match(notices[0]!.text, /\/tab inspect/);
-    assert.ok(!notices[0]!.text.includes('long-script-secret'));
-    assert.equal(approved, false);
-    assert.equal(f.manager.interactions().length, 0);
-    assert.equal(socket.updated.length, 0);
-    const task = socket.sent[0][1].template_card.task_id;
-    socket.emit('event.template_card_event', {
-      headers: { req_id: 'late' },
-      body: {
-        from: { userid: 'alice' },
-        chattype: 'group',
-        chatid: 'original-group',
-        event: { eventtype: 'template_card_event', task_id: task, event_key: 'allow' },
+test(
+  'WeCom approval timeout proactively notifies the original group without waiting for another click',
+  { timeout: 10_000 },
+  async (t) => {
+    const f = fixture();
+    // Expire the approval only after WeCom has received the original card.
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+    f.config.channels = [
+      {
+        type: 'wecom',
+        id: 'test-lark',
+        allowedUsers: ['alice'],
+        botIdEnv: 'ID',
+        secretEnv: 'SECRET',
       },
-    });
-    await until(() => socket.updated.length === 1);
-    assert.equal(approved, false);
-  } finally {
-    await f.cleanup();
-    await channel.stop();
-  }
-});
+    ];
+    const channel = new WecomChannel(f.config.channels[0], () => 'fixture'),
+      socket = new Socket();
+    Object.assign(channel, { client: socket });
+    await channel.start(async () => {});
+    Object.assign(f.channel, { sendInteraction: channel.sendInteraction.bind(channel) });
+    let approved = false;
+    f.agent.handler = async (run) => {
+      await run.hooks.ask(approval, run.signal);
+      approved = true;
+    };
+    try {
+      const message = incoming('original', 'alice', '');
+      message.route.platform = 'wecom';
+      message.route.conversation = 'original-group';
+      await f.manager.receive(message);
+      await socket.sentCard.promise;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(socket.sent.length, 1);
+      assert.equal(f.manager.interactions().length, 1);
+      t.mock.timers.tick(f.config.interactionTimeoutMs);
+      await f.manager.idle();
+      t.mock.timers.reset();
+      await until(() => f.channel.sent.some((m) => m.text.includes('审批已超时')));
+      const notices = f.channel.sent.filter((m) => m.text.includes('审批已超时'));
+      assert.equal(notices.length, 1);
+      assert.equal(f.channel.sent.length, 1);
+      assert.equal(notices[0]!.message.route.conversation, 'original-group');
+      assert.match(notices[0]!.text, /未获批准/);
+      assert.match(notices[0]!.text, /旧卡片已失效/);
+      assert.match(notices[0]!.text, /系统服务重启/);
+      assert.match(notices[0]!.text, /com\.example\.worker/);
+      assert.match(notices[0]!.text, /\/tab inspect/);
+      assert.ok(!notices[0]!.text.includes('long-script-secret'));
+      assert.equal(approved, false);
+      assert.equal(f.manager.interactions().length, 0);
+      assert.equal(socket.updated.length, 0);
+      const task = socket.sent[0][1].template_card.task_id;
+      socket.emit('event.template_card_event', {
+        headers: { req_id: 'late' },
+        body: {
+          from: { userid: 'alice' },
+          chattype: 'group',
+          chatid: 'original-group',
+          event: { eventtype: 'template_card_event', task_id: task, event_key: 'allow' },
+        },
+      });
+      await until(() => socket.updated.length === 1);
+      assert.equal(approved, false);
+    } finally {
+      await f.cleanup();
+      await channel.stop();
+    }
+  },
+);
 
 for (const rejectPatch of [false, true])
   test(`Feishu timeout updates the card and sends one notice even if patch fails=${rejectPatch}`, async () => {

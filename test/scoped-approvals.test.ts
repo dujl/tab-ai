@@ -619,7 +619,19 @@ test('session approval scope is recorded durably and request options reject esca
     f.agent.handler = async (run) => {
       run.hooks.nativeId('native-approval');
       await run.hooks.ask(
-        { kind: 'approval', title: 'Run', detail: 'pwd', approvalOptions: approvalChoices(true) },
+        {
+          kind: 'approval',
+          title: 'Run',
+          detail: 'pwd',
+          approvalEvidence: {
+            agent: 'codex',
+            nativeRequestId: 'id',
+            cwd: f.dir,
+            kind: 'command',
+            command: '/bin/pwd',
+          },
+          approvalOptions: approvalChoices(true),
+        },
         run.signal,
       );
       run.hooks.usage?.({
@@ -628,6 +640,9 @@ test('session approval scope is recorded durably and request options reject esca
         total: { inputTokens: 200, cachedInputTokens: 80, outputTokens: 20 },
       });
     };
+    const nativeSession = f.store.create(incoming('').route, 'codex', f.dir);
+    nativeSession.approvalControl = { mode: 'native', revision: 1 };
+    f.store.save(nativeSession);
     await f.manager.receive(incoming('approval'));
     await until(() => f.manager.interactions().length === 1);
     const request = f.manager.interactions()[0]!;

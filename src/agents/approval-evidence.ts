@@ -18,7 +18,10 @@ export function approvalEvidence(
     input.changes && typeof input.changes === 'object' && !Array.isArray(input.changes)
       ? (input.changes as Record<string, unknown>)
       : undefined;
-  const path = text('file_path', 'path', 'Path', 'TargetFile');
+  const path = text('file_path', 'path', 'Path', 'TargetFile', 'AbsolutePath');
+  const aliasesConflict = (keys: string[]) =>
+    new Set(keys.map((key) => input[key]).filter((value) => value != null)).size > 1;
+  let moved = false;
   const paths = changes ? Object.keys(changes) : path ? [path] : [];
   const entries: Record<string, unknown>[] = [];
   const proposal = Array.isArray(input.changes) ? input.changes : Object.values(changes ?? {});
@@ -32,7 +35,10 @@ export function approvalEvidence(
         ? (change.kind as Record<string, unknown>)
         : {};
     for (const target of [kind.movePath, kind.move_path, change.movePath, change.move_path])
-      if (typeof target === 'string') paths.push(target);
+      if (target != null) {
+        moved = true;
+        if (typeof target === 'string') paths.push(target);
+      }
   }
   if (Array.isArray(input.locations))
     for (const location of input.locations) {
@@ -75,8 +81,86 @@ export function approvalEvidence(
     deletes:
       !!deleting ||
       /delete|remove|unlink|truncate/i.test(String(input.action ?? input.operation ?? '')),
-    extraPermissions: !!(input.additionalPermissions || input.grantRoot),
-    incomplete,
+    extraPermissions: !!(
+      input.additionalPermissions ||
+      input.grantRoot ||
+      input.additional_permissions ||
+      input.grant_root ||
+      input.networkAccess ||
+      input.network_access ||
+      input.extra_permissions ||
+      input.additionalCapabilities ||
+      input.network ||
+      input.fileSystem ||
+      input.file_system ||
+      input.sandbox_permissions ||
+      input.sandboxPermissions ||
+      input.extraPermissions ||
+      input.permissions
+    ),
+    ...(typeof input.environmentId === 'string' ? { environmentId: input.environmentId } : {}),
+    incomplete:
+      incomplete ||
+      (input.changes !== undefined && !!path && !paths.includes(path)) ||
+      (input.locations != null && !Array.isArray(input.locations)) ||
+      input.environmentId != null ||
+      (kind === 'command' && paths.length > 0) ||
+      (kind !== 'command' &&
+        [
+          'argv',
+          'args',
+          'shell',
+          'env',
+          'environment',
+          'hooks',
+          'postAction',
+          'destination',
+          'movePath',
+          'move_path',
+          'rename',
+          'paths',
+          'files',
+        ].some((key) => input[key] != null)) ||
+      (kind === 'edit' &&
+        entries.some((change) => {
+          const detail = typeof change.kind === 'object' && change.kind ? change.kind : {};
+          return (
+            Object.keys(detail).some((key) => !['type', 'movePath', 'move_path'].includes(key)) ||
+            Object.keys(change).some(
+              (key) =>
+                ![
+                  'type',
+                  'kind',
+                  'path',
+                  'diff',
+                  'content',
+                  'unified_diff',
+                  'movePath',
+                  'move_path',
+                ].includes(key),
+            ) ||
+            (change.path != null && !Array.isArray(input.changes)) ||
+            (change.kind != null && change.type != null)
+          );
+        })) ||
+      (kind !== 'command' &&
+        Object.keys(input).some(
+          (key) =>
+            key.toLowerCase() !== 'description' &&
+            /command|script|exec/i.test(key) &&
+            input[key] != null,
+        )) ||
+      (kind === 'edit' && agent === 'agy' && new Set(paths).size !== 1) ||
+      aliasesConflict(['file_path', 'path', 'Path', 'TargetFile', 'AbsolutePath']) ||
+      aliasesConflict(['command', 'CommandLine']) ||
+      aliasesConflict(['cwd', 'Cwd']) ||
+      !!input.IsDaemon ||
+      !!input.run_in_background ||
+      !!input.dangerouslyDisableSandbox ||
+      (Array.isArray(input.locations) &&
+        input.locations.some((l) => !l || typeof l.path !== 'string')) ||
+      (input.changes !== undefined && !proposal.length),
+    ...(moved ? { requireHuman: '移动或重命名需要确认来源和去向。' } : {}),
     input,
   };
 }

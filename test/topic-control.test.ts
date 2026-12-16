@@ -579,10 +579,24 @@ test('Claude native preset and approved report-tool transport preserve role and 
         nativeCalls++;
         assert.match(JSON.stringify(input.options!.systemPrompt), /独立话题/);
         const options = input.options!;
+        const unverified = options.canUseTool!(
+          'mcp__tab_ai_tasks__topic_report',
+          {},
+          { signal: new AbortController().signal, toolUseID: 'no-source' },
+        );
+        await until(() => f.manager.interactions().length === 1);
+        const prompt = f.manager.interactions()[0]!;
+        assert.equal(prompt.approvalRisk?.automatic, false);
+        f.manager.answer(prompt.sessionId, prompt.id, { allow: false });
+        assert.equal((await unverified).behavior, 'deny');
         const allowed = await options.canUseTool!(
           'mcp__tab_ai_tasks__topic_report',
           {},
-          { signal: new AbortController().signal, toolUseID: 'report' },
+          {
+            signal: new AbortController().signal,
+            toolUseID: 'report',
+            mcpServer: { name: 'tab_ai_tasks', source: 'sdk' },
+          },
         );
         assert.equal(allowed.behavior, 'allow');
         assert.equal(
@@ -590,7 +604,11 @@ test('Claude native preset and approved report-tool transport preserve role and 
             await options.canUseTool!(
               'mcp__tab_ai_tasks__task_progress',
               { summary: '阶段' },
-              { signal: new AbortController().signal, toolUseID: 'progress' },
+              {
+                signal: new AbortController().signal,
+                toolUseID: 'progress',
+                mcpServer: { name: 'tab_ai_tasks', source: 'sdk' },
+              },
             )
           ).behavior,
           'allow',

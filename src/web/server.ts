@@ -74,6 +74,7 @@ const answerSchema = z.union([
     .object({
       allow: z.boolean(),
       scope: z.enum(['once', 'session', 'auto', 'class']).optional(),
+      offerId: z.string().uuid().optional(),
       cancel: z.boolean().optional(),
     })
     .strict(),

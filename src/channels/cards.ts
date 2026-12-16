@@ -142,6 +142,8 @@ export class CardRegistry {
         if (!approvalOptions(prompt.request).some((o) => o.id === input.action))
           throw new Error('此请求不支持所选审批范围');
         const answer = approvalAnswer(input.action as ApprovalAction);
+        if ('allow' in answer && answer.scope === 'class')
+          answer.offerId = prompt.request.approvalOffer?.id;
         batch.answer(actor.sender, answer);
         prompt.status = approvalDecisionText(answer);
       } else {

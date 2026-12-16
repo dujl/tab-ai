@@ -64,6 +64,13 @@ export function validateAnswer(request: Interaction, answer: Answer): void {
   if (request.kind === 'approval') {
     if (!('allow' in answer) || typeof answer.allow !== 'boolean')
       throw new Error('此请求需要允许或拒绝。');
+    if (
+      answer.scope === 'auto' ||
+      (answer.scope === 'class' &&
+        (!request.approvalOffer || answer.offerId !== request.approvalOffer.id)) ||
+      (answer.scope !== 'class' && answer.offerId !== undefined)
+    )
+      throw Error('不支持此授权或授权选项已失效，请刷新审批。');
     if (answer.scope !== undefined && !['once', 'session', 'auto', 'class'].includes(answer.scope))
       throw Error('无效的审批范围');
     if (
@@ -100,7 +107,10 @@ export function interactionText(request: Interaction): string {
   const commands =
     request.kind === 'approval'
       ? approvalOptions(request)
-          .map((o) => `${o.label}：/tab approve ${request.id} ${o.id}`)
+          .map(
+            (o) =>
+              `${o.label}：/tab approve ${request.id} ${o.id}${o.id === 'class' ? ' ' + request.approvalOffer?.id : ''}`,
+          )
           .join('\n')
       : `/tab answer ${request.id} ${JSON.stringify(Object.fromEntries((request.questions ?? []).map((q) => [q.id, ['你的回答']])))}`;
   return `${request.title}\n\n${questions && request.detail ? request.detail + '\n\n' : ''}${questions || (request.kind === 'approval' ? approvalSummaryText(request) + `\n完整原文：/tab inspect ${request.id}` : request.detail)}\n\n${commands}${request.elicitation && request.kind === 'question' ? `\n拒绝：/tab answer ${request.id} decline\n取消：/tab answer ${request.id} cancel` : ''}\n仅当前任务发起人可回答，${request.mode === 'async' ? 'Agent 会继续分析；在有效期内提交后回答送回原会话，未选择不会自动代答。' : '超时不会自动批准。'}`;
