@@ -156,6 +156,7 @@ test(
       await new Promise<void>((resolve) => setImmediate(resolve));
       assert.equal(f.store.events(id).filter((e) => e.type === 'turn_warning').length, 1);
       const w = view()?.warning!;
+      assert.equal(view()?.action, 'silence');
       assert.ok(w.processAlive);
       assert.ok(
         f.channel.sent.some(
@@ -164,6 +165,7 @@ test(
       );
       f.manager.handleTurnWarning(id, w.id, 'extend');
       assert.ok(view()?.warning?.extended);
+      assert.equal(view()?.action, undefined);
       assert.throws(() => f.manager.handleTurnWarning(id, w.id, 'extend'));
       f.agent.inputs[0]!.hooks.outputActivity?.();
       assert.equal(view()?.warning, undefined);

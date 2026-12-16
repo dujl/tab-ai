@@ -77,6 +77,7 @@ import {
   isTopicCountQuery,
 } from './topic-control.js';
 import { sessionParentId } from './session-hierarchy.js';
+import { projectTaskStatus } from './task-status.js';
 import { taskCatalog } from './task-catalog.js';
 import { z } from 'zod';
 import { rootTaskSchema, type TaskRecord, type TaskJob } from './task-model.js';
@@ -205,8 +206,8 @@ const HELP = `tab-ai 管理命令（不会发送给 agent）：
 /tab use <会话ID> — 切换历史会话；微信显示该会话的引用入口
 /tab to <会话ID或main> 内容 — 微信、企微、钉钉单次定向发送，不改变主会话
 /tab stop — 中断当前任务
-/tab close — 关闭会话并保留历史
-/tab open — 打开 / 恢复同一会话
+/tab close — 归档当前任务，关闭会话并保留历史
+/tab open — 取消归档，重新打开会话，不自动执行
 /tab card — 显示或刷新会话管理卡片
 /tab settings — 打开当前会话的模型 / 思考深度设置面板
 /tab relay — Agent 接力预览、确认与执行阶段（同一任务，新原生上下文）
@@ -335,6 +336,12 @@ export class Manager {
         if (!s) throw Error('会话不存在');
         return this.reports.experiences(s, q);
       },
+      presentations: () =>
+        new Map(
+          this.taskCatalog()
+            .filter((n) => n.taskId)
+            .map((n) => [n.taskId!, n.presentation!]),
+        ),
       waitingForUser: (id) => this.interactions().some((r) => r.sessionId === id),
       resolveWorkspace: (value) => sessionWorkspace(value, this.config.workspaces),
       provision: (task, message, settings) => this.provisionTask(task, message, settings),
@@ -726,17 +733,24 @@ export class Manager {
     );
   }
   taskCatalog() {
+    const sessions = this.store.list(),
+      tasks = this.store.taskRecords();
     const entries = taskCatalog(
-      this.store.list(),
-      this.store.taskRecords(),
+      sessions,
+      tasks,
       (id) => this.store.task(id, 'first'),
       (id) => this.store.latestEvent(id, 'user')?.at,
       (id) => this.store.lastProgressAt(id),
     );
-    for (const entry of entries) {
-      const warning = entry.sessionId && this.active.get(entry.sessionId)?.deadline?.alert;
-      if (warning) entry.presentation = { warning };
-    }
+    const jobs = (['running', 'pending', 'held'] as const).flatMap((state) =>
+      this.store.taskJobs(state),
+    );
+    projectTaskStatus(entries, sessions, tasks, jobs, this.interactions(), Date.now(), {
+      warning: (id) => this.active.get(id)?.deadline?.alert,
+      autoReview: this.config.taskAcceptance?.enabled !== false,
+      canRetry: (parent, child) => this.tasks.acceptance.canRequestRetry(parent, child),
+      retrying: (id) => this.tasks.recovery?.retrying(id) ?? false,
+    });
     return entries;
   }
   renameDashboardTask(key: string, title: string, expectedTitle: string) {
@@ -2808,7 +2822,7 @@ export class Manager {
         '新会话的首个任务尚未开始。请先在卡片保存附加指令，或点击“直接开始任务”；卡片不可用时可发送 /tab begin。',
       );
     if (session.status === 'closed' || this.closedSessions.has(session.id))
-      throw new Error('会话已关闭。点击卡片“打开 / 恢复”或发送 /tab open 后再继续。');
+      throw new Error('会话已关闭。请在卡片恢复会话或发送 /tab open 后再继续。');
     if (session.status === 'detached')
       throw new Error('会话已交给原生终端。退出 CLI 后发送 /tab attach 再继续。');
     if (this.active.has(session.id))
@@ -5035,7 +5049,7 @@ export class Manager {
         const current = this.store.current(latest.route)?.id === id;
         const recovery =
           (current
-            ? '在本会话发送 /tab open，或在管理卡片点击“打开 / 恢复”。'
+            ? '在本会话发送 /tab open，或在管理卡片恢复会话。'
             : `在管理卡片点击“打开 / 恢复”，或先 /tab use ${id} 再 /tab open。`) +
           '\n交付与经验报告：/tab report（自动整理中，关闭不代表目标完成）。';
         const channel = this.channels.get(latest.route.account);
@@ -5069,6 +5083,8 @@ export class Manager {
   openSession(id: string): void {
     const session = this.store.get(id);
     if (!session) throw new Error('会话不存在');
+    if (this.tasks.forSession(id)?.state === 'cancelled')
+      throw new Error('任务已取消，仅可查看历史。请创建新任务。');
     if (session.status === 'detached') throw new Error('请先退出原生终端并交回。');
     const current = this.store.current(session.route);
     if (this.active.has(id) || (current && this.active.has(current.id)))
@@ -6352,7 +6368,7 @@ export class Manager {
       if (message.managementOrigin)
         return this.sendManagement(
           message,
-          '会话已关闭，历史与原生 ID 保留；关闭不表示任务已经完成。',
+          '任务已归档，会话已关闭。历史与原生 ID 保留，验收状态不变。',
           current.id,
           'close',
           sessionHomeButtons(this.store.get(current.id), true),
@@ -6361,7 +6377,11 @@ export class Manager {
     }
     if (action === 'open') {
       this.openSession(current.id);
-      return reply('会话已打开，请继续发送消息。');
+      return reply(
+        this.tasks.forSession(current.id)?.state === 'paused'
+          ? '已取消归档，会话已打开。任务仍暂停，可用 /tab task-resume 继续。'
+          : '会话已打开，请继续发送消息。',
+      );
     }
     if (action === 'history')
       return reply(

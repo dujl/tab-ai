@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { fixture, incoming, until } from './helpers.js';
+import { completedTaskActions, composerState } from '../src/web/public/workbench.js';
 
 const result = { summary: '验收记录', artifacts: [], checks: ['全部通过'], issues: [] };
 const root = (f: ReturnType<typeof fixture>) =>
@@ -194,6 +195,32 @@ test('failed cleanup preserves completion, closes the bridge and respects an exp
   }
 });
 
+test('workbench uses one send action and explains when a delivery reopens', () => {
+  const task = { state: 'completed' };
+  assert.ok(completedTaskActions({ status: 'idle' }, task));
+  assert.ok(completedTaskActions({ status: 'idle', topicCompleted: true }, undefined));
+  for (const status of ['closed', 'detached'])
+    assert.equal(completedTaskActions({ status }, task), false);
+  assert.equal(completedTaskActions({ status: 'idle' }, { state: 'review' }), false);
+  const s = { id: 'session', status: 'idle' };
+  assert.match(composerState(s, task).hint, /退出当前版本验收/);
+  assert.match(
+    composerState(s, { ...task, revision: 2, userAcceptance: { revision: 2 } }).hint,
+    /重新打开/,
+  );
+  assert.match(composerState(s, { state: 'review' }).hint, /撤回/);
+  for (const status of ['closed', 'detached', 'waiting'])
+    assert.ok(composerState({ ...s, status }, task).disabled);
+  for (const state of ['paused', 'cancelled']) assert.ok(composerState(s, { state }).disabled);
+  assert.ok(composerState(s, { state: 'waiting' }, [{ sessionId: s.id }]).disabled);
+  assert.ok(
+    !composerState(s, { state: 'waiting' }, [{ sessionId: s.id, expiresAt: 1 }], 2).disabled,
+  );
+  assert.ok(composerState({ ...s, status: 'running' }, { executionMode: 'interactive' }).disabled);
+  assert.match(composerState({ ...s, status: 'running' }, { state: 'running' }).hint, /排队/);
+  assert.ok(!composerState(s, { state: 'waiting' }).disabled);
+});
+
 test('a retained Codex worker exits on completion and the next question resumes the same thread in a new process', async () => {
   const { copyFileSync, chmodSync, readFileSync } = await import('node:fs');
   const { join } = await import('node:path');
@@ -240,4 +267,75 @@ test('a retained Codex worker exits on completion and the next question resumes 
     await f.cleanup();
     await adapter.close();
   }
+});
+
+test('the workbench filters use the same single task status as the tree and headings', async () => {
+  const { taskDisplayState, taskStatusLabels, taskStatusDetail } =
+    await import('../src/web/public/workbench.js');
+  const { filterSessionTree } = await import('../src/web/public/dashboard.js');
+  const { taskLabels } = await import('../src/core/task-status.js');
+  assert.deepEqual(taskStatusLabels, taskLabels);
+  assert.deepEqual(Object.values(taskStatusLabels), [
+    '待开始',
+    '进行中',
+    '待我处理',
+    '已暂停',
+    '已完成',
+    '已归档',
+  ]);
+  const cases = [
+    ['provisioning', 'idle', 'active'],
+    ['needs_goal', 'idle', 'ready'],
+    ['queued', 'idle', 'active'],
+    ['waiting', 'idle', 'paused'],
+    ['running', 'running', 'active'],
+    ['running', 'waiting', 'paused'],
+    ['active', 'error', 'attention'],
+    ['active', 'interrupted', 'attention'],
+    ['cancelled', 'idle', 'archived'],
+    ['blocked', 'idle', 'attention'],
+    ['review', 'idle', 'paused'],
+    ['paused', 'idle', 'paused'],
+    ['active', 'detached', 'paused'],
+    ['active', 'closed', 'archived'],
+    ['paused', 'closed', 'archived'],
+    ['completed', 'idle', 'completed'],
+    ['completed', 'closed', 'archived'],
+    ['cancelled', 'closed', 'archived'],
+  ];
+  const nodes = new Map();
+  for (const [goalState, status, expected] of cases) {
+    const n = { record: { goalState }, session: { status }, key: goalState + status };
+    const displayState = taskDisplayState(n);
+    assert.equal(displayState, expected, n.key);
+    nodes.set(n.key, { ...n, displayState });
+  }
+  for (const key of Object.keys(taskStatusLabels)) {
+    const { matches } = filterSessionTree({ nodes }, { displayState: key });
+    assert.deepEqual(
+      [...matches],
+      cases.filter((c) => c[2] === key).map((c) => c[0] + c[1]),
+    );
+  }
+  const review = {
+    record: { goalState: 'review', acceptance: { state: 'running' } },
+    session: { status: 'idle' },
+  };
+  assert.equal(taskDisplayState(review), 'active');
+  assert.match(taskStatusDetail(review), /验收中/);
+  assert.equal(taskDisplayState(review, true), 'attention');
+  assert.equal(
+    taskDisplayState({
+      ...review,
+      record: { goalState: 'review', acceptance: { state: 'blocked', retryable: true } },
+    }),
+    'active',
+  );
+  assert.equal(
+    taskDisplayState({
+      ...review,
+      record: { goalState: 'review', acceptance: { state: 'blocked', retryable: false } },
+    }),
+    'attention',
+  );
 });

@@ -1,3 +1,4 @@
+import { statusText, type TaskPresentation } from './task-status.js';
 import { randomUUID } from 'node:crypto';
 import type { Store } from './store.js';
 import { lessonExcerpts } from './report-model.js';
@@ -43,6 +44,7 @@ function userTriggered(job: TaskJob): boolean {
 }
 
 interface Host {
+  presentations?(): Map<string, TaskPresentation>;
   acceptanceOptions?():
     { enabled?: boolean; maxAttempts?: number; maxReworks?: number } | undefined;
   prepare?(
@@ -273,12 +275,14 @@ export class Tasks {
     const task = this.forSession(sessionId),
       root = task && this.store.taskRecord(task.rootId);
     if (!task || !root) return undefined;
-    const counts = this.heldJobCounts();
+    const counts = this.heldJobCounts(),
+      status = this.host.presentations?.();
     return {
-      current: { ...task, heldJobs: counts.get(task.id) ?? 0 },
-      root: { ...root, heldJobs: counts.get(root.id) ?? 0 },
+      current: { ...task, presentation: status?.get(task.id), heldJobs: counts.get(task.id) ?? 0 },
+      root: { ...root, presentation: status?.get(root.id), heldJobs: counts.get(root.id) ?? 0 },
       tasks: this.descendants(task).map((t) => ({
         ...t,
+        presentation: status?.get(t.id),
         heldJobs: counts.get(t.id) ?? 0,
         waitingForUser: !!t.sessionId && this.store.get(t.sessionId)?.status === 'waiting',
       })),
@@ -369,7 +373,15 @@ export class Tasks {
   tree(task: TaskRecord): TaskRecord[] {
     return this.store.taskRecords().filter((t) => t.rootId === task.rootId);
   }
+  private statusFormatter() {
+    const current = this.host.presentations?.();
+    return (task: TaskRecord) => {
+      const p = current?.get(task.id);
+      return p ? statusText(p) : taskStatusName(task);
+    };
+  }
   describeBranch(sessionId: string): string {
+    const format = this.statusFormatter();
     const task = this.forSession(sessionId);
     if (!task || !this.host.authorized({ id: '', text: '', route: task.route }))
       throw Error('无权查看此任务分支');
@@ -379,7 +391,7 @@ export class Tasks {
       items
         .map(
           (t) =>
-            `${t.id === task.id ? '' : '↳ '}${t.title} · ${taskStatusName(t)}\n目标：${t.objective || '待明确'}\n任务 ID：${t.id}\n${this.heldSummary(t.id).join('\n')}\n${t.result ? `已提交成果：${t.result.summary.slice(0, 800)}` : t.progress ? `阶段进度：${t.progress.summary.slice(0, 800)}` : '尚未提交成果。'}`,
+            `${t.id === task.id ? '' : '↳ '}${t.title} · ${format(t)}\n目标：${t.objective || '待明确'}\n任务 ID：${t.id}\n${this.heldSummary(t.id).join('\n')}\n${t.result ? `已提交成果：${t.result.summary.slice(0, 800)}` : t.progress ? `阶段进度：${t.progress.summary.slice(0, 800)}` : '尚未提交成果。'}`,
         )
         .join('\n\n')
     );
@@ -1639,7 +1651,7 @@ export class Tasks {
   describeSelf(task: TaskRecord): string {
     return [
       '【tab-ai 当前任务】',
-      `${task.title} · ${taskStatusName(task)}`,
+      `${task.title} · ${this.statusFormatter()(task)}`,
       `任务 ID：${task.id}`,
       ...(needsUserAcceptance(task) ? [this.acceptanceHint(task).trim()] : []),
       ...(task.error ? [task.error] : []),
@@ -1651,10 +1663,11 @@ export class Tasks {
     ].join('\n');
   }
   describe(task: TaskRecord): string {
+    const format = this.statusFormatter();
     return `【tab-ai 任务树】\n${this.descendants(task)
       .map(
         (t) =>
-          `${t.id === task.id ? '' : '↳ '}${t.title} · ${taskStatusName(t)}\n任务 ID：${t.id}\n${this.acceptanceHint(t)}${t.error ? `${t.error}\n` : ''}${this.heldSummary(
+          `${t.id === task.id ? '' : '↳ '}${t.title} · ${format(t)}\n任务 ID：${t.id}\n${this.acceptanceHint(t)}${t.error ? `${t.error}\n` : ''}${this.heldSummary(
             t.id,
           )
             .map((line) => `${line}\n`)
