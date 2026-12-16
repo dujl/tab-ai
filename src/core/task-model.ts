@@ -1,4 +1,5 @@
 import { agentKindSchema } from './agent-kind.js';
+import { agentSettingsSchema } from './session-settings.js';
 import { reportDraftSchema } from './report-model.js';
 import { z } from 'zod';
 import type { AgentKind, Route } from './types.js';
@@ -67,6 +68,9 @@ export interface TaskRecord {
   link?: string;
   waitingForUser?: boolean;
   error?: string;
+  failure?: import('./task-failure.js').TaskFailure;
+  recoveries?: import('./task-failure.js').TaskRecoveryAttempt[];
+  diagnosticInputs?: { text: string; at: number; key?: string }[];
   // Lifetime count retained for diagnostics and legacy databases, not a dispatch limit.
   autoTurns: number;
   automaticTurns?: number;
@@ -79,6 +83,24 @@ export const AUTOMATIC_TASK_TURN_LIMIT = 40;
 export const LEGACY_TASK_TURN_LIMIT_ERROR = '自动执行已达到 40 轮上限，请人工检查任务范围。';
 
 export interface TaskJob {
+  outcome?: 'failed' | 'interrupted' | 'completed' | 'timed-out';
+  supersededBy?: string;
+  recoveryId?: string;
+  recoveryTarget?: {
+    sessionId: string;
+    stageId?: string;
+    revision: number;
+    callerId: string;
+    callerStageId?: string;
+  };
+  control?: {
+    kind: 'child_failed';
+    childId: string;
+    failureId: string;
+    parentStageId?: string;
+    childStageId?: string;
+    childRevision?: number;
+  };
   entry?: {
     id: string;
     version: number;
@@ -123,6 +145,7 @@ export const childTaskSchema = z
     criteria: z.string().min(1).max(4000),
     context: z.string().max(16000).default(''),
     agent: agentKindSchema.optional(),
+    settings: agentSettingsSchema.optional(),
     workspace: z
       .string()
       .min(1)

@@ -419,6 +419,7 @@ export function taskRecoveryState(session, task) {
     !session.operation &&
     !['running', 'waiting', 'closed', 'detached'].includes(session.status);
   let text = '';
+  let action = 'resume';
   if (needed) {
     text =
       task.state === 'paused'
@@ -428,14 +429,53 @@ export function taskRecoveryState(session, task) {
           : '上轮未完成。核对执行记录后，可点击“继续任务”继续此任务。';
     if (session?.status === 'closed') text = '请先打开本会话，再点击“继续任务”。';
     if (session?.status === 'detached') text = '请先从原生终端交回会话，再点击“继续任务”。';
+    const failure = task.failure;
+    if (failure && canResume) {
+      action =
+        failure.kind === 'model'
+          ? 'model'
+          : failure.kind === 'auth'
+            ? 'diagnose'
+            : failure.effects === 'unknown'
+              ? 'reconcile'
+              : failure.kind === 'transient'
+                ? 'retry'
+                : 'resume';
+      text =
+        action === 'model'
+          ? `当前模型 ${failure.model || '原生默认模型'} 不可用。请修正模型后继续。`
+          : action === 'reconcile'
+            ? '上轮操作结果可能已生效，请说明已核对的执行结果和恢复位置，再继续。'
+            : action === 'diagnose'
+              ? '登录或授权存在问题，请先诊断并处理所缺配置。'
+              : failure.message || text;
+    }
   }
-  return { needed, canResume, text };
+  return { needed, canResume, text, action };
 }
 
 export function taskEventText(event) {
   return event.type === 'error' && event.text === '服务正在关闭'
     ? '该轮因服务重启中断。请根据当前任务状态明确继续。'
     : event.text;
+}
+
+export function createRecoveryEvidenceDrafts() {
+  const drafts = new Map();
+  let current;
+  const key = (sessionId, failureId) => JSON.stringify([sessionId, failureId]);
+  return {
+    matches(sessionId, failureId) {
+      return current === key(sessionId, failureId);
+    },
+    select(sessionId, failureId) {
+      current = key(sessionId, failureId);
+      return drafts.get(current) || '';
+    },
+    save(text) {
+      if (current) drafts.set(current, text);
+    },
+  };
 }
 
 function setupCreation({

@@ -187,6 +187,9 @@ export class AgentRelay {
     session.settingsRevision = (session.settingsRevision ?? 0) + 1;
     for (const key of [
       'nativeId',
+      'modelFallback',
+      'executionConfig',
+      'taskToolsSchema',
       'tokenUsage',
       'tokenLedger',
       'contextUsageInvalidated',
@@ -219,6 +222,16 @@ export class AgentRelay {
     if (session.taskId) {
       const task = this.store.taskRecord(session.taskId)!;
       task.agent = stage.agent;
+      if (task.failure) {
+        this.store.event(
+          id,
+          'task_failure_archived',
+          JSON.stringify({ reason: 'agent-stage-changed', failure: task.failure }),
+        );
+        delete task.failure;
+        delete task.error;
+        if (task.state === 'blocked') task.state = 'waiting';
+      }
       this.store.saveTask(task);
     }
   }

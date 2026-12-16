@@ -29,18 +29,22 @@ test('defaults allow long active turns and explicit total limits remain unchange
   }
 });
 
-test('manager keeps active native work alive beyond the idle window', async () => {
+test('manager keeps active native work alive beyond the idle window', async (t) => {
   const f = fixture();
+  // Model regular native progress independently of the CI runner's scheduling latency.
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
   f.config.turnIdleTimeoutMs = 400;
   f.agent.handler = async (run) => {
     run.hooks.nativeId('same-native');
     for (let i = 0; i < 10; i++) {
-      await delay(100, undefined, { signal: run.signal });
+      t.mock.timers.tick(100);
+      run.signal.throwIfAborted();
       if (i % 5 === 0) run.hooks.activity?.('Native progress');
       if (i % 5 === 1) run.hooks.tool?.({ id: 'test-tool', name: 'tests', status: 'running' });
       if (i % 5 === 2) run.hooks.usage?.({ source: 'codex', contextTokens: i + 1 });
       if (i % 5 === 3) run.hooks.text('Progress saved');
       if (i % 5 === 4) run.hooks.outputActivity?.();
+      await new Promise<void>((resolve) => setImmediate(resolve));
     }
   };
   try {

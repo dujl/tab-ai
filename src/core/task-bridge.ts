@@ -4,6 +4,7 @@ import type { Tasks } from './tasks.js';
 import { topicReportSchema } from './topic-control.js';
 import { capabilityBridge } from './capability-bridge.js';
 import { reportDraftSchema } from './report-model.js';
+import { recoveryInputSchema } from './task-recovery.js';
 
 export async function taskBridge(
   tasks: Tasks,
@@ -131,6 +132,31 @@ export async function taskBridge(
               input.accept,
               input.feedback,
             );
+          }),
+      );
+      mcp.registerTool(
+        'task_diagnose',
+        {
+          description:
+            '诊断自己的任务或直接子任务的失败原因、有效模型和恢复动作；失败诊断不是成果回传，不循环轮询。',
+          inputSchema: { taskId: z.string().uuid() },
+        },
+        (input) => call(() => tasks.diagnose(sessionId, input.taskId)),
+      );
+      mcp.registerTool(
+        'task_recover',
+        {
+          description:
+            '按 task_diagnose 的 failureId、expectedStageId、expectedRevision 对自己的任务或直接子任务进行受限恢复。使用稳定 key；默认模型只用于未显式指定模型的故障，未知副作用必须先提供对账结果。请求登记不代表执行成功。',
+          inputSchema: { taskId: z.string().uuid(), ...recoveryInputSchema.shape },
+        },
+        (input) =>
+          call(() => {
+            const { taskId, ...request } = input;
+            return tasks.recover(sessionId, taskId, request, () => {
+              signal.throwIfAborted();
+              authorize?.();
+            });
           }),
       );
       mcp.registerTool(
