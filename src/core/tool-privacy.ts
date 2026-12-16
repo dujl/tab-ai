@@ -51,12 +51,16 @@ export function sanitizeToolActivity(tool: ToolActivity, max = 8000): ToolActivi
   return {
     ...tool,
     name: redactToolText(tool.name, 100),
+    ...(tool.executionCommand === undefined
+      ? {}
+      : { executionCommand: redactToolText(tool.executionCommand, max) }),
     ...(tool.input === undefined ? {} : { input: redactToolText(tool.input, max) }),
     ...(tool.output === undefined ? {} : { output: redactToolText(tool.output, max) }),
   };
 }
 
 export function toolSummary({
+  executionCommand: _executionCommand,
   input: _input,
   output: _output,
   ...summary

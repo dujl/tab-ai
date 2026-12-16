@@ -180,6 +180,7 @@ const HELP = `tab-ai 管理命令（不会发送给 agent）：
 /tab tasks — 查看本任务树或本聊天的主任务
 /tab work — 我的任务、聊天接续、分支与待办
 /tab task-to <任务短ID> 内容 — 定向补充要求
+/tab task-accept <主任务ID> <交付版本> — 验收指定版本并归入历史
 /tab task-pause|task-resume|task-cancel [任务ID] — 暂停、继续或取消任务树
 /tab new [codex|claude|opencode|traecli|agy|pi] [工作区别名] — 飞书新建独立话题与会话
 /tab topic [codex|claude|opencode|traecli|agy|pi] [工作区别名] — 同 /tab new
@@ -233,6 +234,7 @@ export class Manager {
       controller: AbortController;
       promise: Promise<void>;
       kind?: 'compact';
+      followUp?: boolean;
       interruptRequested?: boolean;
       nextJobId?: string;
       deadline?: TurnDeadline;
@@ -258,6 +260,7 @@ export class Manager {
   private downloading = new Set<string>();
   private childCreations = new Map<string, Promise<Session>>();
   private taskBridges = new Map<string, Promise<Awaited<ReturnType<typeof taskBridge>>>>();
+  private releasing = new Map<string, Promise<void>>();
   private publishingTaskEntries = new Set<string>();
   private topicDraftHandlers = new Map<string, (input: unknown) => unknown>();
   private testHandlers = new Map<string, (input: TestSelection) => Promise<unknown>>();
@@ -318,6 +321,7 @@ export class Manager {
     for (const session of store.list())
       if (session.status === 'closed') this.closedSessions.add(session.id);
     this.tasks = new Tasks(store, {
+      acceptanceOptions: () => config.taskAcceptance,
       prepare: (agent, workspace, settings) =>
         this.tasks.recovery!.prepare(agent, workspace, settings),
       failed: (task) => this.tasks.recovery!.automatic(task.id),
@@ -334,10 +338,24 @@ export class Manager {
       waitingForUser: (id) => this.interactions().some((r) => r.sessionId === id),
       resolveWorkspace: (value) => sessionWorkspace(value, this.config.workspaces),
       provision: (task, message, settings) => this.provisionTask(task, message, settings),
-      run: (session, text, notifyEntry) =>
-        this.start(session, { id: randomUUID(), text, route: session.route, notifyEntry }),
+      completed: (id) => this.releaseCompleted(id),
+      run: (session, text, notifyEntry, taskCoordination, followUp) =>
+        this.start(
+          session,
+          {
+            id: randomUUID(),
+            text,
+            route: session.route,
+            notifyEntry,
+            taskCoordination,
+          },
+          followUp,
+        ),
       active: (id) =>
-        this.active.has(id) || this.publishingTaskEntries.has(id) || !!this.relay?.locked(id),
+        this.active.has(id) ||
+        this.releasing.has(id) ||
+        this.publishingTaskEntries.has(id) ||
+        !!this.relay?.locked(id),
       capacity: () => !this.closing && this.active.size < this.config.maxConcurrentRuns,
       interrupt: (id) => {
         this.interruptRun(id, new Error('任务已暂停或取消'));
@@ -390,14 +408,7 @@ export class Manager {
         )
           throw Error('此任务仍有待执行输入，请先处理队列再接力');
       },
-      release: async (id, agent) => {
-        await agents[agent].release?.(id);
-        const bridge = this.taskBridges.get(id);
-        if (bridge) {
-          await (await bridge).close();
-          this.taskBridges.delete(id);
-        }
-      },
+      release: (id, agent) => this.releaseRuntime(id, agent),
       refresh: (id) => this.controls?.refresh(id),
       changed: (id) => {
         this.cancelAsyncQuestions(id);
@@ -436,6 +447,7 @@ export class Manager {
         );
       },
       authorized: (s) => this.authorized({ id: '', text: '', route: s.route }),
+      completed: (id) => this.releaseCompleted(id),
       active: (id) => this.active.has(id) || this.relay.locked(id),
       capacity: () => !this.closing && this.active.size < this.config.maxConcurrentRuns,
       run: (s, job, text) =>
@@ -2738,7 +2750,43 @@ export class Manager {
       this.downloading.delete(session.id);
     }
   }
-  private start(session: Session, message: Incoming): void {
+  // Completion can arrive inside a turn (root report), or much later in
+  // another session (parent review). Never tear down a live turn's tools.
+  private releaseCompleted(id: string): void {
+    if (this.closing || this.active.has(id) || this.releasing.has(id) || !this.taskBridges.has(id))
+      return;
+    const session = this.store.get(id);
+    if (!session || ['closed', 'detached'].includes(session.status) || this.relay.locked(id))
+      return;
+    void this.releaseRuntime(id, session.agent).catch(() => {
+      this.store.event(id, 'system', '任务已完成，部分运行资源释放失败。历史和交付结果已保留。');
+    });
+  }
+
+  private releaseRuntime(id: string, agent: AgentKind): Promise<void> {
+    const pending = this.releasing.get(id);
+    if (pending) return pending;
+    const bridge = this.taskBridges.get(id);
+    this.taskBridges.delete(id);
+    const release = (async () => {
+      try {
+        await this.agents[agent].release?.(id);
+      } finally {
+        if (bridge) await (await bridge).close();
+      }
+    })().finally(() => {
+      this.releasing.delete(id);
+      this.tasks.kick();
+    });
+    this.releasing.set(id, release);
+    return release;
+  }
+
+  private start(
+    session: Session,
+    message: Incoming,
+    followUp = !session.taskId && !!session.topicCompleted && !message.topicUpdateId,
+  ): void {
     const persisted = this.store.get(session.id);
     if (
       !persisted ||
@@ -2786,12 +2834,14 @@ export class Manager {
     }
     this.channels.get(message.route.account)?.recordSessionMessage?.(message, session);
     const controller = new AbortController();
-    const entry = { controller, promise: Promise.resolve() };
+    const entry = { controller, promise: Promise.resolve(), followUp };
     this.active.set(session.id, entry);
     const ownsTurn = () => this.active.get(session.id) === entry;
     entry.promise = (async () => {
       let outcome: TaskTurnOutcome = 'failed';
       try {
+        const pendingRelease = this.releasing.get(session.id);
+        if (pendingRelease) await pendingRelease.catch(() => {});
         if (persisted.pendingExecutionPolicy)
           await this.applyPendingExecutionPolicy(session.id, ownsTurn);
         if (!controller.signal.aborted) outcome = await this.execute(session, message, controller);
@@ -2827,6 +2877,8 @@ export class Manager {
           const taskError = this.taskErrors.get(session.id);
           this.taskErrors.delete(session.id);
           this.tasks.turnFinished(session.id, outcome, taskError, handoff ? nextJobId : undefined);
+          if (!session.taskId && this.store.get(session.id)?.topicCompleted)
+            this.releaseCompleted(session.id);
           this.topics.turnFinished(message.topicUpdateId, outcome === 'completed');
         }
       }
@@ -2881,7 +2933,9 @@ export class Manager {
       runId: progress.runId,
       stageId: session.currentStageId,
       agent: session.agent,
-      title: taskTitle(message.text),
+      title: message.taskCoordination
+        ? `${message.taskCoordination.kind === 'review' ? '验收' : '协调'}：${message.taskCoordination.title}`
+        : taskTitle(message.text),
       startedAt: Date.now(),
     };
     const deadline = new TurnDeadline(
@@ -2950,13 +3004,24 @@ export class Manager {
     session.status = 'running';
     this.save(session);
     // save() merges coordinator changes, including policies applied before this turn.
-    if (!session.taskId && sessionParentId(session) && !message.topicReportRequested)
+    const followUp = this.active.get(session.id)?.followUp;
+    if (
+      !session.taskId &&
+      (sessionParentId(session) || session.topicCompleted) &&
+      !message.topicReportRequested
+    )
       this.topics.beginWork(session);
     this.beginUsage(session.id, run.runId, 'turn');
     const userEvent = this.store.event(
       session.id,
-      message.topicUpdateId ? 'topic_summary_input' : 'user',
-      message.text,
+      message.taskCoordination
+        ? 'task_coordination'
+        : message.topicUpdateId
+          ? 'topic_summary_input'
+          : 'user',
+      message.taskCoordination
+        ? `${message.taskCoordination.kind === 'review' ? '开始验收' : '继续协调'}：${message.taskCoordination.title}${message.taskCoordination.revision ? `（第 ${message.taskCoordination.revision} 版）` : ''}`
+        : message.text,
     );
     this.store.event(session.id, 'agent_run', JSON.stringify({ ...run, status: 'running' }));
     this.controls.refresh(session.id);
@@ -2987,6 +3052,9 @@ export class Manager {
           : userText) +
         (session.taskId ? this.tasks.context(session.id) : this.topics.context(session)) +
         this.reports.context(session) +
+        (followUp
+          ? '\n\n【任务已重新打开】用户针对上次交付发来了新消息。询问原因时先核对事实并回答，提出工作要求时按要求继续。消息本身不扩大权限，整体目标完成后提交新版本，等待重新验收。'
+          : '') +
         (message.topicReportRequested
           ? '\n\n【本轮用户明确要求向主会话汇报】请归纳当前话题已有成果并调用 topic_report；若只是阶段进度，仍使用 kind=progress。此许可仅限本轮，不能宣称整个话题已完成。无需重做已有研究。'
           : '');
@@ -3130,8 +3198,12 @@ export class Manager {
           ? this.store.stages.get(session.currentStageId)?.inputReportId
           : undefined,
         userEventId: userEvent.id,
-        userText: message.text,
-        origin: message.topicUpdateId ? 'child-report' : 'user',
+        userText: message.taskCoordination ? userEvent.text : message.text,
+        origin: message.taskCoordination
+          ? 'task-coordination'
+          : message.topicUpdateId
+            ? 'child-report'
+            : 'user',
         agent: session.agent,
         nativeId: session.nativeId,
         workspace: session.workspace,
@@ -4939,7 +5011,7 @@ export class Manager {
     this.trackInteraction(
       (async () => {
         await this.active.get(id)?.promise;
-        await this.agents[session.agent].release?.(id);
+        await this.releaseRuntime(id, session.agent);
       })(),
     );
     const closeEvent = this.store.event(id, 'system', '会话已关闭；历史和原生会话 ID 已保留。');
@@ -5637,6 +5709,20 @@ export class Manager {
         roots.map((t) => this.tasks.describe(t)).join('\n\n') ||
           '暂无任务树；用 /tab task 任务目标 创建。',
       );
+    }
+    if (action === 'task-accept') {
+      const [id, revision] = args;
+      if (args.length !== 2 || !id || !revision || !/^[1-9]\d*$/.test(revision))
+        throw Error('请先用 /tab tasks 核对交付，发送 /tab task-accept <主任务ID> <交付版本>。');
+      const target = this.chatTask(message, id);
+      if (
+        !sameChat(target.route, message.route) ||
+        !target.sessionId ||
+        this.store.current(target.route)?.id !== target.sessionId
+      )
+        throw Error('任务所属聊天、用户或绑定已变化。');
+      const accepted = this.tasks.acceptRoot(target.id, Number(revision), 'chat');
+      return reply(`已验收「${accepted.title}」第 ${accepted.revision} 版，已归入历史。`);
     }
     if (['task-status', 'task-cancel', 'task-pause', 'task-resume', 'task-to'].includes(action)) {
       const task = this.chatTask(message, args[0]);
@@ -6553,6 +6639,7 @@ export class Manager {
   }
   async idle(): Promise<void> {
     await Promise.all([...this.active.values()].map((a) => a.promise));
+    await Promise.allSettled(this.releasing.values());
   }
   async close(): Promise<void> {
     clearInterval(this.relayQueueTimer);

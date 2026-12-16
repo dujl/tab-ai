@@ -35,6 +35,13 @@ export interface Incoming {
   receivedAt?: number;
   // Server-issued navigation context; never accepted from transport payloads.
   managementOrigin?: string;
+  taskCoordination?: {
+    kind: 'review' | 'advance' | 'failure';
+    title: string;
+    taskId?: string;
+    revision?: number;
+    reportId?: string;
+  };
   notifyEntry?: string;
   // Metadata for a historical resource, relative to this request's history snapshot.
   attachmentContext?: { sentAt: number; messagesBefore: number };
@@ -206,6 +213,8 @@ export type Answer =
 export interface ToolActivity {
   id: string;
   name: string;
+  /** Native command without presentation metadata such as the working directory. */
+  executionCommand?: string;
   status: 'running' | 'waiting' | 'blocked' | 'completed' | 'failed' | 'interrupted' | 'unknown';
   input?: string;
   output?: string;

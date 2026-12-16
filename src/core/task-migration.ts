@@ -111,6 +111,12 @@ export function unifiedTaskPlan(
       parent ? visit(parent) : undefined,
     );
     if (existing?.state === 'cancelled') task.state = 'cancelled';
+    if (
+      existing?.userAcceptance?.revision === task.revision &&
+      task.state === 'completed' &&
+      !task.parentId
+    )
+      task.userAcceptance = existing.userAcceptance;
     result.set(session.id, task);
     visiting.delete(session.id);
     return task;

@@ -31,6 +31,7 @@ export const taskResultSchema = z
     checks: z.array(z.string().max(1000)).max(30),
     issues: z.array(z.string().max(1000)).max(30),
     handoff: reportDraftSchema.optional(),
+    remainingWork: z.array(z.string().max(2000)).max(30).optional(),
   })
   .strict();
 export type TaskResult = z.infer<typeof taskResultSchema>;
@@ -66,6 +67,24 @@ export interface TaskRecord {
   state: TaskState;
   revision: number;
   result?: TaskResult;
+  // Scheduler completion stops automatic work. Only an explicit user decision
+  // on this delivery revision allows the root to leave the workbench.
+  userAcceptance?: { revision: number; at: number; source: 'dashboard' | 'chat' };
+  acceptance?: import('./task-acceptance.js').TaskAcceptanceRecord;
+  acceptanceReworks?: { epoch: string; count: number };
+  goalStartedWork?: boolean;
+  // A legacy follow-up has already run. Wait for fresh input before advancing.
+  followUpAnswered?: boolean;
+  goalStalls?: { epoch: string; count: number };
+  advancement?: {
+    fingerprint: string;
+    jobId: string;
+    attempts: number;
+    stalled: number;
+    lastEvidence?: string;
+    state: 'queued' | 'running' | 'passed' | 'blocked';
+    reason?: string;
+  };
   link?: string;
   waitingForUser?: boolean;
   error?: string;
@@ -80,10 +99,27 @@ export interface TaskRecord {
   /** Explicit task actions which need not produce a transcript entry. */
   lastActionAt?: number;
 }
+export function needsUserAcceptance(task: TaskRecord): boolean {
+  return (
+    !task.parentId && task.state === 'completed' && task.userAcceptance?.revision !== task.revision
+  );
+}
+
+export function taskStatusName(task: TaskRecord): string {
+  return needsUserAcceptance(task) ? '待用户验收' : taskStateNames[task.state];
+}
+
 export const AUTOMATIC_TASK_TURN_LIMIT = 40;
+// Legacy explicit prefix, still recognized by the versioned rework endpoint.
+export function isTaskFollowUp(text: string): boolean {
+  return /^\s*追问[：:]\s*\S/u.test(text);
+}
 export const LEGACY_TASK_TURN_LIMIT_ERROR = '自动执行已达到 40 轮上限，请人工检查任务范围。';
 
 export interface TaskJob {
+  followUp?: boolean;
+  acceptance?: import('./task-acceptance.js').AcceptanceJob;
+  advancement?: { fingerprint: string; stageId?: string; revision: number };
   outcome?: 'failed' | 'interrupted' | 'completed' | 'timed-out';
   supersededBy?: string;
   // Selected by the user to run next, without changing its creation time.

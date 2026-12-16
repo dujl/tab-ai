@@ -209,6 +209,13 @@ export class TaskRecovery {
     };
     const initial = check(),
       failure = initial.t.failure!;
+    if (
+      caller !== initial.s.id &&
+      initial.t.goalStalls &&
+      initial.t.goalStalls.epoch === this.tasks.userWorkEpoch(taskId) &&
+      initial.t.goalStalls.count > 2
+    )
+      throw Error('该子目标多次自动接续仍无进展，需要明确新的用户要求或处理决定。');
     const budget =
       input.action === 'retry' && failure.kind === 'transient'
         ? (this.options.transientRetries ?? 3)

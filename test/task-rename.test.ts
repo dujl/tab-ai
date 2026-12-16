@@ -4,7 +4,7 @@ import { fixture, incoming, until } from './helpers.js';
 import { createDashboard } from '../src/web/server.js';
 import { Store } from '../src/core/store.js';
 
-test('rename updates the task, session and search together without disturbing the branch or delivery', async (t) => {
+test('rename updates the task, session and search together without disturbing the branch or acceptance', async (t) => {
   const f = fixture();
   const server = createDashboard(f.manager, 'secret');
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -57,12 +57,14 @@ test('rename updates the task, session and search together without disturbing th
     checks: ['通过'],
     issues: [],
   });
+  const accepted = f.manager.tasks.acceptRoot(report.id, report.revision, 'dashboard');
   f.manager.renameDashboardTask(completed.key, '归档记录', completed.title);
   const renamed = f.store.taskRecord(report.id)!;
-  assert.equal(renamed.revision, report.revision);
-  assert.equal(renamed.state, report.state);
-  assert.equal(renamed.objective, report.objective);
-  assert.deepEqual(renamed.result, report.result);
+  assert.deepEqual(renamed.userAcceptance, accepted.userAcceptance);
+  assert.equal(renamed.revision, accepted.revision);
+  assert.equal(renamed.state, accepted.state);
+  assert.equal(renamed.objective, accepted.objective);
+  assert.deepEqual(renamed.result, accepted.result);
   assert.equal(f.agent.inputs.length, 0);
 });
 

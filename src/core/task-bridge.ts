@@ -84,7 +84,7 @@ export async function taskBridge(
         'task_list',
         {
           description:
-            '查看自己的任务及直接子任务的状态、结果版本和验收条件。不要循环轮询；子任务保存成果不自动唤醒本会话。',
+            '查看自己的任务及直接子任务的状态、结果版本和验收条件。不要循环轮询；正式交付就绪后自动安排本会话验收，按指定版本独立核验。',
           inputSchema: {},
         },
         () =>
@@ -110,7 +110,7 @@ export async function taskBridge(
         'task_report',
         {
           description:
-            '保存当前任务整体目标的结构化成果；普通追问只在当前会话回复。子任务成果保存为待父任务验收，不自动回传或唤醒父任务。',
+            '保存当前任务整体目标的结构化成果。追问后需核对遗留事项，整体完成时提交新版本。子任务成功结束本轮并生成报告后自动安排父任务验收。阶段总结用 task_progress。',
           inputSchema: taskResultSchema.shape,
         },
         (input) =>

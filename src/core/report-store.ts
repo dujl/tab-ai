@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import type { Session } from './types.js';
-import type { TaskRecord } from './task-model.js';
+import { needsUserAcceptance, type TaskRecord } from './task-model.js';
 import type { SessionReport } from './report-model.js';
 export const reportScope = (session: Pick<Session, 'route'>) =>
   JSON.stringify([
@@ -56,13 +56,15 @@ export class ReportStore {
       state: 'pending',
       quality: 'pending',
       outcome:
-        task?.state === 'completed'
-          ? 'completed'
-          : task?.state === 'review'
-            ? 'submitted'
-            : task?.state === 'cancelled'
-              ? 'cancelled'
-              : 'incomplete',
+        task && needsUserAcceptance(task)
+          ? 'submitted'
+          : task?.state === 'completed'
+            ? 'completed'
+            : task?.state === 'review'
+              ? 'submitted'
+              : task?.state === 'cancelled'
+                ? 'cancelled'
+                : 'incomplete',
       ...(task?.result ? { taskResult: structuredClone(task.result) } : {}),
       createdAt: now,
       updatedAt: now,

@@ -2411,6 +2411,34 @@ aside .session-list {
   border-bottom: 1px solid var(--line);
   margin-bottom: 10px;
 }
+.root-review {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 12px;
+  margin: 6px 0;
+  background: var(--accent-soft);
+  border-radius: 8px;
+  font-size: 13px;
+}
+.root-review span {
+  flex: 1 1 210px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.root-review button {
+  padding: 7px 12px;
+}
+@media (max-width: 600px) {
+  .root-review:has(#root-review-rework:not([hidden])) span {
+    flex-basis: 100%;
+  }
+  .root-review:has(#root-review-rework:not([hidden])) button {
+    flex: 1 0 auto;
+  }
+}
 .task-context-bar {
   display: flex;
   align-items: center;

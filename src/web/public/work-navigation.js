@@ -6,29 +6,55 @@ export const recentAt = (n) =>
   Math.max(created(n), n.record?.lastUserAt || 0, n.record?.lastProgressAt || 0);
 export const byProgress = (a, b) => recentAt(b) - recentAt(a) || a.key.localeCompare(b.key);
 export const compareCreated = (a, b) => created(a) - created(b) || a.key.localeCompare(b.key);
-export const isHistory = (n) =>
+// Older servers also return completed for an Agent's own delivery. A missing
+// user decision is never implicit acceptance, even if the session was closed.
+export const awaitingUserReview = (task) =>
+  !!task &&
+  !task.parentId &&
+  task.state === 'completed' &&
+  (!task.userAcceptance || task.userAcceptance.revision !== task.revision);
+export const isArchived = (n) =>
   n.session?.status === 'closed' ||
-  ['cancelled', 'completed'].includes(n.record?.goalState ?? n.task?.state);
+  n.task?.state === 'cancelled' ||
+  n.record?.goalState === 'cancelled' ||
+  ['archived', 'closed', 'cancelled'].includes(n.record?.presentation?.state);
+export function isHistory(n) {
+  // History also lists closed conversations, even when an older server
+  // marked their paused task as non-historical. This is not acceptance.
+  if (isArchived(n)) return true;
+  if (n.displayState === 'attention' || n.record?.goalState === 'user_review') return false;
+  if (typeof n.record?.presentation?.history === 'boolean') return n.record.presentation.history;
+  if (n.record?.presentation?.warning) return false;
+  if (n.task && !n.task.parentId)
+    return n.task.state === 'completed' && !awaitingUserReview(n.task);
+  return (n.record?.goalState ?? n.task?.state) === 'completed';
+}
 export const doneCount = (n) =>
   n.children.filter((c) => c.record?.goalState === 'completed').length;
 
-export function workRoots(tree, pins, selectedKey) {
+export function workRoots(tree, pins, selectedKey, hidden = new Set()) {
   const scores = new Map();
   function score(n) {
-    let active = !isHistory(n),
+    // A closed conversation can still have a delivery awaiting review.
+    let active =
+        !isHistory(n) ||
+        n.displayState === 'attention' ||
+        n.record?.goalState === 'user_review' ||
+        awaitingUserReview(n.task),
       stamp = recentAt(n);
     for (const child of n.children) {
       const childScore = score(child);
       active ||= childScore.active;
       stamp = Math.max(stamp, childScore.stamp);
     }
+    if (!active && isArchived(n)) hidden.add(n.key);
     const result = { active, stamp };
     scores.set(n.key, result);
     return result;
   }
   const selected = taskPath(tree, selectedKey)[0];
   return tree.roots
-    .filter((n) => score(n).active || pins.has(n.key) || n === selected)
+    .filter((n) => score(n).active || (!isArchived(n) && (pins.has(n.key) || n === selected)))
     .sort(
       (a, b) =>
         Number(pins.has(b.key)) - Number(pins.has(a.key)) ||
@@ -174,7 +200,12 @@ export function createWorkNavigation({
       if (
         !isHistory(n) &&
         !reasons.has(n.key) &&
-        ['review', 'blocked'].includes(n.record.goalState)
+        (n.record.goalState === 'blocked' ||
+          (n.record.goalState === 'review' &&
+            (!n.record.acceptance ||
+              (n.record.acceptance.state === 'blocked' &&
+                n.record.acceptance.retryable === false))) ||
+          n.record.advancement?.state === 'blocked')
       )
         reasons.set(n.key, nodeState(n));
     }

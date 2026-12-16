@@ -76,6 +76,9 @@ export function codexTool(value: unknown, done: boolean): ToolActivity | undefin
         : 'completed'
       : 'running',
     input: toolText(input),
+    ...(item.type === 'commandExecution' && typeof item.command === 'string'
+      ? { executionCommand: item.command }
+      : {}),
     ...(output != null ? { output: toolText(output) } : {}),
     ...(typeof item.exitCode === 'number' ? { exitCode: item.exitCode } : {}),
   };
