@@ -117,6 +117,7 @@ async function dialog(rpc: PiRpc, event: PiEvent, signal: AbortSignal, hooks?: A
       {
         kind: 'question',
         title: 'Pi 扩展需要你的回答',
+        humanOnly: true,
         detail: redactToolText(message ?? prefill ?? placeholder ?? '', 4000),
         ...(timeout ? { expiresAt: Date.now() + timeout } : {}),
         questions: [{ id, question: title, options, allowOther: !options }],

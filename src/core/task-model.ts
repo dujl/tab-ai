@@ -39,6 +39,7 @@ export interface TaskRecord {
   id: string;
   rootId: string;
   parentId?: string;
+  delegatedByParent?: boolean;
   sessionId?: string;
   route: Route;
   // Navigation provenance for a root task, never a task acceptance parent.
@@ -118,6 +119,7 @@ export function isTaskFollowUp(text: string): boolean {
 export const LEGACY_TASK_TURN_LIMIT_ERROR = '自动执行已达到 40 轮上限，请人工检查任务范围。';
 
 export interface TaskJob {
+  questionBatch?: string;
   followUp?: boolean;
   acceptance?: import('./task-acceptance.js').AcceptanceJob;
   advancement?: { fingerprint: string; stageId?: string; revision: number };

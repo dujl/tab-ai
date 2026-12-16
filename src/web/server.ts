@@ -527,6 +527,7 @@ export function createDashboard(manager: Manager, token: string, setup?: SetupSe
           tasks: manager.tasks.snapshot(),
           messageQueues: manager.tasks.userQueues(),
           interactions: manager.interactions(),
+          delegatedQuestions: manager.questions.views(),
           sessionReportStates: manager.store.reports.statuses(),
           unifiedTaskModel: manager.store.taskModelUnified(),
           taskFollowUps: true,
@@ -639,7 +640,7 @@ export function createDashboard(manager: Manager, token: string, setup?: SetupSe
         return json(response, 405, { error: '不支持的操作' });
       }
       const match =
-        /^\/api\/sessions\/([^/]+)\/(events|records|usage|todos|approval-audit|approval-policy|messages|interrupt-next|turn-warning|begin|stop|answer|detach|attach|close|open|settings|replace-workspace|maintenance|compact|loops|loop-stop|reset|im-entry|relay|relay-models)$/.exec(
+        /^\/api\/sessions\/([^/]+)\/(events|records|usage|todos|approval-audit|approval-policy|messages|interrupt-next|turn-warning|begin|stop|answer|takeover-question|detach|attach|close|open|settings|replace-workspace|maintenance|compact|loops|loop-stop|reset|im-entry|relay|relay-models)$/.exec(
           path,
         );
       if (match) {
@@ -1024,7 +1025,10 @@ export function createDashboard(manager: Manager, token: string, setup?: SetupSe
           else if (action === 'stop') manager.stop(id);
           else if (action === 'close') manager.closeSession(id);
           else if (action === 'open') manager.openSession(id);
-          else if (action === 'answer') {
+          else if (action === 'takeover-question') {
+            const data = z.object({ id: z.string().uuid() }).parse(await body(request));
+            manager.questions.takeover(id, data.id);
+          } else if (action === 'answer') {
             const data = z
               .object({ id: z.string(), answer: answerSchema })
               .parse(await body(request));

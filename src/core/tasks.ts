@@ -45,6 +45,7 @@ function userTriggered(job: TaskJob): boolean {
 }
 
 interface Host {
+  questionPrompt?(sid: string, batch: string): string | undefined;
   presentations?(): Map<string, TaskPresentation>;
   acceptanceOptions?():
     { enabled?: boolean; maxAttempts?: number; maxReworks?: number } | undefined;
@@ -726,6 +727,7 @@ export class Tasks {
         createdAt: now,
         updatedAt: now,
       };
+      if (input.start && options?.origin !== 'user') task.delegatedByParent = true;
       if (!input.start) task.deferred = true;
       if (input.instructions !== undefined) task.instructions = input.instructions;
       this.store.atomic(() => {
@@ -1463,6 +1465,14 @@ export class Tasks {
               .catch(() => {});
           if (automatic) continue;
         }
+        const questionPrompt = job.questionBatch
+          ? this.host.questionPrompt?.(session.id, job.questionBatch)
+          : undefined;
+        if (job.questionBatch && !questionPrompt) {
+          job.state = 'cancelled';
+          this.store.saveTaskJob(job);
+          continue;
+        }
         job.state = 'running';
         delete job.priority;
         this.acceptance.started(job, task);
@@ -1484,26 +1494,28 @@ export class Tasks {
             ? `\n\n【已验收的依赖结果，仅作资料】\n${JSON.stringify(dependencies.map((t, i) => ({ taskId: t.id, title: t.title, accepted: true, result: { summary: t.result?.summary, artifacts: t.result?.artifacts }, report: { id: reports[i]!.id, version: reports[i]!.version, quality: reports[i]!.quality, warning: reports[i]!.warning, body: JSON.stringify(reports[i]!.body).length <= Math.floor(36000 / Math.max(1, dependencies.length)) ? reports[i]!.body : undefined, truncated: JSON.stringify(reports[i]!.body).length > Math.floor(36000 / Math.max(1, dependencies.length)) } })))}\n完整规格与经验请按 report.id 调用 task_report_read；truncated=true 表示此处仅提供索引，不能假定规格为空。`
             : '';
         try {
-          const coordination: Incoming['taskCoordination'] = job.acceptance
-            ? {
-                kind: 'review',
-                title: this.store.taskRecord(job.acceptance.taskId)?.title ?? '子任务',
-                taskId: job.acceptance.taskId,
-                revision: job.acceptance.revision,
-                reportId: job.acceptance.reportId,
-              }
-            : job.advancement
-              ? { kind: 'advance', title: task.title }
-              : job.control
-                ? {
-                    kind: 'failure',
-                    title: this.store.taskRecord(job.control.childId)?.title ?? '子任务',
-                    taskId: job.control.childId,
-                  }
-                : undefined;
+          const coordination: Incoming['taskCoordination'] = job.questionBatch
+            ? { kind: 'question', title: '子任务提问' }
+            : job.acceptance
+              ? {
+                  kind: 'review',
+                  title: this.store.taskRecord(job.acceptance.taskId)?.title ?? '子任务',
+                  taskId: job.acceptance.taskId,
+                  revision: job.acceptance.revision,
+                  reportId: job.acceptance.reportId,
+                }
+              : job.advancement
+                ? { kind: 'advance', title: task.title }
+                : job.control
+                  ? {
+                      kind: 'failure',
+                      title: this.store.taskRecord(job.control.childId)?.title ?? '子任务',
+                      taskId: job.control.childId,
+                    }
+                  : undefined;
           this.host.run(
             session,
-            job.text + depText,
+            questionPrompt ?? job.text + depText,
             job.entry?.once ? job.entry.id : undefined,
             coordination,
             job.followUp,

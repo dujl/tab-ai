@@ -214,7 +214,7 @@ function pendingQuestions(calls: Map<string, unknown>) {
 }
 
 const TASK_TOOL_PATTERN = new RegExp(
-  `^(?:Run\\s+)?(?:mcp_{1,2})?${TASK_MCP_SERVER}(?:_{1,2}|\\/|:|\\.)(?:task_(?:list|create|report|review|cancel|progress|report_read|experience|diagnose|recover)|topic_report)$`,
+  `^(?:Run\\s+)?(?:mcp_{1,2})?${TASK_MCP_SERVER}(?:_{1,2}|\\/|:|\\.)(?:task_(?:list|create|report|review|cancel|answer|escalate|progress|report_read|experience|diagnose|recover)|topic_report)$`,
 );
 
 function flattenSelectOptions(

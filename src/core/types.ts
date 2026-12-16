@@ -36,7 +36,7 @@ export interface Incoming {
   // Server-issued navigation context; never accepted from transport payloads.
   managementOrigin?: string;
   taskCoordination?: {
-    kind: 'review' | 'advance' | 'failure';
+    kind: 'review' | 'advance' | 'failure' | 'question';
     title: string;
     taskId?: string;
     revision?: number;
@@ -196,6 +196,7 @@ export interface Interaction {
   questions?: Question[];
   elicitation?: { serverName: string; mode: 'form' | 'url'; url?: string };
   mode?: 'async';
+  humanOnly?: boolean;
   createdAt: number;
   expiresAt?: number;
 }
