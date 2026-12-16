@@ -8,6 +8,7 @@
     <link rel="apple-touch-icon" href="/tab-ai.png" />
     <script src="/theme.js"></script>
     <link rel="stylesheet" href="/style.css" />
+    <link rel="stylesheet" href="/markdown.css" />
     <link rel="stylesheet" href="/workbench.css" />
   </head>
   <body>
@@ -543,6 +544,14 @@
         <button id="confirm-no" type="button">返回</button
         ><button id="confirm-yes" class="danger" type="button">确认取消</button>
       </div>
+    </dialog>
+    <dialog id="approval-reader" class="approval-reader" aria-labelledby="approval-reader-title">
+      <div class="approval-reader-heading">
+        <strong id="approval-reader-title">工具调用审批</strong>
+        <button id="approval-reader-close" type="button">返回对话</button>
+      </div>
+      <p id="approval-reader-status" class="approval-reader-status" role="status"></p>
+      <div id="approval-reader-content" class="approval-reader-content"></div>
     </dialog>
     <script src="/app.js" type="module"></script>
   </body>

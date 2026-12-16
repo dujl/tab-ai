@@ -1129,3 +1129,10 @@
     top: 10px;
   }
 }
+
+.workbench #conversation-interactions:has(.interaction) {
+  min-height: clamp(240px, 40dvh, 440px);
+  max-height: min(48dvh, 520px);
+  flex: 0 0 auto;
+  scrollbar-gutter: stable;
+}
