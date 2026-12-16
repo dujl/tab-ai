@@ -87,6 +87,53 @@ test('in-page actions require a fresh explicit confirmation on every opening', a
   assert.equal(await cancel, false);
 });
 
+test('Workbench and Console open the selected task in a separate tab without retaining an opener', async () => {
+  const { setupClientLink } = await import('../src/web/public/dashboard.js');
+  const origin = 'https://example.test';
+  for (const daily of [true, false]) {
+    const target = daily ? '/' : '/work';
+    const label = { textContent: '' };
+    const link = Object.assign(new EventTarget(), {
+      origin,
+      pathname: target,
+      href: '',
+      querySelector: () => label,
+    });
+    const opened: string[] = [];
+    const browser = {
+      location: { origin },
+      open(url: string, where: string) {
+        assert.equal(where, '_blank');
+        opened.push(url);
+        const tab = {
+          opener: {} as object | null,
+          location: {
+            replace(value: string) {
+              assert.equal(tab.opener, null);
+              opened.push(value);
+            },
+          },
+        };
+        return tab;
+      },
+    };
+    setupClientLink(link, daily, browser);
+    assert.equal(label.textContent, daily ? 'Console' : 'Workbench');
+    assert.equal(link.href, target);
+    // The dashboard refreshes the destination as the selected task changes.
+    link.href = origin + target + '?node=task%3Aselected';
+    const click = () => link.dispatchEvent(new Event('click', { cancelable: true }));
+    assert.equal(click(), false);
+    assert.deepEqual(opened, ['about:blank', link.href]);
+    link.pathname = '/setup';
+    click();
+    link.pathname = target;
+    link.origin = 'https://other.example.test';
+    click();
+    assert.equal(opened.length, 2);
+  }
+});
+
 test('workbench bounds the sidebar without sacrificing the conversation or losing a saved width', async () => {
   const { sidebarSize } = await import('../src/web/public/workbench.js');
   assert.deepEqual(sidebarSize(1440, 0), { min: 208, max: 520, width: 280 });

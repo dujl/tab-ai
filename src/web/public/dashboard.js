@@ -548,6 +548,25 @@ export function taskCreationKey() {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
+export function setupClientLink(link, daily, browser = window) {
+  const target = daily ? '/' : '/work';
+  link.href = target;
+  link.querySelector('span').textContent = daily ? 'Console' : 'Workbench';
+  link.title = daily ? '新标签页打开管理页' : '新标签页打开工作台';
+  // An ordinary noopener tab starts with empty sessionStorage. Bootstrap a
+  // same-origin blank tab, sever its opener before navigation, and keep the
+  // dashboard credential out of URLs, localStorage and cross-tab messages.
+  link.addEventListener('click', (e) => {
+    if (e.defaultPrevented || link.origin !== browser.location.origin || link.pathname !== target)
+      return;
+    const tab = browser.open('about:blank', '_blank');
+    if (!tab) return;
+    tab.opener = null;
+    tab.location.replace(link.href);
+    e.preventDefault();
+  });
+}
+
 export function createConsole({ api, refresh, selectSession, showError }) {
   const daily = location.pathname === '/work';
   const pending = pendingReviews(),
@@ -593,17 +612,8 @@ export function createConsole({ api, refresh, selectSession, showError }) {
         showError(e);
       }
     };
-  const nav = [
-    ['tasks', daily ? '工作台' : '任务'],
-    ['overview', daily ? '动态' : '总览'],
-    ['agents', '执行者'],
-    ['bots', '机器人'],
-  ];
-  for (const [key, label] of nav) {
-    const b = button(label, () => show(key));
-    b.dataset.view = key;
-    $('navigation').append(b);
-  }
+  setupClientLink($('switch-client'), daily);
+  for (const b of $('navigation').children) b.onclick = () => show(b.dataset.view);
   const filters = $('session-filters'),
     search = el('input'),
     bot = el('select'),
@@ -914,9 +924,9 @@ export function createConsole({ api, refresh, selectSession, showError }) {
     } else {
       $('title').textContent = {
         tasks: '全部任务',
-        agents: '执行者 · Agent',
-        bots: '机器人',
-        overview: '工作总览',
+        agents: 'Agents',
+        bots: 'Bots',
+        overview: 'Overview',
       }[view];
       $('subtitle').textContent =
         view === 'agents'

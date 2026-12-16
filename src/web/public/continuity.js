@@ -77,8 +77,22 @@ export function createContinuity({ api, refresh, current, selectSession, platfor
   try {
     seen = localStorage.getItem(seenKey) ?? localStorage.getItem('tab-ai-phone-seen') ?? '';
   } catch {}
-  const launch = button('聊天接续', () => open(), 'continuity-launch');
-  launch.id = 'continuity-launch';
+  const launch = document.getElementById('continuity-launch');
+  const badge = document.getElementById('continuity-count');
+  launch.onclick = open;
+  function updateLaunch(state) {
+    const latest = state?.activity.find((a) => a.actor !== '工作台');
+    const unread = latest && latest.id !== seen;
+    const count = state?.requests?.length || 0;
+    badge.hidden = !count && !unread;
+    badge.textContent = count ? (count > 99 ? '99+' : String(count)) : '';
+    launch.title = count
+      ? '聊天接续 · ' + count + ' 待验证'
+      : unread
+        ? '聊天接续 · 有来自聊天的更新'
+        : '聊天接续与授权';
+    launch.setAttribute('aria-label', launch.title);
+  }
   const field = (label, input) => {
     const l = el('label', 'continuity-field', label);
     l.append(input);
@@ -124,11 +138,7 @@ export function createContinuity({ api, refresh, current, selectSession, platfor
   function update(n) {
     node = n;
     const state = current()?.continuity;
-    const latest = state?.activity.find((a) => a.actor !== '工作台');
-    launch.textContent = latest && latest.id !== seen ? '聊天接续 ·' : '聊天接续';
-    if (state?.requests?.length)
-      launch.textContent = '聊天接续 · ' + state.requests.length + ' 待验证';
-    launch.title = latest && latest.id !== seen ? '有来自聊天的更新' : '聊天接续与授权';
+    updateLaunch(state);
     if (dialog.open && ['关联私聊', '待验证'].includes(tab) && proof !== verificationState(state))
       void draw();
   }
@@ -664,7 +674,7 @@ export function createContinuity({ api, refresh, current, selectSession, platfor
       try {
         localStorage.setItem(seenKey, seen);
       } catch {}
-      launch.textContent = '聊天接续';
+      updateLaunch(state);
     }
     content.append(note('按时间显示工作台和聊天中的操作，点击可回到原会话。'));
     for (const a of state.activity) {
@@ -721,5 +731,5 @@ export function createContinuity({ api, refresh, current, selectSession, platfor
       if (seq === generation) error.textContent = e.message;
     }
   }
-  return { launch, update, open };
+  return { update, open };
 }

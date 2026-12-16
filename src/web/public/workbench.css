@@ -1,25 +1,11 @@
-/* Shared entry to the two clients */
-#switch-client + .setup-link {
-  margin-left: 0;
-}
-.workbench #switch-client + .setup-link {
-  display: none;
-}
-.workbench .appbar {
-  gap: 22px;
-  padding-inline: 20px;
-}
-.workbench .appbar .brand,
-.workbench #navigation button {
-  white-space: nowrap;
-}
 .workbench .work-lookup {
   display: flex;
   align-items: center;
   gap: 5px;
-  width: min(35vw, 480px);
+  width: clamp(155px, 18vw, 290px);
+  height: 32px;
   min-width: 0;
-  margin: 0 0 0 auto;
+  margin: 0;
   border: 1px solid #ffffff31;
   border-radius: 6px;
   background: #ffffff0b;
@@ -53,9 +39,37 @@
   white-space: nowrap;
   opacity: 0.75;
 }
-.workbench #switch-client {
-  white-space: nowrap;
-  margin-left: 0;
+@media (max-width: 1190px) {
+  .work-lookup kbd {
+    display: none;
+  }
+}
+@media (max-width: 625px) {
+  .app-tools .work-lookup:not(:focus-within) {
+    position: relative;
+    width: 26px;
+    padding: 0;
+    justify-content: center;
+    border: 0;
+    background: none;
+  }
+  .app-tools .work-lookup:not(:focus-within) input {
+    position: absolute;
+    inset: 0;
+    opacity: 0;
+    width: 100%;
+    cursor: pointer;
+  }
+  .appbar:has(.work-lookup:focus-within) .brand {
+    display: none;
+  }
+  .app-tools:has(.work-lookup:focus-within),
+  .app-tools .work-lookup:focus-within {
+    flex: 1;
+  }
+  .app-tools .work-lookup:has(input:not(:placeholder-shown)) svg {
+    color: #c0b5ff;
+  }
 }
 .workbench .shell {
   grid-template-columns: var(--sidebar-width, 256px) minmax(0, 1fr);
@@ -977,19 +991,7 @@
   overflow-y: auto;
   overscroll-behavior: contain;
 }
-@media (max-width: 1160px) {
-  .workbench .appbar {
-    gap: 9px;
-    padding-inline: 14px;
-  }
-  .workbench #navigation button {
-    padding-inline: 10px;
-  }
-}
 @media (max-width: 980px) {
-  .work-lookup kbd {
-    display: none;
-  }
   .workbench #task-tabs {
     gap: 8px;
   }
@@ -997,41 +999,7 @@
     margin-left: auto;
   }
 }
-@media (min-width: 761px) and (max-width: 860px) {
-  .workbench #navigation button {
-    padding-inline: 6px;
-  }
-  .workbench .appbar {
-    gap: 6px;
-  }
-}
 @media (max-width: 760px) {
-  #switch-client + .setup-link {
-    display: none;
-  }
-  .workbench .appbar {
-    display: grid;
-    grid-template-columns: auto minmax(0, 1fr) auto;
-    padding-top: 6px;
-    gap: 4px 10px;
-  }
-  .workbench #navigation {
-    grid-column: 1/-1;
-    grid-row: 2;
-    height: 41px;
-    margin: 0;
-  }
-  .workbench #navigation button {
-    flex: auto;
-    font-size: 13px;
-    padding-inline: 5px;
-  }
-  .workbench .work-lookup {
-    width: 100%;
-  }
-  .workbench kbd {
-    display: none;
-  }
   .workbench .shell {
     display: block;
   }
@@ -1122,17 +1090,6 @@
 }
 .workbench .empty .button-link {
   background: var(--panel);
-}
-.workbench .appbar .continuity-launch {
-  background: #ffffff10;
-  border: 1px solid #ffffff36;
-  color: white;
-  font-size: 13px;
-  padding: 6px 11px;
-  white-space: nowrap;
-}
-.workbench .appbar .continuity-launch:hover {
-  background: #ffffff24;
 }
 #continuity-dialog {
   width: min(560px, 94vw);
@@ -1310,13 +1267,6 @@
   white-space: normal;
 }
 @media (max-width: 760px) {
-  .workbench .appbar {
-    grid-template-columns: auto minmax(0, 1fr) auto auto auto;
-  }
-  .workbench .appbar .continuity-launch {
-    font-size: 12px;
-    padding: 5px 7px;
-  }
   #continuity-dialog {
     padding: 16px;
   }
@@ -1328,19 +1278,6 @@
   }
 }
 
-@media (max-width: 540px) {
-  .workbench .appbar {
-    grid-template-columns: 1fr auto auto auto;
-    gap: 4px 6px;
-  }
-  .workbench .work-lookup {
-    grid-column: 1 / -1;
-    grid-row: 2;
-  }
-  .workbench #navigation {
-    grid-row: 3;
-  }
-}
 @media (max-width: 760px) {
   .workbench .aside-bottom {
     grid-column: 1/-1;
