@@ -211,6 +211,136 @@ function select(id, taskId, options) {
   }
   void refresh();
 }
+const warningActions = new Set();
+function renderTurnWarning(session, warning) {
+  const panel = $('turn-warning');
+  panel.hidden = !warning;
+  if (!warning) return;
+  const clock = (at) => new Date(at).toLocaleTimeString('zh-CN', { hour12: false });
+  const detail =
+    clock(warning.lastActivityAt) +
+    ' ' +
+    warning.evidence +
+    '。' +
+    (warning.processAlive ? '提醒时原生进程仍在，无法确认工作是否推进。' : '') +
+    (warning.extended ? '等待已延长。' : '') +
+    '若无新进展，' +
+    clock(warning.deadlineAt) +
+    ' 将中断本轮。远端命令可能仍在执行。';
+  if ($('turn-warning-detail').textContent !== detail)
+    $('turn-warning-detail').textContent = detail;
+  $('extend-wait').hidden = !warning.extendUntil;
+  if (warning.extendUntil) $('extend-wait').textContent = '继续等到 ' + clock(warning.extendUntil);
+  for (const action of ['extend', 'stop']) {
+    const button = $(action + '-wait');
+    button.disabled = warningActions.has(warning.id);
+    button.onclick = safe(async () => {
+      if (selected !== session.id || warningActions.has(warning.id)) return;
+      if (
+        action === 'stop' &&
+        !window.confirm(
+          '停止本轮？已执行的操作不会回滚。若要优先执行新消息，请改用消息队列中的“中断并执行”。',
+        )
+      )
+        return;
+      warningActions.add(warning.id);
+      button.disabled = true;
+      try {
+        await api('/sessions/' + session.id + '/turn-warning', { warningId: warning.id, action });
+      } finally {
+        warningActions.delete(warning.id);
+        await refresh();
+      }
+    });
+  }
+}
+let queueSignature = '';
+const switchingJobs = new Set();
+function renderQueue(session, task) {
+  const panel = $('message-queue');
+  const queue = task && state.messageQueues?.[task.id];
+  const items = queue?.items ?? [];
+  panel.hidden = !items.length;
+  const waiting = state.interactions.some((r) => r.sessionId === session.id);
+  const canSwitch =
+    !!queue?.runningId &&
+    task?.state === 'running' &&
+    session.status === 'running' &&
+    !session.operation &&
+    !waiting;
+  const signature = JSON.stringify([
+    session.id,
+    queue,
+    canSwitch,
+    waiting,
+    switchingJobs.has(session.id),
+  ]);
+  if (queueSignature === signature) return;
+  queueSignature = signature;
+  panel.replaceChildren();
+  if (!items.length) return;
+  const pending = items.some((i) => i.priority) || switchingJobs.has(session.id);
+  const caption = node('strong', '', '排队中 · ' + items.length + ' 条消息');
+  caption.setAttribute('role', 'status');
+  const hint = node(
+    'span',
+    '',
+    waiting
+      ? '请先在卡片处理审批或提问'
+      : pending
+        ? '已指定下一条，等待调度'
+        : canSwitch
+          ? '当前轮结束后依次执行'
+          : '等待任务可执行',
+  );
+  const head = node('div', 'queue-head');
+  head.append(caption, hint);
+  panel.append(head);
+  const list = node('ol', '');
+  for (const [index, item] of items.entries()) {
+    const row = node('li', '');
+    const time = new Date(item.at);
+    const stamp = node(
+      'time',
+      '',
+      time.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }),
+    );
+    stamp.dateTime = time.toISOString();
+    stamp.title = time.toLocaleString('zh-CN');
+    const text = node('span', 'queue-text', item.text);
+    row.append(node('span', '', item.priority ? '优先' : String(index + 1)), stamp, text);
+    if (canSwitch && !pending) {
+      const button = node('button', '', '中断并执行');
+      button.type = 'button';
+      button.title = '中断当前轮，优先执行这条消息，其他消息仍在队列中';
+      button.onclick = safe(async () => {
+        if (selected !== session.id || switchingJobs.has(session.id)) return;
+        if (
+          !window.confirm(
+            '中断当前执行并优先发送下面的消息？将沿用原会话，保留其他排队消息。已执行的操作不会回滚，远端命令可能仍在运行。\n\n' +
+              item.text,
+          )
+        )
+          return;
+        switchingJobs.add(session.id);
+        button.disabled = true;
+        try {
+          await api('/sessions/' + session.id + '/interrupt-next', {
+            runningId: queue.runningId,
+            jobId: item.id,
+          });
+        } finally {
+          switchingJobs.delete(session.id);
+          queueSignature = '';
+          await refresh();
+        }
+      });
+      row.append(button);
+    }
+    list.append(row);
+  }
+  panel.append(list);
+}
 function renderState() {
   const session = state.sessions.find((s) => s.id === selected);
   renderApprovalPolicyFeedback(session);
@@ -244,6 +374,9 @@ function renderState() {
   $('instructions-text').textContent = session.instructions || '未设置，沿用原生指令。';
   const task = (state.tasks || []).find((t) => t.sessionId === session.id),
     busy = !!session.operation || ['running', 'waiting'].includes(session.status);
+  const entry = state.taskNodes?.find((n) => n.sessionId === session.id);
+  renderTurnWarning(session, entry?.presentation?.warning);
+  renderQueue(session, task);
   const recovery = taskRecoveryState(session, task);
   $('task-recovery').hidden = !recovery.needed;
   $('task-recovery-text').textContent = recovery.text;

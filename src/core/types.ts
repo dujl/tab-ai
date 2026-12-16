@@ -222,6 +222,8 @@ export interface ToolRunView {
   summaryOnly?: boolean;
 }
 export interface AgentHooks {
+  // A live process does not prove the turn is advancing.
+  observeProcess?(alive: () => boolean): void;
   executionConfig?(value: AgentExecutionConfig): void;
   // The input is about to be sent. This is not evidence of native acceptance.
   input?(value: {

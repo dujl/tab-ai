@@ -491,6 +491,7 @@ export function createDashboard(manager: Manager, token: string, setup?: SetupSe
           sessions: manager.store.list(),
           sessionUsage: manager.usageSummaries(),
           tasks: manager.tasks.snapshot(),
+          messageQueues: manager.tasks.userQueues(),
           interactions: manager.interactions(),
           sessionReportStates: manager.store.reports.statuses(),
           unifiedTaskModel: manager.store.taskModelUnified(),
@@ -599,7 +600,7 @@ export function createDashboard(manager: Manager, token: string, setup?: SetupSe
         return json(response, 405, { error: '不支持的操作' });
       }
       const match =
-        /^\/api\/sessions\/([^/]+)\/(events|records|usage|todos|approval-audit|approval-policy|messages|begin|stop|answer|detach|attach|close|open|settings|replace-workspace|maintenance|compact|loops|loop-stop|reset|im-entry|relay|relay-models)$/.exec(
+        /^\/api\/sessions\/([^/]+)\/(events|records|usage|todos|approval-audit|approval-policy|messages|interrupt-next|turn-warning|begin|stop|answer|detach|attach|close|open|settings|replace-workspace|maintenance|compact|loops|loop-stop|reset|im-entry|relay|relay-models)$/.exec(
           path,
         );
       if (match) {
@@ -898,6 +899,18 @@ export function createDashboard(manager: Manager, token: string, setup?: SetupSe
               .strict()
               .parse(await body(request));
             manager.settings.save(id, data.settings, data.revision);
+          } else if (action === 'turn-warning') {
+            const data = z
+              .object({ warningId: z.string().uuid(), action: z.enum(['extend', 'stop']) })
+              .strict()
+              .parse(await body(request));
+            manager.handleTurnWarning(id, data.warningId, data.action);
+          } else if (action === 'interrupt-next') {
+            const data = z
+              .object({ runningId: z.string().uuid(), jobId: z.string().uuid() })
+              .strict()
+              .parse(await body(request));
+            manager.interruptAndContinue(id, data.runningId, data.jobId);
           } else if (action === 'messages') {
             const data = z
               .object({ text: z.string(), key: z.string().uuid().optional() })

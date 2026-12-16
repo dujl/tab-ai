@@ -37,6 +37,16 @@ export class RpcProcess {
     });
     this.child.stdin.on('error', (error) => this.fail(error));
     this.child.on('error', (error) => this.fail(error));
+    // A descendant can inherit the pipes and delay 'close' indefinitely.
+    // Give buffered final responses a chance to drain after the actual exit.
+    this.child.once('exit', (code, signal) => {
+      const grace = setTimeout(
+        () => this.fail(new Error(`Agent 进程已退出 (${code ?? signal})，连接未正常关闭`)),
+        300,
+      );
+      grace.unref();
+      this.child.once('close', () => clearTimeout(grace));
+    });
     this.child.on('close', (code) =>
       this.fail(new Error(`Agent 进程退出 (${code}): ${this.diagnostics}`)),
     );
@@ -64,6 +74,9 @@ export class RpcProcess {
         );
       }
     });
+  }
+  get processAlive() {
+    return !this.closed && this.child.exitCode === null && this.child.signalCode === null;
   }
   private fail(error: Error): void {
     if (this.closed) return;

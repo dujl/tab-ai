@@ -325,7 +325,12 @@ export class TaskRecovery {
       });
       this.store.event(s.id, 'task_recovery', JSON.stringify(record));
     });
+    this.tasks.refreshAndSchedule(t);
     return record;
+  }
+  private automaticFailures = new Set<string>();
+  retrying(failureId: string) {
+    return this.automaticFailures.has(failureId);
   }
   async automatic(taskId: string) {
     const t = this.store.taskRecord(taskId),
@@ -340,60 +345,66 @@ export class TaskRecovery {
     )
       return;
     const f = t.failure;
-    let action: 'default-model' | 'retry';
-    if (
-      f.kind === 'model' &&
-      f.effects === 'none' &&
-      !s.settings &&
-      !t.recoveries?.some((r) => r.failureId === f.id)
-    )
-      action = 'default-model';
-    else if (
-      f.kind === 'transient' &&
-      f.effects === 'none' &&
-      f.phase === 'preflight' &&
-      f.attempts + (f.nativeRetries ?? 0) <= (this.options.transientRetries ?? 3)
-    ) {
-      action = 'retry';
-      const delay = Math.min(
-        30000,
-        (this.options.transientDelayMs ?? 1000) * 2 ** (f.attempts - 1),
-      );
-      if (delay)
-        await new Promise<void>((resolve) => {
-          const timer = setTimeout(() => {
-            this.shutdown.signal.removeEventListener('abort', stop);
-            resolve();
-          }, delay);
-          const stop = () => {
-            clearTimeout(timer);
-            resolve();
-          };
-          this.shutdown.signal.addEventListener('abort', stop, { once: true });
-        });
-    } else return;
-    if (this.stopping() || this.shutdown.signal.aborted) return;
+    if (this.automaticFailures.has(f.id)) return;
+    this.automaticFailures.add(f.id);
     try {
-      await this.recover(
-        s.id,
-        t.id,
-        {
-          failureId: f.id,
-          key: `auto:${f.id}:${f.attempts}`,
-          expectedStageId: s.currentStageId!,
-          expectedRevision: s.settingsRevision ?? 0,
-          action,
-        },
-        undefined,
-        'automatic',
-      );
-    } catch (error) {
-      if (!this.stopping() && !this.shutdown.signal.aborted)
-        this.store.event(
-          s.id,
-          'task_recovery_unavailable',
-          error instanceof Error ? error.message : '自动恢复不可用',
+      let action: 'default-model' | 'retry';
+      if (
+        f.kind === 'model' &&
+        f.effects === 'none' &&
+        !s.settings &&
+        !t.recoveries?.some((r) => r.failureId === f.id)
+      )
+        action = 'default-model';
+      else if (
+        f.kind === 'transient' &&
+        f.effects === 'none' &&
+        f.phase === 'preflight' &&
+        f.attempts + (f.nativeRetries ?? 0) <= (this.options.transientRetries ?? 3)
+      ) {
+        action = 'retry';
+        const delay = Math.min(
+          30000,
+          (this.options.transientDelayMs ?? 1000) * 2 ** (f.attempts - 1),
         );
+        if (delay)
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(() => {
+              this.shutdown.signal.removeEventListener('abort', stop);
+              resolve();
+            }, delay);
+            const stop = () => {
+              clearTimeout(timer);
+              resolve();
+            };
+            this.shutdown.signal.addEventListener('abort', stop, { once: true });
+          });
+      } else return;
+      if (this.stopping() || this.shutdown.signal.aborted) return;
+      try {
+        await this.recover(
+          s.id,
+          t.id,
+          {
+            failureId: f.id,
+            key: `auto:${f.id}:${f.attempts}`,
+            expectedStageId: s.currentStageId!,
+            expectedRevision: s.settingsRevision ?? 0,
+            action,
+          },
+          undefined,
+          'automatic',
+        );
+      } catch (error) {
+        if (!this.stopping() && !this.shutdown.signal.aborted)
+          this.store.event(
+            s.id,
+            'task_recovery_unavailable',
+            error instanceof Error ? error.message : '自动恢复不可用',
+          );
+      }
+    } finally {
+      this.automaticFailures.delete(f.id);
     }
   }
   async close() {

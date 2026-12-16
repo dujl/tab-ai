@@ -116,6 +116,7 @@ const schema = z
       .int()
       .min(1000)
       .default(30 * 60 * 1000),
+    turnUnconfirmedTimeoutMs: z.number().int().min(1000).optional(),
     isolatedTests: isolatedTestsSchema.optional(),
     approvalReuse: z
       .object({

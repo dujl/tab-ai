@@ -270,6 +270,15 @@
             <button id="task-resume" type="button" class="primary">继续任务</button>
           </div>
           <p id="task-recovery-status" class="footnote" role="status" hidden></p>
+          <section id="turn-warning" role="alert" hidden>
+            <strong>进展未确认</strong>
+            <span id="turn-warning-detail"></span>
+            <div>
+              <button type="button" id="extend-wait"></button>
+              <button type="button" id="stop-wait" class="danger">停止当前轮</button>
+            </div>
+          </section>
+          <section id="message-queue" aria-label="排队中的消息" hidden></section>
           <form id="composer">
             <div class="compose-info">
               <div id="compose-target" class="compose-target"></div>

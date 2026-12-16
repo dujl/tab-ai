@@ -1556,3 +1556,92 @@ test('sending /tab task-resume in a child session resumes only itself and hides 
     await f.cleanup();
   }
 });
+
+test('prioritize a queued user message only after interrupting the exact original turn; retain native id and order', async () => {
+  const f = fixture();
+  const gate = Promise.withResolvers<void>();
+  f.agent.handler = async (run) => {
+    if (f.agent.inputs.length === 1) {
+      run.hooks.nativeId('same-worker');
+      await new Promise<void>((resolve) =>
+        run.signal.addEventListener('abort', () => resolve(), { once: true }),
+      );
+      await gate.promise;
+      throw run.signal.reason;
+    }
+    run.hooks.text('ok');
+  };
+  try {
+    const task = await root(f),
+      sid = task.sessionId!;
+    await until(() => f.agent.inputs.length === 1);
+    for (const input of ['一', '二', '三']) f.manager.submit(sid, input);
+    const queue = f.manager.tasks.userQueues()[task.id]!;
+    assert.deepEqual(
+      queue.items.map((x) => x.text),
+      ['一', '二', '三'],
+    );
+    const selected = queue.items[1]!;
+    assert.throws(() => f.manager.interruptAndContinue(sid, randomUUID(), selected.id), /已结束/);
+    assert.throws(
+      () => f.manager.interruptAndContinue(sid, queue.runningId!, randomUUID()),
+      /出队/,
+    );
+    assert.equal(f.agent.inputs[0]!.signal.aborted, false);
+    f.manager.interruptAndContinue(sid, queue.runningId!, selected.id);
+    assert.equal(f.agent.inputs[0]!.signal.aborted, true);
+    assert.deepEqual(
+      f.manager.tasks.userQueues()[task.id]!.items.map((x) => x.text),
+      ['二', '一', '三'],
+    );
+    assert.throws(() => f.manager.interruptAndContinue(sid, queue.runningId!, selected.id), /切换/);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(f.agent.inputs.length, 1);
+    gate.resolve();
+    await until(() => f.agent.inputs.length === 4);
+    await f.manager.idle();
+    assert.deepEqual(
+      f.agent.inputs.slice(1).map((x) => x.text.split('\n')[0]),
+      ['二', '一', '三'],
+    );
+    assert.ok(
+      f.agent.inputs
+        .slice(1)
+        .every((r) => r.session.id === sid && r.session.nativeId === 'same-worker'),
+    );
+    const first = f.store.taskJobs().find((j) => j.id === queue.runningId)!;
+    assert.equal(first.state, 'interrupted');
+    assert.equal(first.supersededBy, selected.id);
+    assert.equal(f.store.taskRecord(task.id)?.state, 'waiting');
+    assert.equal(f.manager.tasks.userQueues()[task.id], undefined);
+  } finally {
+    gate.resolve();
+    await f.cleanup();
+  }
+});
+
+test('pause during a queue switch wins over automatic continuation', async () => {
+  const f = fixture();
+  const gate = Promise.withResolvers<void>();
+  f.agent.handler = async (run) => {
+    await gate.promise;
+    run.signal.throwIfAborted();
+  };
+  try {
+    const task = await root(f),
+      sid = task.sessionId!;
+    await until(() => f.agent.inputs.length === 1);
+    f.manager.submit(sid, 'new');
+    const q = f.manager.tasks.userQueues()[task.id]!;
+    f.manager.interruptAndContinue(sid, q.runningId!, q.items[0]!.id);
+    f.manager.tasks.pause(task.id);
+    gate.resolve();
+    await f.manager.idle();
+    assert.equal(f.store.taskRecord(task.id)?.state, 'paused');
+    assert.equal(f.agent.inputs.length, 1);
+    assert.equal(f.manager.tasks.userQueues()[task.id]?.items.length, 1);
+  } finally {
+    gate.resolve();
+    await f.cleanup();
+  }
+});

@@ -758,3 +758,44 @@ test('legacy blocked tasks expose their recorded model cause without starting wo
     await f.cleanup();
   }
 });
+
+test('first recovery after restart commits before scheduling and keeps the original native session', async () => {
+  const f = fixture();
+  try {
+    const { taskFailure } = await import('../src/core/task-failure.js');
+    const s = f.store.create(incoming('').route, 'codex', f.dir);
+    f.manager.tasks.adoptSession(s.id);
+    const session = f.store.get(s.id)!;
+    session.status = 'interrupted';
+    session.nativeId = 'saved-native';
+    f.store.save(session);
+    const task = f.manager.tasks.forSession(s.id)!;
+    task.state = 'blocked';
+    task.failure = taskFailure(session, new Error('服务正在关闭'), true);
+    f.store.saveTask(task);
+    const request = {
+      failureId: task.failure.id,
+      key: 'resume-after-restart',
+      expectedStageId: session.currentStageId!,
+      expectedRevision: session.settingsRevision ?? 0,
+      action: 'reconcile' as const,
+      text: '上次命令成功，请从校验开始',
+    };
+    await assert.rejects(
+      f.manager.tasks.recover(s.id, task.id, { ...request, text: '  ' }),
+      /核对/,
+    );
+    assert.equal(f.agent.inputs.length, 0);
+    f.agent.handler = async () => {};
+    const first = await f.manager.tasks.recover(s.id, task.id, request);
+    const again = await f.manager.tasks.recover(s.id, task.id, request);
+    assert.equal(again.id, first.id);
+    await until(() => f.store.taskRecord(task.id)?.recoveries?.at(-1)?.state === 'succeeded');
+    assert.equal(f.agent.inputs.length, 1);
+    assert.equal(f.agent.inputs[0]!.session.nativeId, 'saved-native');
+    assert.ok(f.agent.inputs[0]!.text.includes(request.text));
+    assert.equal(f.store.events(s.id).filter((e) => e.type === 'task_recovery').length, 1);
+  } finally {
+    await f.cleanup();
+  }
+});

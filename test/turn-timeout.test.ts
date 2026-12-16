@@ -129,3 +129,49 @@ test('approval wait uses interaction timeout instead of the native idle timeout'
     await f.cleanup();
   }
 });
+
+test(
+  'a silent turn is actionable from the dashboard and stale warning controls cannot interrupt progress',
+  { timeout: 10_000 },
+  async (t) => {
+    const f = fixture();
+    const started = Promise.withResolvers<void>();
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+    const gate = Promise.withResolvers<void>();
+    f.config.turnUnconfirmedTimeoutMs = 3000;
+    f.config.turnTimeoutMs = 30000;
+    f.config.turnIdleTimeoutMs = 10000;
+    f.agent.handler = async (run) => {
+      run.hooks.observeProcess?.(() => true);
+      run.hooks.tool?.({ id: 'a', name: 'sensitive-command', status: 'running' });
+      started.resolve();
+      await gate.promise;
+    };
+    try {
+      await f.manager.receive(incoming('work'));
+      const id = f.store.list()[0]!.id;
+      const view = () => f.manager.taskCatalog().find((n) => n.sessionId === id)?.presentation;
+      await started.promise;
+      t.mock.timers.tick(1000);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(f.store.events(id).filter((e) => e.type === 'turn_warning').length, 1);
+      const w = view()?.warning!;
+      assert.ok(w.processAlive);
+      assert.ok(
+        f.channel.sent.some(
+          (m) => m.text.includes('进展未确认') && !m.text.includes('sensitive-command'),
+        ),
+      );
+      f.manager.handleTurnWarning(id, w.id, 'extend');
+      assert.ok(view()?.warning?.extended);
+      assert.throws(() => f.manager.handleTurnWarning(id, w.id, 'extend'));
+      f.agent.inputs[0]!.hooks.outputActivity?.();
+      assert.equal(view()?.warning, undefined);
+      assert.throws(() => f.manager.handleTurnWarning(id, w.id, 'stop'));
+      assert.ok(!f.agent.inputs[0]!.signal.aborted);
+    } finally {
+      gate.resolve();
+      await f.cleanup();
+    }
+  },
+);

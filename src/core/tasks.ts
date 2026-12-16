@@ -233,6 +233,72 @@ export class Tasks {
       heldJobs: counts.get(task.id) ?? 0,
     }));
   }
+  private pendingJobs() {
+    const pending = this.store.taskJobs('pending');
+    // Move the selected message ahead of this task's work only.
+    for (const selected of pending.filter((j) => j.priority)) {
+      const first = pending.findIndex((j) => j.taskId === selected.taskId);
+      const index = pending.indexOf(selected);
+      if (first < index) pending.splice(first, 0, ...pending.splice(index, 1));
+    }
+    return pending;
+  }
+  userQueues() {
+    const running = new Map(this.store.taskJobs('running').map((j) => [j.taskId, j]));
+    const queues = new Map<
+      string,
+      { runningId?: string; items: { id: string; text: string; at: number; priority: boolean }[] }
+    >();
+    for (const job of this.pendingJobs()) {
+      if (!job.key.startsWith(job.taskId + ':user:')) continue;
+      const queue = queues.get(job.taskId) ?? {
+        items: [] as { id: string; text: string; at: number; priority: boolean }[],
+        runningId: running.get(job.taskId)?.id,
+      };
+      const text = job.userText ?? job.text;
+      queue.items.push({
+        id: job.id,
+        text: text.length > 2000 ? text.slice(0, 2000) + '…' : text,
+        at: job.at,
+        priority: !!job.priority,
+      });
+      queues.set(job.taskId, queue);
+    }
+    return Object.fromEntries(queues);
+  }
+  selectNext(sessionId: string, runningId: string, jobId: string) {
+    const task = this.forSession(sessionId);
+    const s = this.store.get(sessionId);
+    if (
+      !task ||
+      !s ||
+      s.status !== 'running' ||
+      s.stopped ||
+      s.operation ||
+      task.state !== 'running' ||
+      this.store.current(s.route)?.id !== sessionId ||
+      this.host.waitingForUser?.(sessionId)
+    )
+      throw Error('当前轮次或待办已变化，请刷新队列。');
+    this.ensureAccess(task);
+    const current = this.store.taskJobs('running').find((j) => j.taskId === task.id);
+    const pending = this.store.taskJobs('pending').filter((j) => j.taskId === task.id);
+    const selected = pending.find((j) => j.id === jobId && j.key.startsWith(task.id + ':user:'));
+    if (!selected || !current || current.id !== runningId)
+      throw Error('本轮已结束或消息已出队，未中断新的执行。');
+    if (selected.entry && !this.host.authorizedEntry?.(sessionId, selected.entry))
+      throw Error('消息来源已失效，不能切换。');
+    this.store.atomic(() => {
+      for (const j of pending)
+        if (j.priority) {
+          delete j.priority;
+          this.store.saveTaskJob(j);
+        }
+      selected.priority = true;
+      this.store.saveTaskJob(selected);
+      this.store.event(sessionId, 'system', '已请求中断当前轮，待本轮退出后优先执行选中消息。');
+    });
+  }
   private heldJobCounts(): Map<string, number> {
     const counts = new Map<string, number>();
     for (const job of this.store.taskJobs('held'))
@@ -410,6 +476,9 @@ export class Tasks {
   }
   private changed(task: TaskRecord): void {
     this.store.saveTask(task);
+    this.refreshAndSchedule(task);
+  }
+  refreshAndSchedule(task: TaskRecord): void {
     for (const item of this.tree(task)) if (item.sessionId) this.host.refresh(item.sessionId);
     this.kick();
   }
@@ -977,7 +1046,9 @@ export class Tasks {
         }
       }
     }
-    this.changed(task);
+    // Recovery owns the outer transaction. Starting a cold scheduler here
+    // could launch the job (and open another transaction) before commit.
+    if (!options.recoveryId) this.changed(task);
   }
   start(): void {
     if (this.stopping || this.timer) return;
@@ -995,7 +1066,7 @@ export class Tasks {
     if (this.stopping || this.ticking) return;
     this.ticking = true;
     try {
-      const pending = this.store.taskJobs('pending');
+      const pending = this.pendingJobs();
       for (const job of pending) {
         if (job.state !== 'pending') continue;
         if (!this.host.capacity()) break;
@@ -1190,6 +1261,7 @@ export class Tasks {
           if (automatic) continue;
         }
         job.state = 'running';
+        delete job.priority;
         if (job.recoveryId) {
           const recovery = task.recoveries?.find((r) => r.id === job.recoveryId);
           if (recovery) recovery.state = 'running';
@@ -1221,13 +1293,19 @@ export class Tasks {
       this.ticking = false;
     }
   }
-  turnFinished(sessionId: string, outcome: TaskTurnOutcome, error?: unknown): void {
+  turnFinished(
+    sessionId: string,
+    outcome: TaskTurnOutcome,
+    error?: unknown,
+    nextJobId?: string,
+  ): void {
     const task = this.forSession(sessionId);
     if (!task) return;
     const failed =
-      outcome === 'failed' ||
-      (outcome === 'timed-out' &&
-        this.store.taskJobs('running').some((j) => j.taskId === task.id && j.recoveryId));
+      !nextJobId &&
+      (outcome === 'failed' ||
+        (outcome === 'timed-out' &&
+          this.store.taskJobs('running').some((j) => j.taskId === task.id && j.recoveryId)));
     const session = this.store.get(sessionId);
     const events = this.store.events(sessionId, 1000);
     const lastStart = events
@@ -1269,15 +1347,15 @@ export class Tasks {
       .taskJobs()
       .filter((j) => j.taskId === task.id && j.state === 'running')) {
       // A timeout consumes this input without blocking the tree or scheduling a replay.
-      job.state = failed ? 'interrupted' : 'done';
-      job.outcome = outcome;
+      job.state = failed || nextJobId ? 'interrupted' : 'done';
+      job.outcome = nextJobId ? 'interrupted' : outcome;
+      if (nextJobId) job.supersededBy = nextJobId;
       if (job.recoveryId) {
         const recovery = task.recoveries?.find((r) => r.id === job.recoveryId);
         if (recovery) {
-          recovery.state = failed ? 'failed' : 'succeeded';
-          recovery.message = failed
-            ? (task.failure?.message ?? '恢复执行失败')
-            : '恢复轮次执行完成';
+          recovery.state = failed || nextJobId ? 'failed' : 'succeeded';
+          recovery.message =
+            failed || nextJobId ? (task.failure?.message ?? '恢复执行失败') : '恢复轮次执行完成';
         }
       }
       this.store.saveTaskJob(job);

@@ -86,6 +86,9 @@ export const LEGACY_TASK_TURN_LIMIT_ERROR = '自动执行已达到 40 轮上限�
 export interface TaskJob {
   outcome?: 'failed' | 'interrupted' | 'completed' | 'timed-out';
   supersededBy?: string;
+  // Selected by the user to run next, without changing its creation time.
+  priority?: boolean;
+  userText?: string;
   recoveryId?: string;
   recoveryTarget?: {
     sessionId: string;

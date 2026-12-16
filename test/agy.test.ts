@@ -548,12 +548,14 @@ test('AgyAdapter sends session/cancel on abort and formats resumeCommand / detac
     const adapter = new AgyAdapter(executable);
     const s = f.store.create({ ...incoming('').route, platform: 'local' }, 'agy', f.dir);
     const ac = new AbortController();
-    setTimeout(() => ac.abort(), 150);
     await assert.rejects(
       adapter.run({
         session: s,
         text: 'slow-cancel',
         hooks: {
+          inputAccepted() {
+            queueMicrotask(() => ac.abort());
+          },
           nativeId(id) {
             s.nativeId = id;
           },
@@ -563,11 +565,17 @@ test('AgyAdapter sends session/cancel on abort and formats resumeCommand / detac
             throw new Error('unexpected');
           },
         },
-        signal: ac.signal,
+        signal: AbortSignal.any([ac.signal, AbortSignal.timeout(5000)]),
       }),
       /任务已中断/,
     );
 
+    assert.deepEqual(
+      readTrace(f.dir)
+        .filter((m) => m.method === 'session/cancel')
+        .map((m) => m.params.sessionId),
+      ['agy-native-1'],
+    );
     s.nativeId = 'agy-native-1';
     s.settings = { model: 'agy-model-a', effort: 'high' };
     s.approvalPolicy = 'accept-edits';

@@ -535,6 +535,7 @@ export class AgyAdapter implements AgentAdapter {
     const controller = new AbortController();
     const combined = AbortSignal.any([signal, controller.signal]);
     const { rpc, diagnostics } = this.startRpc(session.workspace, session);
+    hooks.observeProcess?.(() => rpc.processAlive);
     const jobs = new Set<Promise<void>>();
     const tools = new Map<string, { name: string; input?: string }>();
     let activeSessionId: string | undefined;
@@ -801,6 +802,7 @@ export class AgyAdapter implements AgentAdapter {
     };
 
     rpc.onMessage = (message) => {
+      if (combined.aborted) return;
       if (message.id !== undefined && message.method) {
         if (message.method === 'session/request_permission' && acceptingUpdates) {
           const job = handlePermission(message)
@@ -828,15 +830,25 @@ export class AgyAdapter implements AgentAdapter {
       handleNotification(message);
     };
 
+    let cancelTimer: ReturnType<typeof setTimeout> | undefined;
+    let closing: Promise<void> | undefined;
+    const closeRpc = () => (closing ??= rpc.close());
     const abort = () => {
       if (activeSessionId && acceptingUpdates) {
+        acceptingUpdates = false;
         try {
           rpc.write({ method: 'session/cancel', params: { sessionId: activeSessionId } });
+          // Let ACP settle the pending prompt before terminating the CLI.
+          // A silent CLI must not prevent the next queued turn starting.
+          if (signal.aborted) {
+            cancelTimer = setTimeout(() => void closeRpc(), 600);
+            return;
+          }
         } catch {
           /* Process may already be closed. */
         }
       }
-      void rpc.close();
+      void closeRpc();
     };
     combined.addEventListener('abort', abort, { once: true });
 
@@ -1049,6 +1061,7 @@ export class AgyAdapter implements AgentAdapter {
       if (failure) throw new Error(failure.message);
       throw error;
     } finally {
+      clearTimeout(cancelTimer);
       clearTimeout(acceptanceTimer);
       clearInterval(diagnosticTimer);
       acceptingUpdates = false;
@@ -1057,7 +1070,7 @@ export class AgyAdapter implements AgentAdapter {
       await Promise.allSettled(jobs);
       if (supportsClose && activeSessionId && completed && !signal.aborted)
         await rpc.request('session/close', { sessionId: activeSessionId }, 2000).catch(() => {});
-      await rpc.close();
+      await closeRpc();
       diagnostics.close();
     }
   }

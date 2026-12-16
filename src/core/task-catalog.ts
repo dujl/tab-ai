@@ -1,7 +1,9 @@
 import type { Session, Route, AgentKind } from './types.js';
 import type { TaskResult } from './task-model.js';
 import type { TopicReport } from './topic-control.js';
+import type { TurnWarning } from './turn-deadline.js';
 export interface TaskCatalogEntry {
+  presentation?: { warning: TurnWarning };
   key: string;
   id: string;
   sessionId?: string;
