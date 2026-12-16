@@ -2156,7 +2156,7 @@ export function createExecutionRecords({ api, showError }) {
               element(
                 'p',
                 'footnote',
-                `决定来源：${{ human: '用户', rule: '风险规则', grant: '按类授权', 'native-grant': '原生精确授权' }[record.decisionSource] || record.decisionSource}`,
+                `决定来源：${{ human: '用户', rule: '风险规则', grant: record.risk?.version === '3' ? '本轮授权' : '按类授权', 'native-grant': '原生精确授权' }[record.decisionSource] || record.decisionSource}`,
               ),
             );
           if (record.risk?.profile)
@@ -2164,7 +2164,7 @@ export function createExecutionRecords({ api, showError }) {
               element(
                 'p',
                 'footnote',
-                `执行授权：${record.risk.profile.id === 'trusted-project-test' ? '可信项目测试' : '限定本机检查'}${record.risk.profile.project ? ` · ${record.risk.profile.project}` : ''} · 原生本次权限；非操作系统隔离保证`,
+                `${record.risk.version === '3' ? '命令类型' : '执行授权'}：${record.risk.profile.id === 'trusted-project-test' ? '项目测试' : '限定本机检查'}${record.risk.profile.project ? ` · ${record.risk.profile.project}` : ''} · 原生本次权限；非操作系统隔离保证`,
               ),
             );
           if (request.approvalSummary?.facts)
@@ -2176,7 +2176,7 @@ export function createExecutionRecords({ api, showError }) {
               element(
                 'p',
                 '',
-                `授权范围：${record.answer.scope === 'auto' ? '风险分级自动（高风险和未知仍确认）' : record.answer.scope === 'class' ? '本阶段这一类受限操作' : record.answer.scope === 'session' ? '仅此会话（当时的原生授权范围）' : '仅本次'}${record.automatic ? ' · 自动批准' : ''}`,
+                `授权范围：${record.answer.scope === 'auto' ? '风险分级自动（高风险和未知仍确认）' : record.answer.scope === 'class' ? (request.approvalOffer ? '本轮 · ' + request.approvalRisk?.scope?.label : '本阶段这一类受限操作') : record.answer.scope === 'session' ? '仅此会话（当时的原生授权范围）' : '仅本次'}${record.automatic ? ' · 自动批准' : ''}`,
               ),
             );
           if (record.answer)
@@ -2235,6 +2235,17 @@ export function createExecutionRecords({ api, showError }) {
       if (append && cursor) params.set('before', String(cursor));
       const data = await api(`/sessions/${id}/records?${params}`);
       if (version !== generation || id !== session) return;
+      const policy = data.approvalStatus;
+      if ($('records-approval-status'))
+        $('records-approval-status').textContent = policy
+          ? [
+              policy.paused ? '框架自动批准已暂停' : policy.label,
+              '原生沙箱 ' + (policy.sandbox || '未上报'),
+              '网络 ' +
+                (policy.network === undefined ? '未上报' : policy.network ? '允许' : '受限'),
+              '本轮授权 ' + policy.grantCount + ' 项',
+            ].join(' · ')
+          : '';
       const incoming = append ? [...items, ...data.items] : data.items,
         unique = [
           ...new Map(
@@ -2295,6 +2306,7 @@ export function createExecutionRecords({ api, showError }) {
     signature = '';
     expanded.clear();
     $('records-usage').textContent = '';
+    if ($('records-approval-status')) $('records-approval-status').textContent = '';
     render();
     void load();
   }

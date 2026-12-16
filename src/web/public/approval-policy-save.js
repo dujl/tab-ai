@@ -1,5 +1,38 @@
-function savedNotice(saved, request) {
-  if (request.revoke) return { text: '本会话临时授权已清除。', tone: 'success' };
+// Older servers may send a combined "auto" action. Never interpret an
+// unfamiliar option as either a one-time approval or a denial.
+export function supportedApprovalOptions(request) {
+  return (
+    request.approvalOptions ?? [
+      { id: 'allow', label: '允许本次' },
+      { id: 'deny', label: '拒绝' },
+    ]
+  ).filter(({ id }) => {
+    if (['allow', 'deny', 'cancel'].includes(id)) return true;
+    return (
+      ['class', 'session'].includes(id) &&
+      !!request.approvalOffer?.id &&
+      ['low', 'medium'].includes(request.approvalRisk?.level)
+    );
+  });
+}
+export function futureTurnPresets(data, boundary) {
+  const caps = data.executionCapabilities;
+  if (!['workspace', 'read-only'].includes(boundary) || !caps?.boundaries.includes(boundary))
+    return [];
+  return ['risk', 'ask', 'quiet'].filter(
+    (id) =>
+      caps.presets.includes(id) &&
+      !caps.unsupported?.some((p) => p.boundary === boundary && p.preset === id),
+  );
+}
+export function savedNotice(saved, request) {
+  if (request.revoke)
+    return {
+      text: saved.releasePending
+        ? '已撤销本轮授权，原生许可将在本轮结束后清理。审批策略不变。'
+        : '本会话临时授权已清除。',
+      tone: 'success',
+    };
   if (saved.pendingExecutionPolicy)
     return {
       text: `审批策略已保存：${saved.pendingExecutionLabel || '所选执行策略'}。已排队，下一轮生效；当前轮保持不变。`,

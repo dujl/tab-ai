@@ -1,3 +1,4 @@
+import { isolatedTestsSchema } from './core/isolated-tests.js';
 import { agentKindSchema } from './core/agent-kind.js';
 import { executionPolicySchema } from './core/execution-policy.js';
 import { groupIdSchema, groupModeSchema } from './core/group-mode.js';
@@ -25,6 +26,13 @@ const access = {
   defaultWorkspace: z.string().trim().min(1).optional(),
   allowedUsers: z.array(z.string().min(1)).min(1),
 };
+const defaultExecutionPolicy = executionPolicySchema
+  .refine(
+    (p) => p.boundary !== 'sandbox' && (p.preset !== 'inherit' || p.boundary === 'inherit'),
+    '默认策略须使用原生支持的执行范围。沿用原生策略时范围也须沿用。',
+  )
+  .nullable()
+  .optional();
 const schema = z
   .object({
     dataDir: z.string().default(DEFAULT_DATA_DIRECTORY),
@@ -52,14 +60,7 @@ const schema = z
         traecli: z
           .object({
             command: z.string().default('traecli'),
-            defaultExecutionPolicy: executionPolicySchema
-              .refine(
-                (p) =>
-                  p.boundary !== 'sandbox' && (p.preset !== 'inherit' || p.boundary === 'inherit'),
-                'TRAE CLI 默认策略须使用原生支持的执行范围；沿用原生策略时范围也须沿用。',
-              )
-              .nullable()
-              .optional(),
+            defaultExecutionPolicy,
           })
           .default({ command: 'traecli' }),
         agy: z
@@ -68,7 +69,9 @@ const schema = z
             inputAcceptanceTimeoutMs: z.number().int().min(1000).max(1_800_000).optional(),
           })
           .default({ command: 'agy' }),
-        codex: z.object({ command: z.string().default('codex') }).default({ command: 'codex' }),
+        codex: z
+          .object({ command: z.string().default('codex'), defaultExecutionPolicy })
+          .default({ command: 'codex' }),
         claude: z.object({ command: z.string().optional() }).default({}),
         opencode: z
           .object({ command: z.string().default('opencode') })
@@ -113,6 +116,7 @@ const schema = z
       .int()
       .min(1000)
       .default(30 * 60 * 1000),
+    isolatedTests: isolatedTestsSchema.optional(),
     approvalReuse: z
       .object({
         agents: z.array(agentKindSchema).optional(),
@@ -123,6 +127,7 @@ const schema = z
       })
       .strict()
       .optional(),
+    approvalBatchMs: z.number().int().min(0).max(2000).optional(),
     interactionTimeoutMs: z
       .number()
       .int()

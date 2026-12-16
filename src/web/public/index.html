@@ -140,6 +140,7 @@
             <h2>审批与记录</h2>
             <span class="muted">当前任务的持久记录</span>
           </div>
+          <p id="records-approval-status" class="footnote"></p>
           <div id="records-pending"></div>
           <div class="records-toolbar">
             <div id="records-kinds" class="task-tabs" aria-label="记录类型"></div>
@@ -321,6 +322,7 @@
             </section>
           </section>
         </details>
+        <section id="approval-grants" aria-live="polite"></section>
         <p id="approval-native-effective" class="footnote"></p>
         <p class="footnote">
           仅影响本
@@ -329,7 +331,7 @@
         <p id="approval-policy-error" class="form-error" role="alert"></p>
         <div class="dialog-actions">
           <button id="approval-policy-cancel" type="button">关闭</button
-          ><button id="approval-policy-revoke" type="button">仅清除临时授权</button
+          ><button id="approval-policy-revoke" type="button">清除临时授权（保留策略）</button
           ><button id="approval-policy-save" class="primary" type="submit">保存策略</button>
         </div>
       </form>

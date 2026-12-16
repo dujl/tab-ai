@@ -1,3 +1,5 @@
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { createDashboard } from '../src/web/server.js';
 import { ApprovalService } from '../src/core/approval-service.js';
 import { test } from 'node:test';
@@ -8,6 +10,11 @@ import { fixture, incoming, until } from './helpers.js';
 import { approvalEvidence } from '../src/agents/approval-evidence.js';
 import { assessApproval } from '../src/core/approval-risk.js';
 import { requestTurnPermissions } from '../src/agents/turn-permissions.js';
+import {
+  isolatedTestsSchema,
+  testSnapshot,
+  executeIsolatedTests,
+} from '../src/core/isolated-tests.js';
 import { validateExecutionPolicy } from '../src/core/execution-policy.js';
 
 const read = (filename: string, id: string, extra: Record<string, unknown> = {}) => ({
@@ -15,6 +22,118 @@ const read = (filename: string, id: string, extra: Record<string, unknown> = {})
   title: 'Read',
   detail: filename,
   approvalEvidence: approvalEvidence('codex', id, 'read', { file_path: filename, ...extra }),
+});
+
+test('a bound offer cannot be forged, silently extended to another directory, or reused after the turn', async () => {
+  const f = fixture();
+  try {
+    mkdirSync(join(f.dir, 'src'));
+    for (const name of ['a', 'b', 'src/c']) writeFileSync(join(f.dir, name), 'data');
+    f.agent.handler = async ({ hooks, signal }) => {
+      for (const name of ['a', 'b', 'src/c'])
+        await hooks.ask(read(join(f.dir, name), name), signal);
+    };
+    await f.manager.receive(incoming('go'));
+    await until(() => f.manager.interactions().length === 1);
+    const r = f.manager.interactions()[0]!;
+    assert.throws(
+      () => f.manager.answer(r.sessionId, r.id, { allow: true, scope: 'class', offerId: 'other' }),
+      /失效/,
+    );
+    f.manager.answer(r.sessionId, r.id, {
+      allow: true,
+      scope: 'class',
+      offerId: r.approvalOffer!.id,
+    });
+    await until(() => f.manager.interactions().some((q) => q.detail.endsWith('src/c')));
+    assert.equal(f.manager.approvalPolicyInfo(r.sessionId).grants.length, 1);
+    const next = f.manager.interactions()[0]!;
+    assert.match(next.approvalSummary!.caution!, /与已有授权不同/);
+    f.manager.answer(next.sessionId, next.id, { allow: false });
+    await f.manager.idle();
+    assert.equal(f.manager.approvalPolicyInfo(r.sessionId).grants.length, 0);
+    assert.equal(
+      f.store.approvals.records(r.sessionId).filter((x) => x.decision?.source === 'grant').length,
+      1,
+    );
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('pause blocks rules immediately, survives stale settings and does not approve pending requests', async () => {
+  const f = fixture();
+  try {
+    const s = f.store.create(incoming('').route, 'codex', f.dir);
+    s.approvalControl = { mode: 'risk-based', revision: 1 };
+    f.store.save(s);
+    writeFileSync(join(f.dir, 'file'), 'x');
+    f.agent.handler = async ({ hooks, signal }) => {
+      await hooks.ask(read(join(f.dir, '.env'), 'first'), signal);
+      await hooks.ask(read(join(f.dir, 'file'), 'second'), signal);
+    };
+    await f.manager.receive(incoming('go'));
+    await until(() => f.manager.interactions().length === 1);
+    const info = f.manager.approvalPolicyInfo(s.id);
+    const a = f.manager.controlApprovals(s.id, info.revision, info.automation.epoch, 'pause');
+    assert.equal(a.automation.paused, true);
+    assert.throws(() =>
+      f.manager.controlApprovals(s.id, info.revision, info.automation.epoch, 'resume'),
+    );
+    f.manager.answer(s.id, f.manager.interactions()[0]!.id, { allow: false });
+    await until(() => f.manager.interactions().length === 1);
+    const next = f.manager.interactions()[0]!;
+    assert.equal(next.approvalOffer, undefined);
+    await f.manager.setApprovalPolicy(
+      s.id,
+      'on-request',
+      f.manager.approvalPolicyInfo(s.id).revision,
+      true,
+    );
+    assert.equal(f.manager.approvalPolicyInfo(s.id).frameworkMode, 'risk-based');
+    assert.equal(f.manager.interactions().length, 1);
+    f.manager.answer(s.id, next.id, { allow: false });
+    await f.manager.idle();
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('ordinary concurrent prompts share one reminder, urgent ones stay separate and each decision remains independent', async () => {
+  const f = fixture();
+  try {
+    f.config.interactionTimeoutMs = 60000;
+    f.config.approvalBatchMs = 70;
+    for (const name of ['a', 'b', 'c']) writeFileSync(join(f.dir, name), 'x');
+    f.agent.handler = async ({ hooks, signal }) => {
+      await Promise.all(
+        ['a', 'b', 'c', '.env'].map((n) => hooks.ask(read(join(f.dir, n), n), signal)),
+      );
+    };
+    await f.manager.receive(incoming('go'));
+    await until(() => f.channel.sent.some((x) => x.text.includes('3 项待审批')));
+    const pending = f.manager.interactions();
+    assert.equal(pending.length, 4);
+    const summaries = f.channel.sent.filter((x) => x.text.includes('/tab approve'));
+    assert.equal(summaries.length, 2);
+    await until(() => f.store.approvals.metrics(pending[0]!.sessionId).notices.length === 2);
+    assert.equal(
+      f.store.approvals.metrics(pending[0]!.sessionId).notices.find((n) => n.kind === 'digest')
+        ?.requests,
+      3,
+    );
+    assert.ok(
+      summaries[0]!.text.includes(pending.find((x) => x.approvalRisk?.level === 'high')!.id),
+    );
+    for (const r of pending) f.manager.answer(r.sessionId, r.id, { allow: false });
+    await f.manager.idle();
+    assert.equal(
+      f.store.approvals.records(pending[0]!.sessionId).filter((x) => x.decision).length,
+      4,
+    );
+  } finally {
+    await f.cleanup();
+  }
 });
 
 test('turn permission subsets preserve original targets, reject stale turns and never persist', async () => {
@@ -100,6 +219,137 @@ test('unsupported preset and sandbox combination fails even when individual choi
       },
     ),
   );
+});
+
+test('isolated test manifest rejects unlisted targets and never snapshots unrelated files', async () => {
+  const f = fixture();
+  try {
+    const config = isolatedTestsSchema.parse({
+      workspace: f.dir,
+      image: 'sha256:' + '1'.repeat(64),
+      files: ['test_sample.py'],
+    });
+    writeFileSync(join(f.dir, 'test_sample.py'), 'def test_one(): pass');
+    writeFileSync(join(f.dir, 'other.py'), 'def test_other(): pass');
+    await assert.rejects(testSnapshot(config, { target: 'other.py' }, f.dir), /清单/);
+    if (process.platform === 'linux') {
+      const data = await testSnapshot(config, {}, f.dir);
+      assert.deepEqual(Object.keys(JSON.parse(data.snapshot).files), ['test_sample.py']);
+    } else {
+      await assert.rejects(testSnapshot(config, {}, f.dir), /Linux/);
+    }
+    assert.equal(
+      isolatedTestsSchema.safeParse({ ...config, files: ['../escape.py'] }).success,
+      false,
+    );
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test(
+  'opt-in Docker smoke test uses an offline disposable copy and a non-root process',
+  { skip: !process.env.TAB_AI_TEST_IMAGE_ID },
+  async () => {
+    const f = fixture();
+    try {
+      const config = isolatedTestsSchema.parse({
+        workspace: f.dir,
+        image: process.env.TAB_AI_TEST_IMAGE_ID,
+        files: ['test_sample.py'],
+        framework: 'unittest',
+      });
+      writeFileSync(
+        join(f.dir, 'test_sample.py'),
+        `import unittest, os, socket, pathlib
+class Sample(unittest.TestCase):
+ def test_isolation(self):
+  assert os.getuid()!=0
+  assert not pathlib.Path('/var/run/docker.sock').exists()
+  assert all(n=='lo' for i,n in socket.if_nameindex())
+  pathlib.Path('copy_only').write_text('local')
+`,
+      );
+      const data = await testSnapshot(config, {}, f.dir);
+      const r = await executeIsolatedTests(config, data.snapshot, AbortSignal.timeout(15000));
+      assert.equal(r.exitCode, 0, r.output);
+      assert.match(r.output, /Ran 1 test/);
+      assert.equal((await import('node:fs')).existsSync(join(f.dir, 'copy_only')), false);
+    } finally {
+      await f.cleanup();
+    }
+  },
+);
+
+test('grant controls require authentication and a fresh epoch, preserve pending prompts and report counters', async () => {
+  const f = fixture(),
+    server = createDashboard(f.manager, 'test-token');
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  try {
+    f.config.interactionTimeoutMs = 30000;
+    f.config.approvalBatchMs = 0;
+    for (const name of ['a', 'b']) writeFileSync(join(f.dir, name), 'data');
+    f.agent.handler = async ({ hooks, signal }) => {
+      await Promise.all(['a', 'b'].map((n) => hooks.ask(read(join(f.dir, n), n), signal)));
+    };
+    await f.manager.receive(incoming('go'));
+    await until(() => f.manager.interactions().length === 2);
+    const [first, second] = f.manager.interactions();
+    const url =
+      'http://127.0.0.1:' +
+      (server.address() as { port: number }).port +
+      '/api/sessions/' +
+      first!.sessionId +
+      '/';
+    const headers = { Authorization: 'Bearer test-token', 'Content-Type': 'application/json' };
+    const list = async () =>
+      (await (await fetch(url + 'approval-grants', { headers })).json()) as any;
+    const post = (path: string, info: any) =>
+      fetch(url + path, {
+        headers,
+        method: 'POST',
+        body: JSON.stringify({ revision: info.revision, epoch: info.automation.epoch }),
+      });
+    assert.equal((await fetch(url + 'approval-grants')).ok, false);
+    f.manager.answer(first!.sessionId, first!.id, {
+      allow: true,
+      scope: 'class',
+      offerId: first!.approvalOffer!.id,
+    });
+    const info = await list();
+    assert.equal(info.items.length, 1);
+    assert.equal((await post('approval-grants/' + info.items[0].id + '/revoke', info)).status, 200);
+    assert.equal((await list()).items.length, 0);
+    assert.equal((await post('approval-automation/pause', info)).ok, false);
+    assert.equal((await post('approval-automation/pause', await list())).status, 200);
+    assert.equal((await list()).automation.paused, true);
+    assert.equal((await post('approval-automation/resume', await list())).status, 200);
+    assert.equal(f.manager.interactions()[0]!.approvalOffer, undefined);
+    assert.throws(
+      () =>
+        f.manager.answer(second!.sessionId, second!.id, {
+          allow: true,
+          scope: 'class',
+          offerId: second!.approvalOffer!.id,
+        }),
+      /失效/,
+    );
+    f.manager.answer(second!.sessionId, second!.id, { allow: false });
+    await f.manager.idle();
+    const audit = (await (await fetch(url + 'approval-audit', { headers })).json()) as any;
+    assert.equal(audit.metrics.human, 2);
+    assert.equal(
+      audit.metrics.humanWaitMs,
+      Math.max(...audit.items.map((r: any) => r.decidedAt)) -
+        Math.min(...audit.items.map((r: any) => r.at)),
+    );
+    assert.equal(audit.metrics.reused, 0);
+    assert.equal(audit.metrics.waiting, 0);
+    assert.ok(audit.items.every((item: any) => item.decidedAt >= item.at));
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()));
+    await f.cleanup();
+  }
 });
 
 test('a read grant requires the same session, stage, network boundary and permissions', async () => {
@@ -235,6 +485,63 @@ test('shadow rollout records eligible requests without extending a single decisi
     await f.cleanup();
   }
 });
+
+test(
+  'task tool executes only after consent and reuses a bounded grant on the next invocation',
+  { skip: !process.env.TAB_AI_TEST_IMAGE_ID },
+  async () => {
+    const f = fixture();
+    try {
+      f.config.turnTimeoutMs = 30000;
+      f.config.interactionTimeoutMs = 15000;
+      f.config.approvalBatchMs = 0;
+      f.config.isolatedTests = isolatedTestsSchema.parse({
+        workspace: f.dir,
+        image: process.env.TAB_AI_TEST_IMAGE_ID,
+        files: ['test_sample.py'],
+        framework: 'unittest',
+      });
+      writeFileSync(
+        join(f.dir, 'test_sample.py'),
+        'import unittest\nclass Example(unittest.TestCase):\n def test_one(self): self.assertTrue(True)\n',
+      );
+      const results: unknown[] = [];
+      f.agent.handler = async (run) => {
+        const client = new Client({ name: 'test', version: '1' });
+        const bridge = run.taskBridge!;
+        try {
+          await client.connect(
+            new StreamableHTTPClientTransport(new URL(bridge.url), {
+              requestInit: { headers: { Authorization: 'Bearer ' + bridge.token } },
+            }),
+          );
+          for (const args of [{}, { target: 'test_sample.py', verbose: true }]) {
+            results.push(await client.callTool({ name: 'task_test_isolated', arguments: args }));
+          }
+        } finally {
+          await client.close();
+        }
+      };
+      await f.manager.receive(incoming('go'));
+      await until(() => f.manager.interactions().length === 1);
+      const prompt = f.manager.interactions()[0]!;
+      assert.equal(prompt.approvalRisk?.rule, 'isolated-test');
+      assert.equal(results.length, 0);
+      f.manager.answer(prompt.sessionId, prompt.id, {
+        allow: true,
+        scope: 'class',
+        offerId: prompt.approvalOffer!.id,
+      });
+      await f.manager.idle();
+      assert.equal(results.length, 2);
+      for (const r of results) assert.match(JSON.stringify(r), /Ran 1 test/);
+      assert.equal(f.store.approvals.metrics(prompt.sessionId).reused, 1);
+      assert.equal(f.manager.approvalPolicyInfo(prompt.sessionId).grants.length, 0);
+    } finally {
+      await f.cleanup();
+    }
+  },
+);
 
 test('Pi denies implicit read access to protected files using the same path policy as other agents', async () => {
   const { PiRunExtension } = await import('../src/agents/pi-extension.js');

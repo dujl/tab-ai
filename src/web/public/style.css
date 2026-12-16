@@ -3136,6 +3136,26 @@ main {
     grid-template-columns: 75px minmax(0, 1fr);
   }
 }
+#approval-grants {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 8px;
+  align-items: center;
+  overflow-wrap: anywhere;
+}
+#approval-grants > :is(p, div) {
+  grid-column: 1 / -1;
+  margin: 0;
+}
+#approval-grants > div {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  justify-content: space-between;
+}
+#approval-grants button {
+  flex-shrink: 0;
+}
 #approval-policy-dialog .dialog-actions {
   flex-wrap: wrap;
 }
@@ -3557,6 +3577,22 @@ main {
   min-height: 44px;
   min-width: 108px;
   padding: 10px 16px;
+}
+.approval-scope-confirm {
+  overflow-wrap: anywhere;
+  max-height: 90dvh;
+  padding: 24px;
+}
+.approval-scope-confirm h2 {
+  margin-bottom: 16px;
+  font-size: 19px;
+}
+.approval-scope-confirm p {
+  white-space: pre-wrap;
+  font-size: 14px;
+}
+.approval-scope-confirm .dialog-actions {
+  flex-wrap: wrap;
 }
 #approval-reader {
   width: min(1100px, calc(100vw - 32px));

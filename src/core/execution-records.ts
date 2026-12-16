@@ -117,18 +117,18 @@ export function interactionDetailsText(record: ReturnType<typeof interactionReco
   };
   const scope =
     request.kind === 'approval' && status === 'allowed'
-      ? `\n授权范围：${answer?.scope === 'auto' ? '已开启风险分级自动（高风险和未知仍确认）' : answer?.scope === 'class' ? '本会话当前阶段内这一类受限操作' : answer?.scope === 'session' ? '本会话内（以原生 Agent 实际授权范围为准）' : '仅本次'}`
+      ? `\n授权范围：${answer?.scope === 'auto' ? '已开启风险分级自动（高风险和未知仍确认）' : answer?.scope === 'class' ? (request.approvalOffer ? '本轮授权 · ' + request.approvalRisk?.scope?.label : '本会话当前阶段内这一类受限操作') : answer?.scope === 'session' ? '本会话内（以原生 Agent 实际授权范围为准）' : '仅本次'}`
       : '';
   const risk = record.risk;
   const audit = [
     record.decisionSource
-      ? `决定来源：${({ human: '用户', rule: '风险规则自动', grant: '本会话类别授权', 'native-grant': '原生精确授权' } as Record<string, string>)[record.decisionSource] ?? record.decisionSource}`
+      ? `决定来源：${({ human: '用户', rule: '风险规则自动', grant: risk?.version === '3' ? '本轮授权' : '本会话类别授权', 'native-grant': '原生精确授权' } as Record<string, string>)[record.decisionSource] ?? record.decisionSource}`
       : '',
     risk
       ? `风险：${{ low: '低', medium: '中', high: '高', unknown: '待判断' }[risk.level]} · ${risk.reason}\n依据：${risk.rule} · v${risk.version}`
       : '',
     risk?.profile
-      ? `执行授权：${risk.profile.id === 'trusted-project-test' ? '可信项目测试' : '限定本机检查'}${risk.profile.project ? ` · ${risk.profile.project}` : ''}；原生本次权限，非操作系统隔离保证`
+      ? `${risk.version === '3' ? '命令类型' : '执行授权'}：${risk.profile.id === 'trusted-project-test' ? '项目测试' : '限定本机检查'}${risk.profile.project ? ` · ${risk.profile.project}` : ''}；原生本次权限，非操作系统隔离保证`
       : '',
   ]
     .filter(Boolean)

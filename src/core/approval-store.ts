@@ -68,15 +68,20 @@ export class ApprovalStore {
       .prepare('INSERT INTO approval_evaluations VALUES (?,?,?,?)')
       .run(randomUUID(), id, JSON.stringify(risk), Date.now());
   }
-  reevaluate(id: string, boundary: string, risk: ApprovalRisk) {
-    this.db
-      .prepare(
-        "UPDATE approval_requests SET boundary=? WHERE id=? AND state IN ('evaluating','awaiting_human')",
-      )
-      .run(boundary, id);
-    this.db
-      .prepare('INSERT INTO approval_evaluations VALUES (?,?,?,?)')
-      .run(randomUUID(), id, JSON.stringify(risk), Date.now());
+  // Count human prompts, not silent rule hits. Persist the first offer even
+  // when the user ignores it, the RPC times out, or the service restarts.
+  firstPolicyPrompt(sessionId: string, requestId: string) {
+    return (
+      this.db
+        .prepare(
+          `
+      UPDATE approval_requests SET data=json_set(data,'$.policyPrompt',1)
+      WHERE id=? AND session_id=? AND state='evaluating' AND NOT EXISTS (
+        SELECT 1 FROM approval_requests WHERE session_id=? AND json_extract(data,'$.policyPrompt')=1
+      )`,
+        )
+        .run(requestId, sessionId, sessionId).changes === 1
+    );
   }
   state(id: string, state: string) {
     this.db.prepare('UPDATE approval_requests SET state=? WHERE id=?').run(state, id);

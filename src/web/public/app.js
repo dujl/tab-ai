@@ -10,7 +10,13 @@ import {
 } from '/dashboard.js';
 import { renderMarkdown } from '/markdown.js';
 import { showAgentRelay } from '/agent-relay.js';
-import { createApprovalPolicySaver, updateApprovalPolicyNotice } from '/approval-policy-save.js';
+import {
+  createApprovalPolicySaver,
+  updateApprovalPolicyNotice,
+  supportedApprovalOptions,
+  futureTurnPresets,
+  savedNotice,
+} from '/approval-policy-save.js';
 import { preserveConversationScroll } from '/transcript-scroll.js';
 import {
   taskRecoveryState,
@@ -176,6 +182,7 @@ function safe(fn) {
 }
 function setSelected(id) {
   if (selected === id) return;
+  scopeConfirmation?.dialog.close();
   if (selected) drafts.set(selected, $('prompt').value);
   recoveryEvidenceDrafts.save($('task-recovery-evidence').value);
   $('task-recovery-evidence').value = '';
@@ -776,6 +783,134 @@ function showApprovalReader(card, request, returnButton) {
   if (!dialog.open) dialog.showModal();
 }
 
+// Keep scoped approval inside the fullscreen document, even over the expanded reader.
+// The original card is replaced when a request or its offered scope changes.
+let scopeConfirmation;
+function confirmApprovalScope(card, request, option, submit) {
+  if (scopeConfirmation?.dialog.open || !card.isConnected) return;
+  const dialog = node('dialog', 'approval-scope-confirm');
+  const title = node('h2', '', option.label);
+  title.id = 'approval-scope-title';
+  const description = node(
+    'p',
+    '',
+    option.description || '请确认允许当前请求及授权范围内的后续操作。',
+  );
+  description.id = 'approval-scope-description';
+  dialog.setAttribute('aria-labelledby', title.id);
+  dialog.setAttribute('aria-describedby', description.id);
+  const actions = node('div', 'dialog-actions');
+  const back = node('button', '', '返回');
+  const confirm = node('button', 'primary', '确认允许');
+  back.type = confirm.type = 'button';
+  back.autofocus = true;
+  back.onclick = () => dialog.close();
+  confirm.onclick = () => {
+    if (!dialog.open) return;
+    dialog.close();
+    if (!card.isConnected || (request.expiresAt != null && request.expiresAt <= Date.now())) {
+      showError(new Error('审批请求已变化或过期，未提交授权。'));
+      return;
+    }
+    submit();
+  };
+  dialog.onclose = () => {
+    if (scopeConfirmation?.dialog === dialog) scopeConfirmation = undefined;
+    dialog.remove();
+  };
+  actions.append(back, confirm);
+  dialog.append(
+    title,
+    node('strong', '', request.approvalSummary?.operation || request.title),
+    description,
+    actions,
+  );
+  document.body.append(dialog);
+  scopeConfirmation = { card, dialog };
+  dialog.showModal();
+}
+
+async function chooseFutureTurns(card, request, origin) {
+  if (scopeConfirmation?.dialog.open || !card.isConnected) return;
+  const target = request.sessionId;
+  const boundary = request.futureTurnChoice.boundary;
+  const dialog = node('dialog', 'approval-scope-confirm future-turn-choice');
+  const heading = node('h2', '', '本会话后续轮次审批');
+  dialog.setAttribute('aria-label', heading.textContent);
+  const status = node('p', 'footnote', '正在核验 Agent 支持的审批模式…');
+  status.setAttribute('role', 'status');
+  const select = node('select');
+  select.setAttribute('aria-label', '后续审批方式');
+  select.hidden = true;
+  const actions = node('div', 'dialog-actions');
+  const back = node('button', '', '返回');
+  const save = node('button', 'primary', '保存');
+  back.autofocus = true;
+  back.onclick = () => dialog.close();
+  save.disabled = true;
+  actions.append(back, save);
+  dialog.append(
+    heading,
+    node('strong', '', (origin?.title || target) + ' · ' + target.slice(0, 8)),
+    node(
+      'p',
+      '',
+      '从下一轮起生效，仅限这个会话。当前工具仍需单独决定。保留' +
+        (boundary === 'workspace' ? '工作区写入沙箱。' : '只读沙箱。'),
+    ),
+    select,
+    status,
+    actions,
+  );
+  dialog.onclose = () => {
+    if (scopeConfirmation?.dialog === dialog) scopeConfirmation = undefined;
+    dialog.remove();
+  };
+  document.body.append(dialog);
+  scopeConfirmation = { card, dialog };
+  dialog.showModal();
+  try {
+    const data = await api(`/sessions/${target}/approval-policy?refresh=1`);
+    if (!dialog.open || !card.isConnected) return;
+    const presets = futureTurnPresets(data, boundary);
+    if (!presets.length || data.pendingExecutionPolicy)
+      throw Error('当前没有可用选项或已有排队设置，请查看审批策略。');
+    const labels = { risk: '风险分级自动', ask: '按需人工确认', quiet: '免审批执行' };
+    select.replaceChildren(...presets.map((id) => new Option(labels[id], id)));
+    select.hidden = false;
+    select.value = data.frameworkMode === 'manual' ? 'ask' : 'risk';
+    select.onchange = () => {
+      const quiet = select.value === 'quiet';
+      save.disabled = !select.value;
+      save.textContent = quiet ? '确认后续轮次免审批' : '保存';
+      status.textContent = quiet
+        ? '沙箱内的删除、脚本等高风险操作也可能直接执行。超出沙箱的操作可能失败。可随时在审批策略中改回。'
+        : select.value === 'risk'
+          ? '自动处理核验通过的普通读写，风险或范围不明的请求仍需确认。'
+          : '原生上报的工具请求由你确认。';
+    };
+    select.onchange();
+    save.onclick = async () => {
+      if (!dialog.open || !card.isConnected || !presets.includes(select.value)) return;
+      save.disabled = select.disabled = true;
+      try {
+        const saved = await api(`/sessions/${target}/approval-policy`, {
+          revision: data.revision,
+          futureTurns: { requestId: request.id, preset: select.value },
+        });
+        approvalPolicyFeedback.set(target, savedNotice(saved, {}));
+        dialog.close();
+        await refresh().catch(showError);
+      } catch (error) {
+        status.textContent = error.message;
+        save.disabled = select.disabled = false;
+      }
+    };
+  } catch (error) {
+    status.textContent = error.message;
+  }
+}
+const interactionCards = new WeakMap();
 function renderInteractions() {
   const currentTask = (state.tasks || []).find((t) => t.sessionId === selected);
   const pending = state.interactions.filter(
@@ -793,9 +928,20 @@ function renderInteractions() {
   if (signature === interactionSignature) return;
   const restoreScroll = preserveConversationScroll($('messages'));
   interactionSignature = signature;
+  // A second branch can request approval while the user is typing an answer.
+  const existing = new Map(
+    [...$('interactions').children].map((card) => [card.dataset.requestId, card]),
+  );
+  const focused = $('interactions').contains(document.activeElement)
+    ? document.activeElement
+    : null;
   $('interactions').replaceChildren(
     ...pending.map((request) => {
+      const prior = existing.get(request.id);
+      const key = JSON.stringify(request);
+      if (prior && interactionCards.get(prior) === key) return prior;
       const card = node('div', 'interaction');
+      interactionCards.set(card, key);
       card.dataset.requestId = request.id;
       if (request.kind === 'approval') {
         card.classList.add('approval-card');
@@ -862,7 +1008,7 @@ function renderInteractions() {
           if (summary.caution) card.append(node('p', 'approval-caution', summary.caution));
         }
         const detail = node('details', 'approval-detail');
-        detail.open = true;
+        detail.open = ['high', 'unknown'].includes(request.approvalRisk?.level);
         detail.append(node('summary', '', '查看完整请求'), node('pre', '', request.detail));
         card.append(
           detail,
@@ -889,39 +1035,39 @@ function renderInteractions() {
               `风险：${{ low: '低', medium: '中', high: '高', unknown: '待判断' }[request.approvalRisk.level]} · ${request.approvalRisk.reason}`,
             ),
           );
-        const options = request.approvalOptions || [
-          { id: 'allow', label: '允许本次' },
-          { id: 'deny', label: '拒绝' },
-        ];
+        const options = supportedApprovalOptions(request);
+        if (request.approvalOptions?.some((o) => o.id === 'auto'))
+          card.append(node('p', 'footnote', '请在“审批策略”中单独设置自动审批。'));
         for (const option of options) {
           if (option.description)
             card.append(node('p', 'footnote', `${option.label}：${option.description}`));
-          const b = node(
-            'button',
-            ['allow', 'session', 'auto', 'class'].includes(option.id) ? 'primary' : '',
-            option.label,
-          );
+          const b = node('button', option.id === 'allow' ? 'primary' : '', option.label);
           b.dataset.approvalOption = option.id;
           b.title = option.description || '';
-          b.onclick = () => {
-            if (option.id === 'auto' && !window.confirm(option.description)) return;
-            return decide(
-              option.id === 'auto'
-                ? { allow: true, scope: 'auto' }
-                : option.id === 'class'
-                  ? { allow: true, scope: 'class', offerId: request.approvalOffer?.id }
-                  : option.id === 'session'
-                    ? { allow: true, scope: 'session' }
-                    : option.id === 'cancel'
-                      ? { allow: false, cancel: true }
-                      : { allow: option.id === 'allow' },
+          const submit = () =>
+            decide(
+              option.id === 'class'
+                ? { allow: true, scope: 'class', offerId: request.approvalOffer?.id }
+                : option.id === 'session'
+                  ? { allow: true, scope: 'session' }
+                  : option.id === 'cancel'
+                    ? { allow: false, cancel: true }
+                    : { allow: option.id === 'allow' },
             );
-          };
+          b.onclick = ['class', 'session'].includes(option.id)
+            ? () => confirmApprovalScope(card, request, option, submit)
+            : submit;
           actions.append(b);
         }
-        if (!options.some((o) => ['session', 'auto'].includes(o.id)))
+        if (!options.some((o) => ['session', 'class'].includes(o.id)))
           card.append(node('p', 'footnote', '本次未提供会话内授权，不能扩大为“允许所有”。'));
         card.append(actions);
+        if (request.futureTurnChoice) {
+          const choose = node('button', 'future-turn-policy', '设置本会话后续轮次审批');
+          choose.type = 'button';
+          choose.onclick = () => chooseFutureTurns(card, request, origin);
+          card.append(choose);
+        }
       } else {
         const inputs = new Map();
         if (request.detail) card.append(node('p', 'approval-caution', request.detail));
@@ -986,6 +1132,8 @@ function renderInteractions() {
       return card;
     }),
   );
+  if (scopeConfirmation && !scopeConfirmation.card.isConnected) scopeConfirmation.dialog.close();
+  if (focused?.isConnected) focused.focus({ preventScroll: true });
   if ($('approval-reader').open && approvalReaderRequest) {
     const request = pending.find((item) => item.id === approvalReaderRequest);
     const card = [...$('interactions').children].find(
@@ -1055,8 +1203,64 @@ function showApprovalPolicyDescription() {
     approvalPolicyData?.nativeModes.find((m) => m.id === $('approval-policy-mode').value)
       ?.description || '先读取当前 Agent 实际支持的选项；未核验的模式不展示。';
 }
+function renderGrantControls(data) {
+  const controls = $('approval-grants');
+  const target = approvalPolicyTarget,
+    context = approvalPolicyContext;
+  const paused = data.automation?.paused;
+  const update = (label, path) => {
+    const b = node('button', '', label);
+    b.type = 'button';
+    b.onclick = async () => {
+      b.disabled = true;
+      try {
+        const latest = await api('/sessions/' + target + '/' + path, {
+          revision: data.revision,
+          epoch: data.automation.epoch,
+        });
+        if (target !== approvalPolicyTarget || context !== approvalPolicyContext) return;
+        approvalPolicyData = latest;
+        renderGrantControls(latest);
+        $('approval-policy-error').textContent = '';
+      } catch (e) {
+        if (context === approvalPolicyContext) $('approval-policy-error').textContent = e.message;
+      } finally {
+        b.disabled = false;
+      }
+    };
+    return b;
+  };
+  controls.replaceChildren(
+    node('strong', '', paused ? '框架自动批准已暂停' : '本轮授权 · ' + data.grants.length),
+    update(
+      paused ? '恢复框架自动批准' : '暂停框架自动批准',
+      'approval-automation/' + (paused ? 'resume' : 'pause'),
+    ),
+    node(
+      'p',
+      'footnote',
+      '暂停会撤销本轮授权。原生自行放行的操作不受影响。单独撤销授权不会关闭分级规则。' +
+        (data.releasePending ? ' 原生许可等待本轮结束后清理。' : ''),
+    ),
+  );
+  for (const g of data.grants) {
+    const row = node(
+      'div',
+      '',
+      g.label +
+        ' · 本轮结束或 ' +
+        new Date(g.expiresAt).toLocaleTimeString() +
+        ' 失效 · 来源 ' +
+        g.requestId.slice(0, 8) +
+        (g.lastUsed ? ' · 最近使用 ' + new Date(g.lastUsed).toLocaleTimeString() : ''),
+    );
+    row.append(update('撤销', 'approval-grants/' + g.id + '/revoke'));
+    controls.append(row);
+  }
+}
 function renderApprovalPolicyData() {
   const data = approvalPolicyData;
+  if (data.automation) renderGrantControls(data);
   const caps = data.executionCapabilities;
   const selectedPolicy = data.pendingExecutionPolicy ?? data.executionPolicy;
   $('execution-preset').replaceChildren(
@@ -1089,7 +1293,7 @@ function renderApprovalPolicyData() {
   $('approval-policy-mode').value = data.mode;
   const live = data.nativeState;
   $('approval-native-effective').textContent = live
-    ? `最近原生回执：审批 ${live.policy || '未上报'} · 审查者 ${live.reviewer || '未上报'} · 沙箱 ${live.sandbox || '未上报'}。${live.verification === 'launch-configured' ? '仅确认启动参数；完整原生权限未上报。' : ''}采样 ${new Date(live.at).toLocaleString()}；保存新设置后需下一轮回执确认。`
+    ? `最近原生回执：审批 ${live.policy || '未上报'} · 审查者 ${live.reviewer || '未上报'} · 沙箱 ${live.sandbox || '未上报'} · 网络 ${live.networkAccess === undefined ? '未上报' : live.networkAccess ? '允许' : '受限'} · 附加写根 ${live.writableRootCount ?? '未上报'}。${live.reused ? '沿用原实例回执。' : ''}${live.verification === 'launch-configured' ? '仅确认启动参数；完整原生权限未上报。' : ''}采样 ${new Date(live.at).toLocaleString()}；保存新设置后需下一轮回执确认。`
     : '原生实际生效设置：尚未确认。首次运行收到原生回执后更新，不从默认值推测。';
   showApprovalPolicyDescription();
 }

@@ -61,7 +61,7 @@ node dist/cli.js -c /path/to/config.json serve
 node dist/cli.js -c /path/to/config.json dashboard
 ```
 
-在 Tasks 新建任务时选择 **Antigravity CLI**，发送明确目标，在对话、审批与执行、
+在 Tasks 新建任务时选择 **Antigravity CLI**，发送明确目标，在对话、审批与记录、
 Agent 待办中查看结果。接入 Bot 后，聊天可以使用 `/tab new agy`；`agycli`、`agy cli`、
 `antigravity`、`antigravity-cli` 和 `Antigravity CLI` 会解析为同一种 Agent。配置文件
 使用规范标识 `agy`。Bot 接入步骤见 [接入向导](onboarding.md)。
@@ -77,8 +77,8 @@ IM 继续同一上下文。未设置通道背景和附加指令的会话可使�
 默认模型沿用原生配置，在当前 Session 的模型/思考面板读取 ACP 返回的 `configOptions`
 （或 `models.availableModels`）并应用到会话。审批策略支持 `native`、`default`、
 `accept-edits`、`auto` 和 `plan`，范围说明见 [会话审批](session-approvals.md)。单次请求
-通过 ACP `session/request_permission` 透出；选择“本会话允许”时仅在当前 tab-ai Session
-内存记录精确请求范围并回传原生单次允许，不修改全局配置，不跨会话共享。
+通过 ACP `session/request_permission` 透出。同轮同一工具调用的前序提案可补充缺失参数，冲突时停止。
+本轮授权仅对核验过的范围生效，向原生回传单次允许。仅提供持久允许时不签发临时许可。
 
 发送输入前，适配器会检查 ACP 提供的模型目录及当前模型。目录为空或当前模型不在目录中时，
 本轮停止并提示刷新模型或重新选择，不自动换模型、不新建替代上下文。原生默认模型可能依赖

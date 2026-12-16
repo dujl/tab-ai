@@ -1,5 +1,6 @@
 import {
   executionPolicySchema,
+  successorExecutionPolicy,
   executionControl,
   validateExecutionPolicy,
   executionLabel,
@@ -292,7 +293,8 @@ export class AgentRelay {
     if (input.executionPolicy && input.approvalPolicy)
       throw Error('执行策略不能与原生审批字符串同时指定');
     const transferredPolicy =
-      input.executionPolicy ?? (input.approvalPolicy ? undefined : session.executionPolicy);
+      input.executionPolicy ??
+      (input.approvalPolicy ? undefined : successorExecutionPolicy(session.executionPolicy));
     const existing = this.store.stages.byKey(id, input.key);
     if (existing) {
       if (

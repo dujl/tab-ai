@@ -70,7 +70,7 @@ node dist/cli.js -c /path/to/config.json serve
 node dist/cli.js -c /path/to/config.json dashboard
 ```
 
-在 Tasks 新建任务时选择 **TRAE CLI**，发送明确目标，在对话、审批与执行、
+在 Tasks 新建任务时选择 **TRAE CLI**，发送明确目标，在对话、审批与记录、
 Agent 待办中查看结果。接入 Bot 后，聊天可以使用 `/tab new traecli`；
 `traexcli`、`traex` 和 `TRAE CLI` 名称会解析为同一种 Agent。配置文件使用
 规范标识 `traecli`。Bot 接入步骤见 [接入向导](onboarding.md)。
@@ -84,9 +84,10 @@ Agent 待办中查看结果。接入 Bot 后，聊天可以使用 `/tab new trae
 管理 ID 和原生 ID 的用途不同，参见 [会话控制](session-management.md)。
 
 默认模型沿用原生配置，在当前 Session 的模型/思考面板可以选择原生目录
-提供的模型和强度。审批默认采用 `on-request`；选择 `native` 则沿用原生
-权限配置。单次允许、会话范围、框架自动允许和原生自动审查的范围与撤销
-方式见 [会话审批](session-approvals.md)。选择某种审批策略不修改原生沙箱。
+提供的模型和强度。新会话默认使用风险分级自动和工作区写入沙箱，原生按需
+询问（`on-request`）。选择 `native` 可沿用原生权限配置。首次人工审批时
+可以[设置本会话后续轮次](execution-policy.md#只设置本会话的后续轮次)，保留已核验的沙箱类型。
+不同授权的范围和撤销方式见[会话审批](session-approvals.md)。
 
 工具、计划和 Token 统计来自原生事件；没有上报的值显示未知。原生压缩
 需要完成信号才显示完成，停止当前轮保留历史。原生扩展和循环能力取决于

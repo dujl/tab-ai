@@ -13,9 +13,19 @@ export const executionPolicySchema = z
 export type ExecutionPolicy = z.infer<typeof executionPolicySchema>;
 export const DEFAULT_TRAE_EXECUTION_POLICY = {
   version: 1,
-  preset: 'quiet',
+  preset: 'risk',
   boundary: 'workspace',
 } as const satisfies ExecutionPolicy;
+export const DEFAULT_CODEX_EXECUTION_POLICY = {
+  version: 1,
+  preset: 'risk',
+  boundary: 'inherit',
+} as const satisfies ExecutionPolicy;
+
+// The user can opt out of prompts for this session, never for its successor.
+export function successorExecutionPolicy(policy?: ExecutionPolicy): ExecutionPolicy | undefined {
+  return policy?.preset === 'quiet' ? { ...policy, preset: 'ask' } : policy;
+}
 export interface ExecutionCapabilities {
   presets: ExecutionPolicy['preset'][];
   boundaries: ExecutionPolicy['boundary'][];
@@ -38,7 +48,7 @@ export const executionPresets = [
     id: 'risk',
     label: '框架风险分级自动',
     description:
-      '仅对接管的原生请求分级：明确低/中风险自动，高风险及信息不足需人工确认。原生自行放行的动作不保证被拦截。',
+      '仅对接管的原生请求分级：核验普通文件操作、固定单文件读取命令和目录查询，其他命令、额外权限和信息不足需确认。原生自行放行的动作不保证被拦截。',
   },
   {
     id: 'native-auto',
@@ -49,7 +59,7 @@ export const executionPresets = [
     id: 'quiet',
     label: '免审批执行',
     description:
-      '不进行常规工具审批；执行范围另行选择。原生禁止规则、组织限制及交互式提问仍可能生效。',
+      '沙箱范围内的删除和脚本等高风险操作也可能直接执行。执行范围另行选择。原生禁止规则、组织限制及交互式提问仍可能生效。',
   },
 ] as const;
 export const executionBoundaries = [
