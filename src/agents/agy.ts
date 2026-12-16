@@ -10,6 +10,7 @@ import {
   nativeApprovalPolicy,
 } from '../core/approval-policy.js';
 import { agentPlanSchema } from '../core/agent-plans.js';
+import { validateValues } from '../core/interactions.js';
 import { agentInstructions } from '../core/channel-instructions.js';
 import { type AgentAdapter, type AgentModel, type AgentRun, type Session } from '../core/types.js';
 import { approvalPresentation } from './approval.js';
@@ -173,6 +174,44 @@ const promptResponseSchema = z
     usage: z.unknown().optional(),
   })
   .passthrough();
+
+const questionText = z.string().trim().min(1).max(8000);
+const questionCall = z.object({
+  questions: z
+    .array(
+      z.object({
+        question: questionText,
+        options: z.array(questionText).max(100).optional(),
+        is_multi_select: z.boolean().optional(),
+      }),
+    )
+    .min(1)
+    .max(32),
+});
+
+// AGY can end an ACP prompt with an open ask_question tool and a Markdown copy
+// of its choices. Only structured tool input may open a blocking interaction.
+function pendingQuestions(calls: Map<string, unknown>) {
+  const questions = [...calls.values()].flatMap((input) => {
+    if (typeof input === 'string') {
+      try {
+        input = JSON.parse(input);
+      } catch {
+        throw Error('Antigravity CLI 提问格式无法识别，未代答或继续执行。');
+      }
+    }
+    const parsed = questionCall.safeParse(input);
+    if (!parsed.success) throw Error('Antigravity CLI 提问格式无法识别，未代答或继续执行。');
+    return parsed.data.questions;
+  });
+  return questions.map((q, i) => ({
+    id: String(i + 1),
+    question: q.question,
+    options: q.options,
+    multiSelect: q.is_multi_select ?? false,
+    allowOther: true,
+  }));
+}
 
 const TASK_TOOL_PATTERN = new RegExp(
   `^(?:Run\\s+)?(?:mcp_{1,2})?${TASK_MCP_SERVER}(?:_{1,2}|\\/|:|\\.)(?:task_(?:list|create|report|review|cancel|progress|report_read|experience|diagnose|recover)|topic_report)$`,
@@ -538,6 +577,7 @@ export class AgyAdapter implements AgentAdapter {
     hooks.observeProcess?.(() => rpc.processAlive);
     const jobs = new Set<Promise<void>>();
     const tools = new Map<string, { name: string; input?: string }>();
+    const openQuestions = new Map<string, unknown>();
     let activeSessionId: string | undefined;
     let acceptingUpdates = false;
     let pendingText = '';
@@ -554,13 +594,17 @@ export class AgyAdapter implements AgentAdapter {
 
     const approvalContext = approvalPolicyContext('agy', selectedApprovalPolicy(session));
     let inputAccepted = false;
+    let answering: string[] = [];
     let acceptanceTimer: ReturnType<typeof setTimeout> | undefined;
     let diagnosticTimer: ReturnType<typeof setInterval> | undefined;
     const acceptInput = (evidence: string) => {
       if (inputAccepted || !acceptingUpdates || !activeSessionId) return;
       inputAccepted = true;
       clearTimeout(acceptanceTimer);
-      hooks.inputAccepted?.({ nativeId: activeSessionId, evidence });
+      if (!answering.length) hooks.inputAccepted?.({ nativeId: activeSessionId, evidence });
+      for (const id of answering)
+        hooks.tool?.({ id, ...tools.get(id)!, status: 'completed', output: '回答已送达原会话。' });
+      answering = [];
     };
 
     const proposals = new Map<string, Record<string, unknown>>();
@@ -769,6 +813,10 @@ export class AgyAdapter implements AgentAdapter {
         const prior = id ? tools.get(id) : undefined;
         const tool = acpTool(update, prior);
         if (tool) {
+          if (tool.status !== 'running') openQuestions.delete(tool.id);
+          else if (/^(?:Run )?ask_question$/.test(tool.name)) {
+            openQuestions.set(tool.id, update.rawInput ?? openQuestions.get(tool.id));
+          }
           tools.set(tool.id, { name: tool.name, input: tool.input });
           if (hooks.tool) hooks.tool(tool);
           else if (kind === 'tool_call') hooks.activity(tool.name);
@@ -1000,55 +1048,100 @@ export class AgyAdapter implements AgentAdapter {
         instructionMode: 'agy-append',
       });
 
-      diagnostics.beginPrompt();
-      acceptingUpdates = true;
-      diagnosticTimer = setInterval(() => {
-        const failure = diagnostics.failure();
-        if (failure?.terminal)
-          controller.abort(new Error(failure.message + '本轮执行失败，未自动重试。'));
-      }, 250);
-      acceptanceTimer = setTimeout(() => {
-        const failure = diagnostics.failure();
-        controller.abort(
-          new Error(
-            `${failure?.message ?? `Antigravity CLI 在 ${Math.round(this.inputAcceptanceTimeoutMs / 1000)} 秒内未确认处理本轮输入；原生未返回明确原因，请检查模型、登录和网络。`}输入结果未确认，不自动重试。`,
+      let nextInput = text;
+      while (true) {
+        combined.throwIfAborted();
+        inputAccepted = false;
+        diagnostics.beginPrompt();
+        acceptingUpdates = true;
+        diagnosticTimer = setInterval(() => {
+          const failure = diagnostics.failure();
+          if (failure?.terminal)
+            controller.abort(new Error(failure.message + '本轮执行失败，未自动重试。'));
+        }, 250);
+        acceptanceTimer = setTimeout(() => {
+          const failure = diagnostics.failure();
+          controller.abort(
+            new Error(
+              `${failure?.message ?? `Antigravity CLI 在 ${Math.round(this.inputAcceptanceTimeoutMs / 1000)} 秒内未确认处理本轮输入；原生未返回明确原因，请检查模型、登录和网络。`}输入结果未确认，不自动重试。`,
+            ),
+          );
+        }, this.inputAcceptanceTimeoutMs);
+        const result = promptResponseSchema.parse(
+          await rpc.request(
+            'session/prompt',
+            {
+              sessionId: activeSessionId,
+              prompt: [{ type: 'text', text: nextInput }],
+            },
+            0,
           ),
         );
-      }, this.inputAcceptanceTimeoutMs);
-      const result = promptResponseSchema.parse(
-        await rpc.request(
-          'session/prompt',
+        // Some ACP versions send a warning as agent text and still return
+        // end_turn. Native executor failures must not become successful runs.
+        const nativeFailure = diagnostics.failure();
+        if (nativeFailure?.terminal) throw new Error(nativeFailure.message);
+        acceptInput('ACP prompt response');
+        acceptingUpdates = false;
+        clearInterval(diagnosticTimer);
+        combined.throwIfAborted();
+
+        if (result.usage) {
+          const usage = agyUsage(result.usage, lastContext);
+          if (usage) hooks.usage?.(usage);
+        }
+
+        if (result.stopReason && result.stopReason !== 'end_turn') flushText();
+        if (result.stopReason === 'cancelled') throw new Error('任务已中断');
+        if (result.stopReason && result.stopReason !== 'end_turn') {
+          const reasons: Record<string, string> = {
+            refusal: 'Antigravity CLI 拒绝了本次请求',
+            max_tokens: 'Antigravity CLI 达到输出长度上限，本轮未完整结束',
+            max_turn_requests: 'Antigravity CLI 达到单轮最大工具调用次数上限',
+          };
+          throw new Error(
+            reasons[result.stopReason] ?? `Antigravity CLI 异常结束（${result.stopReason}）`,
+          );
+        }
+        if (!openQuestions.size) {
+          flushText();
+          break;
+        }
+        const questions = pendingQuestions(openQuestions);
+        const echo = questions
+          .map((q) =>
+            [q.question, ...(q.options ?? []).map((o, i) => `- [${i + 1}] ${o}`)].join('\n'),
+          )
+          .join('\n\n');
+        if (pendingText.trim() === echo) pendingText = '';
+        flushText();
+        for (const id of openQuestions.keys())
+          hooks.tool?.({ id, ...tools.get(id)!, status: 'waiting_answer' });
+        rpc.onFailure = (error) => controller.abort(error);
+        const answer = await hooks.ask(
           {
-            sessionId: activeSessionId,
-            prompt: [{ type: 'text', text }],
+            kind: 'question',
+            title: 'Antigravity CLI 需要你的回答',
+            detail: '提交全部回答后，任务会在原会话继续。',
+            questions,
           },
-          0,
-        ),
-      );
-      // Some ACP versions send a warning as agent text and still return
-      // end_turn. Native executor failures must not become successful runs.
-      const nativeFailure = diagnostics.failure();
-      if (nativeFailure?.terminal) throw new Error(nativeFailure.message);
-      acceptInput('ACP prompt response');
-      acceptingUpdates = false;
-      combined.throwIfAborted();
-      flushText();
-
-      if (result.usage) {
-        const usage = agyUsage(result.usage, lastContext);
-        if (usage) hooks.usage?.(usage);
-      }
-
-      if (result.stopReason === 'cancelled') throw new Error('任务已中断');
-      if (result.stopReason && result.stopReason !== 'end_turn') {
-        const reasons: Record<string, string> = {
-          refusal: 'Antigravity CLI 拒绝了本次请求',
-          max_tokens: 'Antigravity CLI 达到输出长度上限，本轮未完整结束',
-          max_turn_requests: 'Antigravity CLI 达到单轮最大工具调用次数上限',
-        };
-        throw new Error(
-          reasons[result.stopReason] ?? `Antigravity CLI 异常结束（${result.stopReason}）`,
+          combined,
         );
+        rpc.onFailure = () => {};
+        combined.throwIfAborted();
+        if (!('answers' in answer) || (answer.action && answer.action !== 'accept'))
+          throw Error('未提交回答，任务未继续。');
+        const answers = questions.map((q) => {
+          const values = answer.answers[q.id] ?? [];
+          validateValues(q, values);
+          return { question: q.question, answers: values };
+        });
+        // The native prompt has already ended. Continue in the same session only
+        // after the user responds, without replaying the task or starting a new job.
+        nextInput = '用户对上一轮 ask_question 的回答：\n' + JSON.stringify(answers);
+        answering = [...openQuestions.keys()];
+        openQuestions.clear();
+        proposals.clear();
       }
       completed = true;
     } catch (error) {

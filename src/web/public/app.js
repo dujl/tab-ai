@@ -680,6 +680,7 @@ function renderEvents(events, { prepend = false } = {}) {
         const names = {
           running: '等待工具结果',
           waiting: '待审批',
+          waiting_answer: '待回答',
           blocked: '未执行',
           completed: '已完成',
           failed: '失败',
@@ -692,7 +693,15 @@ function renderEvents(events, { prepend = false } = {}) {
         group.open = expanded.has(event.id);
         const tools = [...event.tools.values()];
         const heading = node('summary', 'tool-heading', '工具调用 · ' + tools.length + ' 次');
-        for (const state of ['failed', 'waiting', 'running', 'interrupted', 'blocked', 'unknown']) {
+        for (const state of [
+          'failed',
+          'waiting',
+          'waiting_answer',
+          'running',
+          'interrupted',
+          'blocked',
+          'unknown',
+        ]) {
           const count = tools.filter((tool) => tool.status === state).length;
           if (!count) continue;
           const flag = node('span', 'tool-status', count + ' 项' + names[state]);

@@ -215,7 +215,15 @@ export interface ToolActivity {
   name: string;
   /** Native command without presentation metadata such as the working directory. */
   executionCommand?: string;
-  status: 'running' | 'waiting' | 'blocked' | 'completed' | 'failed' | 'interrupted' | 'unknown';
+  status:
+    | 'running'
+    | 'waiting'
+    | 'waiting_answer'
+    | 'blocked'
+    | 'completed'
+    | 'failed'
+    | 'interrupted'
+    | 'unknown';
   input?: string;
   output?: string;
   exitCode?: number;

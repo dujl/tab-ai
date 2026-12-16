@@ -257,6 +257,8 @@ export function projectTaskStatus(
           return view('active', '等待父任务自动验收');
         return view('paused', '等待父任务验收');
       }
+      if (t?.questionTimedOut && !queued.some((j) => j.key?.startsWith(t.id + ':user:')))
+        return view('paused', '提问已超时，请发送回答后继续');
       if (queued.length && t) {
         const seen = new Set<string>();
         for (

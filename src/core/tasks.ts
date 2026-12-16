@@ -7,6 +7,7 @@ import type { AgentKind, AgentSettings, AgentExecutionConfig, Incoming, Session 
 import { routeKey } from './types.js';
 import { taskFailure, taskExecutionKey } from './task-failure.js';
 import { TaskAcceptance } from './task-acceptance.js';
+import { InteractionTimeoutError } from './interactions.js';
 import type { TaskRecovery, RecoveryInput } from './task-recovery.js';
 import {
   MAX_SESSION_DEPTH,
@@ -1256,6 +1257,7 @@ export class Tasks {
         if (
           !task ||
           task.deferred ||
+          (task.questionTimedOut && !userTriggered(job)) ||
           !session ||
           session.pendingInitialTask !== undefined ||
           this.host.active(session.id)
@@ -1470,6 +1472,7 @@ export class Tasks {
         }
         if (!preserveResult) task.state = 'running';
         delete task.followUpAnswered;
+        delete task.questionTimedOut;
         task.autoTurns++;
         task.automaticTurns = automatic ? (task.automaticTurns ?? 0) + 1 : 0;
         this.store.atomic(() => {
@@ -1607,6 +1610,14 @@ export class Tasks {
     }
     if (task.state === 'running') {
       task.state = failed ? 'blocked' : 'waiting';
+      if (
+        outcome === 'timed-out' &&
+        error instanceof InteractionTimeoutError &&
+        error.kind === 'question'
+      ) {
+        task.questionTimedOut = true;
+        delete task.advancement;
+      }
       if (failed) task.error = task.failure?.message ?? '本轮未完成；请先诊断后继续。';
       else delete task.error;
     }

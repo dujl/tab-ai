@@ -75,6 +75,7 @@ export interface TaskRecord {
   goalStartedWork?: boolean;
   // A legacy follow-up has already run. Wait for fresh input before advancing.
   followUpAnswered?: boolean;
+  questionTimedOut?: boolean;
   goalStalls?: { epoch: string; count: number };
   advancement?: {
     fingerprint: string;

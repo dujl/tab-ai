@@ -1441,12 +1441,15 @@ code {
 }
 
 .interaction .question {
+  min-width: 0;
+  overflow-wrap: anywhere;
   border: 1px solid var(--line);
   border-radius: 6px;
   padding: 16px;
   margin: 16px 0;
 }
 .interaction legend {
+  max-width: 100%;
   padding: 0 6px;
   white-space: pre-wrap;
 }
@@ -1560,7 +1563,12 @@ dialog textarea {
 .tool-status[data-status='failed'] {
   color: var(--danger);
 }
-.tool-status:is([data-status='waiting'], [data-status='interrupted'], [data-status='blocked']) {
+.tool-status:is(
+  [data-status='waiting'],
+  [data-status='waiting_answer'],
+  [data-status='interrupted'],
+  [data-status='blocked']
+) {
   color: var(--caution);
 }
 .tool-name,

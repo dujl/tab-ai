@@ -1,5 +1,5 @@
 import { agentNames, type ToolRunView } from '../core/types.js';
-import { toolStatus, toolTiming } from '../core/tool-progress.js';
+import { isPendingTool, toolStatus, toolTiming } from '../core/tool-progress.js';
 import { toolRunAppearance } from './lark-card-status.js';
 import { projectLink } from './lark-menu-layout.js';
 const escape = (s: string) => s.replace(/[&<>*~\[\]()#_`]/g, (c) => `&#${c.charCodeAt(0)};`);
@@ -8,9 +8,7 @@ const short = (s: string, n: number) =>
 export function larkToolCard(view: ToolRunView) {
   const appearance = toolRunAppearance(view),
     status = appearance.label;
-  const latest =
-    view.tools.filter((t) => t.status === 'running' || t.status === 'waiting').at(-1) ??
-    view.tools.at(-1);
+  const latest = view.tools.findLast(isPendingTool) ?? view.tools.at(-1);
   let tools = view.tools.slice(-8);
   const build = () => ({
     schema: '2.0',
