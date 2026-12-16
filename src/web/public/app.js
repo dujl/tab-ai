@@ -11,7 +11,7 @@ import {
 import { showAgentRelay } from '/agent-relay.js';
 import { createApprovalPolicySaver, updateApprovalPolicyNotice } from '/approval-policy-save.js';
 import { preserveConversationScroll } from '/transcript-scroll.js';
-import { taskRecoveryState, taskEventText } from '/workbench.js';
+import { taskRecoveryState, taskEventText, createRecoveryEvidenceDrafts } from '/workbench.js';
 const $ = (id) => document.getElementById(id);
 const daily = location.pathname === '/work';
 $('connection-host').textContent = location.host;
@@ -92,6 +92,11 @@ const unconfirmedInputs = new Map();
 const approvalPolicyFeedback = new Map();
 const taskRecoverySaving = new Set(),
   taskRecoveryFeedback = new Map();
+const taskRecoveryDiagnoses = new Map(),
+  taskRecoveryRequests = new Map();
+const recoveryEvidenceDrafts = createRecoveryEvidenceDrafts();
+$('task-recovery-evidence').oninput = () =>
+  recoveryEvidenceDrafts.save($('task-recovery-evidence').value);
 let shownError, pollingError;
 
 function node(tag, className, text) {
@@ -154,6 +159,8 @@ function safe(fn) {
 function setSelected(id) {
   if (selected === id) return;
   if (selected) drafts.set(selected, $('prompt').value);
+  recoveryEvidenceDrafts.save($('task-recovery-evidence').value);
+  $('task-recovery-evidence').value = '';
   selected = id;
   $('prompt').value = drafts.get(id) || '';
   eventSignature = '';
@@ -216,6 +223,69 @@ function renderState() {
   $('task-recovery').hidden = !recovery.needed;
   $('task-recovery-text').textContent = recovery.text;
   $('task-resume').disabled = !recovery.canResume || taskRecoverySaving.has(session.id);
+  $('task-resume').textContent =
+    recovery.action === 'model'
+      ? '修正模型并继续'
+      : recovery.action === 'reconcile'
+        ? '核对后继续'
+        : recovery.action === 'diagnose'
+          ? '查看恢复条件'
+          : '继续任务';
+  $('task-diagnose').disabled = taskRecoverySaving.has(session.id);
+  const diagnosis = taskRecoveryDiagnoses.get(session.id);
+  const validDiagnosis =
+    diagnosis?.failure?.id === task?.failure?.id &&
+    diagnosis?.expectedRevision === (session.settingsRevision ?? 0) &&
+    diagnosis?.expectedStageId === session.currentStageId;
+  $('task-recovery-model').hidden =
+    recovery.action !== 'model' || !validDiagnosis || !diagnosis.models.length;
+  if (!$('task-recovery-model').hidden) {
+    const signature = JSON.stringify([
+      session.id,
+      diagnosis.failure.id,
+      diagnosis.expectedRevision,
+      diagnosis.models,
+    ]);
+    if ($('task-recovery-model').dataset.signature !== signature) {
+      $('task-recovery-model').replaceChildren();
+      const empty = node('option', '', '选择可用模型');
+      empty.value = '';
+      $('task-recovery-model').append(empty);
+      for (const model of diagnosis.models) {
+        const option = node('option', '', model.label || model.id);
+        option.value = model.id;
+        $('task-recovery-model').append(option);
+      }
+      if (!session.settings || session.modelFallback)
+        $('task-recovery-model').value = diagnosis.models.find((m) => m.isDefault)?.id || '';
+      $('task-recovery-model').dataset.signature = signature;
+    }
+  }
+  $('task-recovery-evidence').hidden = !['reconcile', 'diagnose'].includes(recovery.action);
+  $('task-recovery-evidence').placeholder =
+    recovery.action === 'diagnose'
+      ? '说明已完成的登录或授权配置变更，再检查并继续'
+      : '已核对的结果、产物与恢复位置';
+  if (!recoveryEvidenceDrafts.matches(session.id, task?.failure?.id))
+    $('task-recovery-evidence').value = recoveryEvidenceDrafts.select(
+      session.id,
+      task?.failure?.id,
+    );
+  const attempt = task?.recoveries?.at(-1);
+  if (
+    attempt &&
+    (!taskRecoveryFeedback.has(session.id) || attempt.at >= taskRecoveryFeedback.get(session.id).at)
+  ) {
+    taskRecoveryFeedback.set(session.id, {
+      text: {
+        queued: '恢复请求已登记，等待执行。',
+        running: '配置已修正，原任务正在执行。',
+        succeeded: '恢复轮次执行完成，可查看最新对话；任务成果仍按原验收流程处理。',
+        failed: '恢复仍未完成：' + (task.failure?.message || attempt.message),
+      }[attempt.state],
+      at: attempt.at,
+    });
+  }
   const recoveryFeedback = taskRecoveryFeedback.get(session.id);
   $('task-recovery-status').hidden = !recoveryFeedback;
   $('task-recovery-status').textContent = recoveryFeedback?.text || '';
@@ -246,12 +316,12 @@ function renderState() {
     (!task && busy) ||
     ['detached', 'closed'].includes(session.status) ||
     task?.state === 'cancelled' ||
-    recovery.needed;
+    task?.state === 'paused';
   $('compose-hint').textContent =
     task?.state === 'cancelled'
       ? '任务已取消 · 历史记录保留'
       : recovery.needed
-        ? '上轮未完成 · 请先点击“继续任务”'
+        ? '上轮未完成 · 可补充诊断说明，修正后继续'
         : session.status === 'closed'
           ? '会话已关闭 · 点击“打开 / 恢复”后继续'
           : busy
@@ -1100,15 +1170,6 @@ $('composer').onsubmit = (event) => {
   event.preventDefault();
   if ($('composer').dataset.configLocked === 'true') return;
   const task = state?.tasks.find((t) => t.sessionId === selected);
-  if (
-    taskRecoveryState(
-      state?.sessions.find((s) => s.id === selected),
-      task,
-    ).needed
-  ) {
-    $('task-resume').focus({ preventScroll: true });
-    return;
-  }
   void safe(async () => {
     const id = selected,
       text = $('prompt').value;
@@ -1121,6 +1182,11 @@ $('composer').onsubmit = (event) => {
       unconfirmedInputs.set(id, { text, key });
       await api(`/sessions/${id}/messages`, { text, key });
       unconfirmedInputs.delete(id);
+      if (task?.state === 'blocked')
+        taskRecoveryFeedback.set(id, {
+          text: '补充说明已保存到故障诊断；修正执行条件后会带入原任务。',
+          at: Date.now(),
+        });
       if (selected === id && $('prompt').value === text) {
         $('prompt').value = '';
         drafts.delete(id);
@@ -1141,23 +1207,128 @@ $('stop').onclick = safe(async () => {
   await api(`/sessions/${selected}/stop`, {});
   await refresh();
 });
+async function diagnoseTask(id, task) {
+  const diagnosis = await api(`/tasks/${task.id}/diagnose`);
+  taskRecoveryDiagnoses.set(id, diagnosis);
+  if (selected === id) renderState();
+  return diagnosis;
+}
+$('task-diagnose').onclick = safe(async () => {
+  const id = selected,
+    task = state.tasks.find((t) => t.sessionId === id);
+  if (!task || taskRecoverySaving.has(id)) return;
+  taskRecoverySaving.add(id);
+  try {
+    const diagnosis = await diagnoseTask(id, task);
+    taskRecoveryFeedback.set(id, {
+      text: [
+        diagnosis.failure?.message,
+        diagnosis.effective?.source ? '配置来源：' + diagnosis.effective.source : '',
+        diagnosis.catalogError,
+      ]
+        .filter(Boolean)
+        .join('；'),
+      at: Date.now(),
+    });
+  } finally {
+    taskRecoverySaving.delete(id);
+    if (selected === id) renderState();
+  }
+});
 $('task-resume').onclick = safe(async () => {
   const id = selected,
     task = state.tasks.find((t) => t.sessionId === id),
     session = state.sessions.find((s) => s.id === id);
-  if (!taskRecoveryState(session, task).canResume || taskRecoverySaving.has(id)) return;
+  const view = taskRecoveryState(session, task);
+  if (!view.canResume || taskRecoverySaving.has(id)) return;
   taskRecoverySaving.add(id);
   renderState();
   try {
-    await api(`/tasks/${task.id}/resume`, {});
-    const notice = { text: '继续请求已登记，将在同一会话核对已有状态并处理未执行补充。' };
-    taskRecoveryFeedback.set(id, notice);
-    setTimeout(() => {
-      if (taskRecoveryFeedback.get(id) !== notice) return;
-      taskRecoveryFeedback.delete(id);
-      if (selected === id) $('task-recovery-status').hidden = true;
-    }, 10000);
+    if (view.action === 'resume') {
+      await api(`/tasks/${task.id}/resume`, {});
+      taskRecoveryFeedback.set(id, {
+        text: '继续请求已登记，等待原任务执行结果。',
+        at: Date.now(),
+      });
+    } else {
+      const diagnosis = await diagnoseTask(id, task);
+      if (selected !== id) return;
+      if (
+        view.action === 'diagnose' &&
+        (diagnosis.catalogError ||
+          !diagnosis.models.length ||
+          !$('task-recovery-evidence').value.trim())
+      ) {
+        taskRecoveryFeedback.set(id, {
+          text: [
+            diagnosis.failure?.message,
+            diagnosis.catalogError,
+            '请先完成登录或授权配置，在此填写已处理说明，再检查并继续。',
+          ]
+            .filter(Boolean)
+            .join('；'),
+          at: Date.now(),
+        });
+        return;
+      }
+      let action =
+        view.action === 'model'
+          ? 'model'
+          : ['reconcile', 'diagnose'].includes(view.action)
+            ? 'reconcile'
+            : 'retry';
+      let model;
+      if (view.action === 'model') {
+        model = $('task-recovery-model').value;
+        if (!model) {
+          taskRecoveryFeedback.set(id, {
+            text: diagnosis.catalogError || '请选择当前账号的可用模型，再修正并继续。',
+            at: Date.now(),
+          });
+          $('task-recovery-model').focus({ preventScroll: true });
+          return;
+        }
+        if (
+          (!session.settings || session.modelFallback) &&
+          diagnosis.models.find((m) => m.id === model)?.isDefault
+        )
+          action = 'default-model';
+      }
+      if (action === 'reconcile' && !recoveryEvidenceDrafts.matches(id, diagnosis.failure.id))
+        throw Error('失败记录已变化，请重新核对当前子任务的执行结果。');
+      const text = action === 'reconcile' ? $('task-recovery-evidence').value.trim() : undefined;
+      if (action === 'reconcile' && !text) {
+        taskRecoveryFeedback.set(id, { text: '请先填写已核对的结果和恢复位置。', at: Date.now() });
+        $('task-recovery-evidence').focus({ preventScroll: true });
+        return;
+      }
+      const signature = JSON.stringify([
+        diagnosis.failure?.id,
+        diagnosis.expectedStageId,
+        diagnosis.expectedRevision,
+        action,
+        model,
+        text,
+      ]);
+      let request = taskRecoveryRequests.get(id);
+      if (request?.signature !== signature) {
+        request = { signature, key: taskCreationKey() };
+        taskRecoveryRequests.set(id, request);
+      }
+      const result = await api(`/tasks/${task.id}/recover`, {
+        failureId: diagnosis.failure.id,
+        expectedStageId: diagnosis.expectedStageId,
+        expectedRevision: diagnosis.expectedRevision,
+        key: request.key,
+        action,
+        ...(action === 'model' ? { model } : {}),
+        ...(text ? { text } : {}),
+      });
+      taskRecoveryFeedback.set(id, { text: result.recovery.message, at: result.recovery.at });
+    }
     await refresh();
+  } catch (error) {
+    taskRecoveryFeedback.set(id, { text: error.message, at: Date.now() });
   } finally {
     taskRecoverySaving.delete(id);
     if (state) renderState();

@@ -95,6 +95,14 @@ const schema = z
         pi: { command: 'pi' },
       }),
     maxConcurrentRuns: z.number().int().min(1).max(32).default(4),
+    taskRecovery: z
+      .object({
+        transientRetries: z.number().int().min(0).max(3).default(3),
+        transientDelayMs: z.number().int().min(0).max(30000).default(1000),
+        maxRepairs: z.number().int().min(1).max(2).default(2),
+      })
+      .strict()
+      .optional(),
     turnTimeoutMs: z
       .number()
       .int()

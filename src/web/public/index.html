@@ -228,6 +228,14 @@
           <div id="conversation-interactions"><div id="interactions"></div></div>
           <div id="task-recovery" class="task-recovery" role="status" hidden>
             <p id="task-recovery-text"></p>
+            <button id="task-diagnose" type="button">查看诊断</button>
+            <select id="task-recovery-model" aria-label="修正任务模型" hidden></select>
+            <textarea
+              id="task-recovery-evidence"
+              placeholder="已核对的结果、产物与恢复位置"
+              aria-label="执行结果核对说明"
+              hidden
+            ></textarea>
             <button id="task-resume" type="button" class="primary">继续任务</button>
           </div>
           <p id="task-recovery-status" class="footnote" role="status" hidden></p>

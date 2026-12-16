@@ -16,7 +16,15 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { z } from 'zod';
 import { RpcProcess, type RpcMessage } from './rpc.js';
+import { createHash } from 'node:crypto';
 import {
+  appServerModelConfig,
+  appServerModels,
+  preflightAppServerModel,
+} from './app-server-models.js';
+import {
+  AgentPreflightError,
+  errorMessage,
   type AgentAdapter,
   agentNames,
   type AgentModel,
@@ -227,57 +235,37 @@ export class AppServerAdapter implements AgentAdapter {
       void rpc.close();
     };
     signal.addEventListener('abort', abort, { once: true });
-    const page = z.object({
-      data: z.array(
-        z.object({
-          model: z.string(),
-          configName: z.string().nullish(),
-          modelProviderId: z.string().nullish(),
-          displayName: z.string(),
-          hidden: z.boolean().optional(),
-          defaultReasoningEffort: z.string().optional(),
-          supportedReasoningEfforts: z.array(
-            z.object({ reasoningEffort: z.string(), description: z.string() }),
-          ),
-        }),
-      ),
-      nextCursor: z.string().nullable().optional(),
-    });
     try {
       await rpc.request('initialize', {
         clientInfo: { name: 'tab-ai-settings', version: '0.3.0' },
       });
       rpc.write({ method: 'initialized' });
-      const models: AgentModel[] = [],
-        seen = new Set<string>();
-      let cursor: string | undefined;
-      do {
-        signal.throwIfAborted();
-        const result = page.parse(
-          await rpc.request('model/list', { limit: 100, ...(cursor ? { cursor } : {}) }),
-        );
-        models.push(
-          ...result.data
-            .filter((m) => !m.hidden)
-            .map((m) => ({
-              id: this.provider === 'traecli' ? (m.configName ?? m.model) : m.model,
-              ...(this.provider === 'traecli' && m.modelProviderId
-                ? { provider: m.modelProviderId }
-                : {}),
-              label: m.displayName,
-              defaultEffort: m.defaultReasoningEffort,
-              efforts: m.supportedReasoningEfforts.map((e) => ({
-                id: e.reasoningEffort,
-                label: e.description,
-              })),
-            })),
-        );
-        cursor = result.nextCursor ?? undefined;
-        if (cursor && (seen.has(cursor) || models.length > 500))
-          throw new Error('模型列表分页异常');
-        if (cursor) seen.add(cursor);
-      } while (cursor);
-      return models;
+      return await appServerModels(rpc, this.provider, signal);
+    } finally {
+      signal.removeEventListener('abort', abort);
+      await rpc.close();
+    }
+  }
+  async executionConfig(session: Session, signal: AbortSignal) {
+    signal.throwIfAborted();
+    const rpc = new RpcProcess(
+      this.command,
+      ['app-server'],
+      session.workspace,
+      agentEnvironment(this.secretKeys),
+    );
+    const abort = () => {
+      void rpc.close();
+    };
+    signal.addEventListener('abort', abort, { once: true });
+    try {
+      await rpc.request('initialize', {
+        clientInfo: { name: 'tab-ai-diagnose', version: '0.3.0' },
+      });
+      rpc.write({ method: 'initialized' });
+      const config = await appServerModelConfig(rpc, session);
+      signal.throwIfAborted();
+      return config;
     } finally {
       signal.removeEventListener('abort', abort);
       await rpc.close();
@@ -497,6 +485,7 @@ export class AppServerAdapter implements AgentAdapter {
         });
       if (!prior) rpc.write({ method: 'initialized' });
       let dynamicTools: object[] | undefined;
+      let taskToolsSchema: string | undefined;
       if (taskBridge) {
         taskClient = new Client({ name: `tab-ai-${this.provider}-task-tools`, version: '0.3.0' });
         await taskClient.connect(
@@ -505,6 +494,9 @@ export class AppServerAdapter implements AgentAdapter {
           }),
         );
         const listed = await taskClient.listTools();
+        taskToolsSchema = createHash('sha256')
+          .update(JSON.stringify(listed.tools.map((t) => t.name).sort()))
+          .digest('hex');
         dynamicTools = listed.tools.map((tool) => {
           taskNames.add(tool.name);
           return {
@@ -514,6 +506,18 @@ export class AppServerAdapter implements AgentAdapter {
             inputSchema: tool.inputSchema,
           };
         });
+      }
+      if (session.taskId && !prior) {
+        try {
+          await preflightAppServerModel(rpc, session, this.provider, signal);
+        } catch (error) {
+          if (error instanceof AgentPreflightError) throw error;
+          throw new AgentPreflightError(errorMessage(error));
+        } finally {
+          if (session.executionConfig) hooks.executionConfig?.(session.executionConfig);
+        }
+        if (session.modelFallback)
+          hooks.activity(`原生默认模型不可用，当前会话改用 ${session.settings!.model}。`);
       }
       // Only explicit per-session choices override native model defaults.
       if (!prior) await prepareAppServerInstructions(session, rpc, this.provider);
@@ -525,7 +529,10 @@ export class AppServerAdapter implements AgentAdapter {
               cwd: session.workspace,
               ...(executionSandbox(session) ? { sandbox: executionSandbox(session) } : {}),
               ...(!session.nativeId && dynamicTools ? { dynamicTools } : {}),
-              ...(session.nativeId && taskBridge && session[this.taskToolsKey] !== 'dynamic'
+              ...(session.nativeId &&
+              taskBridge &&
+              (session[this.taskToolsKey] !== 'dynamic' ||
+                session.taskToolsSchema !== taskToolsSchema)
                 ? {
                     config: {
                       [`mcp_servers.${TASK_MCP_SERVER}`]: {
@@ -593,6 +600,9 @@ export class AppServerAdapter implements AgentAdapter {
         throw new Error(
           `${agentNames[this.provider]} 原生会话或工作目录与请求不匹配；未创建替代上下文。`,
         );
+      if (taskBridge && session.nativeId && session.taskToolsSchema !== taskToolsSchema)
+        session[this.taskToolsKey] = 'mcp';
+      if (taskToolsSchema) session.taskToolsSchema = taskToolsSchema;
       if (taskBridge && !session[this.taskToolsKey])
         session[this.taskToolsKey] = session.nativeId ? 'mcp' : 'dynamic';
       session.nativeId = result.thread.id;

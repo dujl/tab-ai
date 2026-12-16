@@ -1104,7 +1104,9 @@ test('per-turn MCP capability requires exact token, limits tools to caller and r
       }),
     );
     const tools = await client.listTools();
-    assert.equal(tools.tools.length, 8);
+    assert.equal(tools.tools.length, 10);
+    assert.ok(tools.tools.some((t) => t.name === 'task_diagnose'));
+    assert.ok(tools.tools.some((t) => t.name === 'task_recover'));
     assert.ok(tools.tools.some((t) => t.name === 'task_report_read'));
     assert.ok(tools.tools.some((t) => t.name === 'task_experience'));
     const made = await client.callTool({ name: 'task_create', arguments: child('MCP') });

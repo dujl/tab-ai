@@ -46,3 +46,51 @@ test('a historical shutdown error describes the interrupted turn while ordinary 
   assert.equal(taskEventText({ type: 'user', text: '服务正在关闭' }), '服务正在关闭');
   assert.equal(taskEventText({ type: 'error', text: '真实执行错误' }), '真实执行错误');
 });
+
+test('a rejected model exposes correction rather than an unchanged continuation', async () => {
+  const { taskRecoveryState } = await module();
+  const view = taskRecoveryState(
+    { status: 'error' },
+    {
+      state: 'blocked',
+      failure: { kind: 'model', model: 'bad-model', message: 'unsupported model', effects: 'none' },
+    },
+  );
+  assert.equal(view.action, 'model');
+  assert.match(view.text, /bad-model/);
+  assert.match(view.text, /修正/);
+});
+
+test('unknown side effects require reconciliation while login errors expose diagnosis', async () => {
+  const { taskRecoveryState } = await module();
+  assert.equal(
+    taskRecoveryState(
+      { status: 'error' },
+      {
+        state: 'blocked',
+        failure: { kind: 'unknown', effects: 'unknown', message: 'connection lost after commit' },
+      },
+    ).action,
+    'reconcile',
+  );
+  assert.equal(
+    taskRecoveryState(
+      { status: 'error' },
+      { state: 'blocked', failure: { kind: 'auth', effects: 'none', message: 'login failed' } },
+    ).action,
+    'diagnose',
+  );
+});
+
+test('reconciliation drafts are isolated by child session and failure identity', async () => {
+  const { createRecoveryEvidenceDrafts } = await module();
+  const drafts = createRecoveryEvidenceDrafts();
+  assert.equal(drafts.select('child-a', 'failure-a'), '');
+  drafts.save('A receipt was reconciled');
+  assert.equal(drafts.select('child-b', 'failure-b'), '');
+  drafts.save('B files were checked');
+  assert.equal(drafts.select('child-a', 'failure-a'), 'A receipt was reconciled');
+  assert.equal(drafts.select('child-a', 'new-failure'), '');
+  assert.equal(drafts.matches('child-a', 'failure-a'), false);
+  assert.equal(drafts.select('child-b', 'failure-b'), 'B files were checked');
+});

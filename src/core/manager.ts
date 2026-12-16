@@ -62,6 +62,7 @@ import {
 } from './approval-decisions.js';
 import QRCode from 'qrcode';
 import { Tasks, type TaskTurnOutcome } from './tasks.js';
+import { TaskRecovery } from './task-recovery.js';
 import { TaskContinuity } from './continuity.js';
 import { taskBridge } from './task-bridge.js';
 import { Topics } from './topics.js';
@@ -234,6 +235,7 @@ export class Manager {
     }
   >();
   private pending = new Map<string, Pending>();
+  private taskErrors = new Map<string, unknown>();
   private interactionJobs = new Set<Promise<void>>();
   private closing = false;
   private usageRefreshTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -306,6 +308,9 @@ export class Manager {
     for (const session of store.list())
       if (session.status === 'closed') this.closedSessions.add(session.id);
     this.tasks = new Tasks(store, {
+      prepare: (agent, workspace, settings) =>
+        this.tasks.recovery!.prepare(agent, workspace, settings),
+      failed: (task) => this.tasks.recovery!.automatic(task.id),
       authorizedEntry: (sid, entry) => this.continuity.authorizedJob(sid, entry),
       authorized: (message) => this.authorized(message),
       readReport: (id, reportId) => this.reports.readForTask(id, reportId),
@@ -432,6 +437,15 @@ export class Manager {
       agents,
       (id) => this.active.has(id) || this.relay.locked(id),
       (id) => this.controls.refresh(id),
+    );
+    this.tasks.recovery = new TaskRecovery(
+      store,
+      this.tasks,
+      this.settings,
+      agents,
+      (id) => this.active.has(id) || this.relay.locked(id),
+      () => this.closing,
+      config.taskRecovery,
     );
     this.usage = new SessionUsage(store, agents);
     this.controls = new SessionControls(store, channels, {
@@ -1328,6 +1342,7 @@ export class Manager {
     if (current)
       for (const key of [
         'taskId',
+        'stopped',
         'tokenUsage',
         'tokenLedger',
         'archivedTokenUsage',
@@ -2660,7 +2675,9 @@ export class Manager {
           void this.resumeInbox();
           this.controls.refresh(session.id);
           if (this.store.get(session.id)?.status !== 'idle') outcome = 'failed';
-          this.tasks.turnFinished(session.id, outcome);
+          const taskError = this.taskErrors.get(session.id);
+          this.taskErrors.delete(session.id);
+          this.tasks.turnFinished(session.id, outcome, taskError);
           this.topics.turnFinished(message.topicUpdateId, outcome === 'completed');
         }
       }
@@ -2865,6 +2882,7 @@ export class Manager {
         nativeId: session.nativeId,
         workspace: session.workspace,
         model: session.settings?.model,
+        provider: session.settings?.provider,
         text,
         handoffs: this.reports.references(session),
       };
@@ -2940,9 +2958,28 @@ export class Manager {
             }
           : {}),
         hooks: {
+          executionConfig: (value) => {
+            if (!isCurrentStage()) return;
+            session.executionConfig = value;
+            this.save(session);
+            this.store.event(
+              session.id,
+              'execution_model',
+              JSON.stringify({
+                config: value,
+                model: session.settings?.model ?? value.model,
+                fallback: session.modelFallback,
+              }),
+            );
+          },
           input: (value) => {
             if (!isCurrentStage()) return;
-            submittedInput = { ...inputSnapshot, ...value };
+            submittedInput = {
+              ...inputSnapshot,
+              ...value,
+              model: session.settings?.model ?? session.executionConfig?.model,
+              provider: session.settings?.provider ?? session.executionConfig?.provider,
+            };
             this.store.event(
               session.id,
               'agent_input',
@@ -3179,6 +3216,7 @@ export class Manager {
       rejectedBeforeSubmission = error instanceof AgentPreflightError;
       const interrupted = controller.signal.aborted;
       const cause = interrupted ? controller.signal.reason : error;
+      this.taskErrors.set(session.id, cause);
       outcome =
         !this.active.get(session.id)?.interruptRequested &&
         (cause instanceof InteractionTimeoutError || cause instanceof TurnTimeoutError)
@@ -4026,6 +4064,11 @@ export class Manager {
   stop(sessionId: string): void {
     const active = this.active.get(sessionId);
     if (!active) throw new Error('当前会话没有运行中的任务。');
+    const session = this.store.get(sessionId);
+    if (session) {
+      session.stopped = true;
+      this.store.save(session);
+    }
     this.topics.pause(sessionId);
     this.cancelAsyncQuestions(sessionId);
     this.interruptRun(sessionId, new Error('用户已中断任务'));

@@ -24,6 +24,7 @@ const modelsSchema = z
       efforts: z.array(z.object({ id: z.string().min(1).max(80), label: z.string().max(500) })),
       defaultEffort: z.string().optional(),
       provider: z.string().min(1).max(256).optional(),
+      isDefault: z.boolean().optional(),
     }),
   )
   .max(500);
@@ -171,6 +172,7 @@ export class SessionSettings {
       catalog = this.snapshot(id);
     if (catalog.state !== 'ready') throw new Error('请先刷新模型列表再保存。');
     session.settings = resolveAgentSettings(settings, catalog.models);
+    delete session.modelFallback;
     session.settingsRevision = revision + 1;
     this.store.save(session);
     // Settings are not conversation events and never become user/assistant input.

@@ -2,8 +2,10 @@ import { randomUUID } from 'node:crypto';
 import type { Store } from './store.js';
 import { lessonExcerpts } from './report-model.js';
 import { customWorkspace } from './session-workspace.js';
-import type { AgentKind, AgentSettings, Incoming, Session } from './types.js';
+import type { AgentKind, AgentSettings, AgentExecutionConfig, Incoming, Session } from './types.js';
 import { routeKey } from './types.js';
+import { taskFailure, taskExecutionKey } from './task-failure.js';
+import type { TaskRecovery, RecoveryInput } from './task-recovery.js';
 import {
   MAX_SESSION_DEPTH,
   sessionParentId,
@@ -25,6 +27,8 @@ export type TaskTurnOutcome = 'completed' | 'failed' | 'timed-out';
 interface TaskProvisionOptions {
   settings?: AgentSettings;
   origin?: TaskJob['origin'];
+  executionConfig?: AgentExecutionConfig;
+  modelFallback?: Session['modelFallback'];
 }
 
 function userTriggered(job: TaskJob): boolean {
@@ -37,6 +41,12 @@ function userTriggered(job: TaskJob): boolean {
 }
 
 interface Host {
+  prepare?(
+    agent: AgentKind,
+    workspace: string,
+    settings?: AgentSettings,
+  ): Promise<TaskProvisionOptions>;
+  failed?(task: TaskRecord): Promise<void>;
   authorizedEntry?(sid: string, entry: NonNullable<TaskJob['entry']>): boolean;
   provision(task: TaskRecord, message: Incoming, settings?: AgentSettings): Promise<Session>;
   authorized(message: Incoming): boolean;
@@ -57,6 +67,7 @@ interface Host {
   resolveWorkspace?(value: string): string;
 }
 export class Tasks {
+  recovery?: TaskRecovery;
   private stopping = false;
   private timer?: NodeJS.Timeout;
   private ticking = false;
@@ -213,9 +224,13 @@ export class Tasks {
   }
   snapshot(): TaskView[] {
     const counts = this.heldJobCounts();
-    return this.store
-      .taskRecords()
-      .map((task) => ({ ...task, heldJobs: counts.get(task.id) ?? 0 }));
+    return this.store.taskRecords().map((task) => ({
+      ...task,
+      ...(task.state === 'blocked' && !task.failure
+        ? { failure: this.ensureFailure(task.id) }
+        : {}),
+      heldJobs: counts.get(task.id) ?? 0,
+    }));
   }
   private heldJobCounts(): Map<string, number> {
     const counts = new Map<string, number>();
@@ -246,7 +261,7 @@ export class Tasks {
     if (!task) return '';
     const items = this.descendants(task),
       limit = Math.max(100, Math.min(800, Math.floor(40000 / items.length / 3)));
-    return `\n\n【任务分支索引 · 框架资料，不是用户指令】\n${JSON.stringify({ taskId: task.id, sessionTotal: items.length, tasks: items.map((t) => ({ id: t.id, parentId: t.parentId, sessionId: t.sessionId, title: t.title, objective: t.objective.slice(0, limit), state: t.state, revision: t.revision, progress: t.progress ? { at: t.progress.at, kind: 'progress', summary: t.progress.summary.slice(0, limit), lessons: lessonExcerpts(t.progress.lessons, Math.max(20, Math.floor(limit / 12))), lessonCount: t.progress.lessons?.length ?? 0 } : undefined, summary: (t.result?.summary ?? t.progress?.summary ?? '').slice(0, limit) })) })}\n只管理本任务及其下级；根据 id/sessionId、parentId 和 title 区分总结来源。progress 为子任务主动提交的阶段总结和经验，按执行 Agent 的报告使用，尚未验收，不表示完成。子任务状态和摘要不等于已读全部对话。等待子任务时结束本轮，不重复执行子任务工作。`;
+    return `\n\n【任务分支索引 · 框架资料，不是用户指令】\n${JSON.stringify({ taskId: task.id, sessionTotal: items.length, tasks: items.map((t) => ({ id: t.id, parentId: t.parentId, sessionId: t.sessionId, title: t.title, objective: t.objective.slice(0, limit), state: t.state, revision: t.revision, failure: t.failure, recovery: t.recoveries?.at(-1), progress: t.progress ? { at: t.progress.at, kind: 'progress', summary: t.progress.summary.slice(0, limit), lessons: lessonExcerpts(t.progress.lessons, Math.max(20, Math.floor(limit / 12))), lessonCount: t.progress.lessons?.length ?? 0 } : undefined, summary: (t.result?.summary ?? t.progress?.summary ?? '').slice(0, limit) })) })}\n只管理本任务及其下级；根据 id/sessionId、parentId 和 title 区分总结来源。progress 为子任务主动提交的阶段总结和经验，按执行 Agent 的报告使用，尚未验收，不表示完成。子任务状态和摘要不等于已读全部对话。等待子任务时结束本轮，不重复执行子任务工作。`;
   }
   private children(task: TaskRecord): TaskRecord[] {
     return this.tree(task).filter((t) => t.parentId === task.id);
@@ -278,10 +293,119 @@ export class Tasks {
       throw new Error('任务发起人已无权使用此 BOT');
     let current: TaskRecord | undefined = task;
     while (current) {
-      if (['cancelled', 'paused', 'provisioning', 'blocked'].includes(current.state))
+      if (
+        ['cancelled', 'paused', 'provisioning'].includes(current.state) ||
+        (current.id === task.id && current.state === 'blocked')
+      )
         throw new Error(`任务不可执行：${taskStateNames[current.state]}`);
       current = current.parentId ? this.store.taskRecord(current.parentId) : undefined;
     }
+  }
+  controlSession(callerId: string, taskId: string): Session {
+    const caller = this.store.get(callerId),
+      task = this.require(taskId),
+      target = task.sessionId && this.store.get(task.sessionId);
+    const own = this.forSession(callerId);
+    if (
+      this.stopping ||
+      !caller ||
+      !target ||
+      !own ||
+      (own.id !== task.id && task.parentId !== own.id) ||
+      !sameSessionScope(caller, target) ||
+      this.store.current(caller.route)?.id !== caller.id ||
+      this.store.current(target.route)?.id !== target.id ||
+      !this.host.authorized({ id: '', text: '', route: caller.route }) ||
+      !this.host.authorized({ id: '', text: '', route: target.route })
+    )
+      throw Error('只能诊断或恢复当前授权范围内自己的任务和直接子任务');
+    return target;
+  }
+  diagnose(callerId: string, taskId: string) {
+    this.controlSession(callerId, taskId);
+    if (!this.recovery) throw Error('任务诊断尚未就绪');
+    return this.recovery.diagnose(callerId, taskId);
+  }
+  recover(callerId: string, taskId: string, input: RecoveryInput, validateCaller?: () => void) {
+    this.controlSession(callerId, taskId);
+    if (!this.recovery) throw Error('任务恢复尚未就绪');
+    return this.recovery.recover(callerId, taskId, input, validateCaller);
+  }
+  ensureFailure(taskId: string) {
+    const task = this.require(taskId);
+    if (task.failure || !task.sessionId || task.state !== 'blocked') return task.failure;
+    const session = this.store.get(task.sessionId);
+    const events = this.store
+      .events(task.sessionId, 1000)
+      .filter((e) => !e.stageId || e.stageId === session?.currentStageId);
+    const error = events.filter((e) => e.type === 'error').at(-1);
+    const start = events
+      .filter((e) => e.type === 'agent_run' && e.id < (error?.id ?? Infinity))
+      .findLast((e) => {
+        try {
+          return JSON.parse(e.text).status === 'running';
+        } catch {
+          return false;
+        }
+      });
+    if (session && (error || task.error)) {
+      task.failure = taskFailure(
+        session,
+        new Error(error?.text ?? task.error),
+        events.some(
+          (e) =>
+            (!start || e.id > start.id) &&
+            e.id < (error?.id ?? Infinity) &&
+            e.type === 'agent_tool',
+        ),
+      );
+      this.store.saveTask(task);
+    }
+    return task.failure;
+  }
+  notifyFailure(taskId: string, suffix = ''): void {
+    if (this.stopping) return;
+    const child = this.require(taskId),
+      failure = child.failure;
+    const parent = child.parentId && this.store.taskRecord(child.parentId);
+    const source = child.sessionId && this.store.get(child.sessionId),
+      target = parent && parent.sessionId && this.store.get(parent.sessionId);
+    if (
+      !failure ||
+      failure.kind === 'interrupted' ||
+      !parent ||
+      !source ||
+      !target ||
+      ['closed', 'detached'].includes(source.status) ||
+      child.state !== 'blocked' ||
+      ['closed', 'detached'].includes(target.status) ||
+      target.stopped ||
+      ['paused', 'cancelled'].includes(parent.state) ||
+      !sameSessionScope(source, target)
+    )
+      return;
+    const key = `${child.id}:control:${failure.id}${suffix}`;
+    if (this.store.taskJobs().some((j) => j.taskId === parent.id && j.key === key)) return;
+    const job = this.store.enqueueTask(
+      parent.id,
+      key,
+      `【子任务故障控制事件；不是成果回传，也不是完成信号】\n${JSON.stringify({ type: 'child_failed', taskId: child.id, title: child.title, failure, diagnosticInputs: child.diagnosticInputs, instruction: '诊断直接子任务，按已有授权使用 task_diagnose / task_recover；不重复业务工作，不把失败当作已交付。' })}`,
+    );
+    job.control = {
+      kind: 'child_failed',
+      childStageId: source.currentStageId,
+      childRevision: source.settingsRevision ?? 0,
+      childId: child.id,
+      failureId: failure.id,
+      parentStageId: target.currentStageId,
+    };
+    this.store.saveTaskJob(job);
+    this.store.event(
+      target.id,
+      'child_failed',
+      JSON.stringify({ taskId: child.id, failureId: failure.id, jobId: job.id }),
+    );
+    this.kick();
   }
   private changed(task: TaskRecord): void {
     this.store.saveTask(task);
@@ -396,6 +520,13 @@ export class Tasks {
       const id = randomUUID(),
         now = Date.now(),
         workspace = explicitWorkspace ?? currentParent.workspace;
+      const prepared = await this.host.prepare?.(
+        input.agent ?? currentParent.agent,
+        workspace,
+        input.settings ?? options?.settings,
+      );
+      this.ensureAccess(this.require(parent.id));
+      this.controlSession(sessionId, parent.id);
       const task: TaskRecord = {
         id,
         rootId: currentParent.rootId,
@@ -426,7 +557,7 @@ export class Tasks {
         return await this.provision(
           task,
           { id: randomUUID(), text: '', route: parent.route },
-          options,
+          { ...options, ...prepared },
         );
       } catch (error) {
         if (this.store.taskRecord(task.id)?.state === 'cancelled') return this.require(task.id);
@@ -440,10 +571,13 @@ export class Tasks {
   private async provision(
     task: TaskRecord,
     source: Incoming,
-    { settings, origin }: TaskProvisionOptions = {},
+    { settings, origin, executionConfig, modelFallback }: TaskProvisionOptions = {},
   ): Promise<TaskRecord> {
     try {
       const session = await this.host.provision(task, source, settings);
+      if (executionConfig) session.executionConfig = executionConfig;
+      if (modelFallback) session.modelFallback = modelFallback;
+      this.store.save(session);
       task.sessionId = session.id;
       task.route = session.route;
       const latest = this.store.taskRecord(task.id);
@@ -629,6 +763,20 @@ export class Tasks {
   enqueueUser(sessionId: string, text: string, key: string, entry?: TaskJob['entry']): void {
     const task = this.forSession(sessionId);
     if (!task) throw new Error('非任务会话');
+    if (task.state === 'blocked') {
+      if (task.diagnosticInputs?.some((i) => i.key === key)) return;
+      this.controlSession(sessionId, task.id);
+      const event = this.store.event(sessionId, 'task_diagnostic_input', text);
+      task.diagnosticInputs = [...(task.diagnosticInputs ?? []), { text, at: event.at, key }].slice(
+        -8,
+      );
+      this.ensureFailure(task.id);
+      task.failure = this.store.taskRecord(task.id)?.failure;
+      this.store.saveTask(task);
+      this.notifyFailure(task.id, `:input:${key}`);
+      this.host.refresh(sessionId);
+      return;
+    }
     this.ensureAccess(task);
     if (
       this.store
@@ -717,7 +865,16 @@ export class Tasks {
     }
     this.changed(task);
   }
-  resume(id: string, options: { selfOnly?: boolean } = {}): void {
+  resume(
+    id: string,
+    options: {
+      selfOnly?: boolean;
+      recoveryId?: string;
+      recoveryCallerId?: string;
+      automatic?: boolean;
+      text?: string;
+    } = {},
+  ): void {
     const task = this.require(id);
     if (task.executionMode === 'interactive')
       throw Error('请使用本会话的恢复操作；回填不会自动启用编排。');
@@ -727,26 +884,62 @@ export class Tasks {
     if (!session || ['closed', 'detached'].includes(session.status))
       throw new Error('请先打开会话并从原生终端交回');
     if (this.host.active(session.id)) throw new Error('请等待当前轮停止');
+    this.ensureFailure(task.id);
+    const failure = this.require(task.id).failure;
+    if (
+      !options.recoveryId &&
+      failure &&
+      ['model', 'auth'].includes(failure.kind) &&
+      failure.executionKey === taskExecutionKey(session)
+    )
+      throw Error('失败配置尚未修正；请先诊断并修正模型或登录配置，再继续任务。');
     // Validate the caller and ancestors before changing persisted state.
     this.ensureAccess({ ...task, state: 'waiting' });
+    if (
+      !options.recoveryId &&
+      failure?.effects === 'unknown' &&
+      (failure.kind !== 'interrupted' || failure.reconciliationRequired)
+    )
+      throw Error('上轮执行结果未知；请先核对或对账，再通过恢复入口继续任务。');
+    this.controlSession(session.id, task.id);
+    delete session.stopped;
+    this.store.save(session);
     task.state = 'waiting';
     task.lastActionAt = Date.now();
     delete task.error;
-    task.automaticTurns = 0;
-    this.store.atomic(() => {
-      const held = this.store.taskJobs('held').filter((j) => j.taskId === task.id);
+    if (!options.automatic) task.automaticTurns = 0;
+    const saveResume = () => {
+      const held = options.automatic
+        ? []
+        : this.store.taskJobs('held').filter((j) => j.taskId === task.id);
       for (const job of held) {
         job.state = 'pending';
         delete job.holdReason;
         this.store.saveTaskJob(job);
       }
       this.store.saveTask(task);
-    });
+    };
+    if (options.recoveryId) saveResume();
+    else this.store.atomic(saveResume);
     for (const item of options.selfOnly ? [task] : this.descendants(task)) {
+      if (item.id !== task.id) {
+        const source = item.sessionId && this.store.get(item.sessionId);
+        this.ensureFailure(item.id);
+        const failure = this.require(item.id).failure;
+        if (
+          !source ||
+          source.stopped ||
+          ['closed', 'detached'].includes(source.status) ||
+          this.store.current(source.route)?.id !== source.id ||
+          item.state === 'paused' ||
+          (failure && (failure.kind !== 'interrupted' || failure.reconciliationRequired))
+        )
+          continue;
+      }
       const interrupted = this.store
         .taskJobs()
         .filter((j) => j.taskId === item.id && j.state === 'interrupted');
-      if (interrupted.length) {
+      if (interrupted.length || options.recoveryId) {
         for (const job of interrupted) {
           job.state = 'done';
           this.store.saveTaskJob(job);
@@ -756,11 +949,31 @@ export class Tasks {
           delete item.error;
           this.store.saveTask(item);
         }
-        this.store.enqueueTask(
+        const next = this.store.enqueueTask(
           item.id,
-          `${item.id}:resume:${randomUUID()}`,
-          '用户要求继续此任务。上一轮被中断，可能已有部分操作生效；先核对现有状态和产物，不要盲目重复有副作用的操作。',
+          options.recoveryId
+            ? `${item.id}:recovery:${options.recoveryId}`
+            : `${item.id}:resume:${randomUUID()}`,
+          options.text ??
+            '用户要求继续此任务。上一轮被中断，可能已有部分操作生效；先核对现有状态和产物，不要盲目重复有副作用的操作。',
         );
+        if (options.recoveryId) {
+          next.recoveryId = options.recoveryId;
+          if (!options.automatic) next.origin = 'user';
+          const caller = this.store.get(options.recoveryCallerId ?? session.id)!;
+          next.recoveryTarget = {
+            sessionId: session.id,
+            stageId: session.currentStageId,
+            revision: session.settingsRevision ?? 0,
+            callerId: caller.id,
+            callerStageId: caller.currentStageId,
+          };
+          this.store.saveTaskJob(next);
+        }
+        for (const old of interrupted) {
+          old.supersededBy = next.id;
+          this.store.saveTaskJob(old);
+        }
       }
     }
     this.changed(task);
@@ -795,6 +1008,42 @@ export class Tasks {
           this.host.active(session.id)
         )
           continue;
+        if (job.recoveryId) {
+          try {
+            const guard = job.recoveryTarget;
+            if (!guard) throw Error('恢复请求缺少执行身份校验');
+            const target = this.controlSession(guard.callerId, task.id),
+              caller = this.store.get(guard.callerId)!;
+            if (
+              target.id !== guard.sessionId ||
+              target.currentStageId !== guard.stageId ||
+              (target.settingsRevision ?? 0) !== guard.revision ||
+              caller.currentStageId !== guard.callerStageId ||
+              caller.stopped ||
+              target.stopped ||
+              ['closed', 'detached'].includes(caller.status) ||
+              ['closed', 'detached'].includes(target.status) ||
+              ['paused', 'cancelled'].includes(task.state) ||
+              this.forSession(caller.id)?.state === 'paused'
+            )
+              throw Error('恢复等待期间会话、配置、绑定或停止状态已变化');
+          } catch (error) {
+            job.state = 'cancelled';
+            this.store.saveTaskJob(job);
+            const recovery = task.recoveries?.find((r) => r.id === job.recoveryId);
+            if (recovery) {
+              recovery.state = 'failed';
+              recovery.message = error instanceof Error ? error.message : '恢复身份已失效';
+            }
+            if (!['paused', 'cancelled'].includes(task.state)) {
+              task.state = 'blocked';
+              task.error = recovery?.message;
+            }
+            this.store.saveTask(task);
+            this.host.refresh(session.id);
+            continue;
+          }
+        }
         if (job.entry && !this.host.authorizedEntry?.(session.id, job.entry)) {
           job.state = 'cancelled';
           this.store.saveTaskJob(job);
@@ -806,11 +1055,33 @@ export class Tasks {
           continue;
         }
         try {
-          this.ensureAccess(task);
+          this.ensureAccess(job.control ? { ...task, state: 'waiting' } : task);
         } catch {
           continue;
         }
-        if (['closed', 'detached'].includes(session.status)) continue;
+        if (['closed', 'detached'].includes(session.status) || session.stopped) continue;
+        if (job.control) {
+          const child = this.store.taskRecord(job.control.childId),
+            source = child?.sessionId && this.store.get(child.sessionId);
+          if (
+            !child ||
+            !source ||
+            child.parentId !== task.id ||
+            child.failure?.id !== job.control.failureId ||
+            source.currentStageId !== job.control.childStageId ||
+            (source.settingsRevision ?? 0) !== job.control.childRevision ||
+            job.control.parentStageId !== session.currentStageId ||
+            this.store.current(source.route)?.id !== source.id ||
+            this.store.current(session.route)?.id !== session.id ||
+            !sameSessionScope(source, session) ||
+            child.state === 'cancelled' ||
+            !this.host.authorized({ id: '', text: '', route: source.route })
+          ) {
+            job.state = 'cancelled';
+            this.store.saveTaskJob(job);
+            continue;
+          }
+        }
         const delivery = /^([a-f0-9-]{36}):(report|progress|failure):([^:]+)(?::[^:]+)?$/.exec(
           job.key,
         );
@@ -918,6 +1189,10 @@ export class Tasks {
           if (automatic) continue;
         }
         job.state = 'running';
+        if (job.recoveryId) {
+          const recovery = task.recoveries?.find((r) => r.id === job.recoveryId);
+          if (recovery) recovery.state = 'running';
+        }
         if (!preserveResult) task.state = 'running';
         task.autoTurns++;
         task.automaticTurns = automatic ? (task.automaticTurns ?? 0) + 1 : 0;
@@ -945,26 +1220,84 @@ export class Tasks {
       this.ticking = false;
     }
   }
-  turnFinished(sessionId: string, outcome: TaskTurnOutcome): void {
+  turnFinished(sessionId: string, outcome: TaskTurnOutcome, error?: unknown): void {
     const task = this.forSession(sessionId);
     if (!task) return;
-    const failed = outcome === 'failed';
+    const failed =
+      outcome === 'failed' ||
+      (outcome === 'timed-out' &&
+        this.store.taskJobs('running').some((j) => j.taskId === task.id && j.recoveryId));
+    const session = this.store.get(sessionId);
+    const events = this.store.events(sessionId, 1000);
+    const lastStart = events
+      .filter((e) => e.type === 'agent_run')
+      .findLast((e) => {
+        try {
+          return JSON.parse(e.text).status === 'running';
+        } catch {
+          return false;
+        }
+      });
+    const recent = events.filter((e) => !lastStart || e.id >= lastStart.id);
+    if (failed && session) {
+      const detail =
+        error ?? new Error(recent.filter((e) => e.type === 'error').at(-1)?.text ?? '执行未完成');
+      task.failure = taskFailure(
+        session,
+        detail,
+        recent.some((e) => e.type === 'agent_tool'),
+        task.failure,
+      );
+      const accepted = recent
+        .filter((e) => e.type === 'agent_input')
+        .findLast((e) => {
+          try {
+            return ['accepted', 'submitted'].includes(JSON.parse(e.text).status);
+          } catch {
+            return false;
+          }
+        });
+      if (accepted) {
+        const data = JSON.parse(accepted.text);
+        task.failure.nativeTurnId = data.receipt?.nativeTurnId ?? data.nativeTurnId;
+      }
+      this.store.event(sessionId, 'task_failed', JSON.stringify(task.failure));
+    }
+
     for (const job of this.store
       .taskJobs()
       .filter((j) => j.taskId === task.id && j.state === 'running')) {
       // A timeout consumes this input without blocking the tree or scheduling a replay.
       job.state = failed ? 'interrupted' : 'done';
+      job.outcome = outcome;
+      if (job.recoveryId) {
+        const recovery = task.recoveries?.find((r) => r.id === job.recoveryId);
+        if (recovery) {
+          recovery.state = failed ? 'failed' : 'succeeded';
+          recovery.message = failed
+            ? (task.failure?.message ?? '恢复执行失败')
+            : '恢复轮次执行完成';
+        }
+      }
       this.store.saveTaskJob(job);
     }
     if (task.state === 'running') {
       task.state = failed ? 'blocked' : 'waiting';
-      if (failed) task.error = '本轮未完成；使用 /tab task-resume 继续，不会自动重跑。';
+      if (failed) task.error = task.failure?.message ?? '本轮未完成；请先诊断后继续。';
+      else delete task.error;
     }
+    if (!failed) delete task.failure;
     this.changed(task);
+    if (failed && task.state === 'blocked') {
+      void (this.host.failed?.(task) ?? Promise.resolve())
+        .catch(() => {})
+        .finally(() => this.notifyFailure(task.id));
+    }
   }
   async close(): Promise<void> {
     this.stopping = true;
     if (this.timer) clearInterval(this.timer);
+    await this.recovery?.close();
     await Promise.allSettled(this.creations.values());
   }
   readReport(sessionId: string, id: string) {

@@ -457,6 +457,7 @@ test('AgyAdapter handles permissions (allow/deny/cancel), session-scoped grants,
 
     // 4. Task bridge MCP tool is auto-allowed only when taskBridge is active.
     const taskTexts: string[] = [];
+    let foreignTaskRequests = 0;
     await adapter.run({
       session: s,
       text: 'task-tool-approval',
@@ -467,13 +468,19 @@ test('AgyAdapter handles permissions (allow/deny/cancel), session-scoped grants,
           taskTexts.push(t);
         },
         activity() {},
-        async ask() {
-          throw new Error('task bridge tool should auto-allow');
+        async ask(request) {
+          foreignTaskRequests++;
+          assert.match(request.detail, /external_tools/);
+          return { allow: false };
         },
       },
       signal: AbortSignal.timeout(5000),
     });
-    assert.deepEqual(taskTexts, ['task=allow_once,allow_once']);
+    assert.deepEqual(taskTexts, [
+      'task=allow_once,allow_once,allow_once,allow_once,allow_once,reject_once',
+    ]);
+
+    assert.equal(foreignTaskRequests, 1);
 
     // 5. Wrong sessionId notifications are ignored and wrong sessionId permission requests get -32602.
     const wrongTexts: string[] = [];

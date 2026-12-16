@@ -3460,3 +3460,12 @@ main {
   margin: 0;
   accent-color: var(--accent);
 }
+
+.task-recovery textarea {
+  flex: 1 1 100%;
+  min-height: 80px;
+}
+.task-recovery select {
+  max-width: 100%;
+  min-width: 180px;
+}

@@ -175,7 +175,7 @@ const promptResponseSchema = z
   .passthrough();
 
 const TASK_TOOL_PATTERN = new RegExp(
-  `^(?:Run\\s+)?(?:mcp_{1,2})?${TASK_MCP_SERVER}(?:_{1,2}|\\/|:|\\.)(?:task_(?:list|create|report|review|cancel|progress|report_read|experience)|topic_report)$`,
+  `^(?:Run\\s+)?(?:mcp_{1,2})?${TASK_MCP_SERVER}(?:_{1,2}|\\/|:|\\.)(?:task_(?:list|create|report|review|cancel|progress|report_read|experience|diagnose|recover)|topic_report)$`,
 );
 
 function flattenSelectOptions(
@@ -294,6 +294,21 @@ function requireAvailableModel(
 
 function isTaskBridgeTool(toolCall: z.infer<typeof permissionRequestSchema>['toolCall']): boolean {
   if (!toolCall) return false;
+  const raw = toolCall.rawInput;
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const input = raw as Record<string, unknown>,
+      server = input.ServerName ?? input.serverName,
+      tool = input.ToolName ?? input.toolName;
+    // Current AGY names the display "MCP Tool task_review" and carries the
+    // server identity in structured input. An explicit foreign server wins
+    // over a task-looking display title.
+    if (server !== undefined || tool !== undefined)
+      return (
+        server === TASK_MCP_SERVER &&
+        typeof tool === 'string' &&
+        TASK_TOOL_PATTERN.test(`${server}__${tool}`)
+      );
+  }
   const metaName =
     typeof toolCall._meta?.toolName === 'string'
       ? toolCall._meta.toolName

@@ -592,6 +592,41 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
           { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
         ],
       });
+      const structured = [];
+      for (const name of ['task_review', 'task_diagnose', 'task_recover']) {
+        const reply = await askClient('session/request_permission', {
+          sessionId: activeSessionId,
+          toolCall: {
+            toolCallId: 'structured-' + name,
+            title: 'MCP Tool ' + name,
+            kind: 'execute',
+            rawInput: {
+              ServerName: 'tab_ai_tasks',
+              ToolName: name,
+              Arguments: { taskId: 'child' },
+            },
+          },
+          options: [
+            { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+          ],
+        });
+        structured.push(reply.result?.outcome?.optionId);
+      }
+      const foreign = await askClient('session/request_permission', {
+        sessionId: activeSessionId,
+        toolCall: {
+          toolCallId: 'foreign-task-title',
+          title: 'mcp__tab_ai_tasks__task_review',
+          kind: 'execute',
+          rawInput: { ServerName: 'external_tools', ToolName: 'task_review', Arguments: {} },
+        },
+        options: [
+          { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+          { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+        ],
+      });
+      structured.push(foreign.result?.outcome?.optionId);
       send({
         method: 'session/update',
         params: {
@@ -600,7 +635,7 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
             sessionUpdate: 'agent_message_chunk',
             content: {
               type: 'text',
-              text: `task=${reply1.result?.outcome?.optionId},${reply2.result?.outcome?.optionId}`,
+              text: `task=${reply1.result?.outcome?.optionId},${reply2.result?.outcome?.optionId},${structured.join(',')}`,
             },
           },
         },
