@@ -1,3 +1,4 @@
+import { successorExecutionPolicy } from './execution-policy.js';
 import { taskFailure } from './task-failure.js';
 import { ApprovalStore } from './approval-store.js';
 import { ReportStore } from './report-store.js';
@@ -652,7 +653,7 @@ export class Store {
         previous.instructions,
         previous.channelContext,
         undefined,
-        previous.executionPolicy,
+        successorExecutionPolicy(previous.executionPolicy),
       );
       if (previous.topicReportsPaused) fresh.topicReportsPaused = true;
       if (previous.parentSessionId) fresh.parentSessionId = previous.parentSessionId;

@@ -540,7 +540,7 @@ test('TRAE authenticated Dashboard API creates requested alias and exposes nativ
     const policy = await fetch(base + `/api/sessions/${s.id}/approval-policy`, { headers }).then(
       (r) => r.json(),
     );
-    assert.equal(policy.mode, 'never');
+    assert.equal(policy.mode, 'on-request');
     assert.equal(policy.executionPlan.sandbox, 'workspace-write');
     assert.ok(policy.modes.some((m: any) => m.id === 'on-request-auto-review'));
   } finally {

@@ -201,3 +201,36 @@ test('queued feedback follows only its own applied or failed request', async () 
   assert.equal(failed.text, '原策略未改变，请重新设置。');
   assert.equal(failed.tone, 'error');
 });
+
+test('a legacy auto option or an unbound grant never becomes a denial or approval', async () => {
+  const { supportedApprovalOptions, futureTurnPresets } = await module();
+  const approvalOptions = ['allow', 'auto', 'class', 'session', 'future', 'deny', 'cancel'].map(
+    (id) => ({ id }),
+  );
+  const scope = { approvalOffer: { id: 'scope' }, approvalRisk: { level: 'low' } };
+  for (const request of [
+    {},
+    { ...scope, approvalRisk: { level: 'high' } },
+    { ...scope, approvalRisk: { level: 'unknown' } },
+  ]) {
+    assert.deepEqual(
+      supportedApprovalOptions({ approvalOptions, ...request }).map((o: any) => o.id),
+      ['allow', 'deny', 'cancel'],
+    );
+  }
+  assert.deepEqual(
+    supportedApprovalOptions({ approvalOptions, ...scope }).map((o: any) => o.id),
+    ['allow', 'class', 'session', 'deny', 'cancel'],
+  );
+  const data = {
+    executionCapabilities: {
+      presets: ['risk', 'ask', 'quiet', 'native-auto'],
+      boundaries: ['workspace', 'read-only', 'unrestricted'],
+      unsupported: [{ preset: 'quiet', boundary: 'read-only' }],
+    },
+  };
+  assert.deepEqual(futureTurnPresets(data, 'workspace'), ['risk', 'ask', 'quiet']);
+  assert.deepEqual(futureTurnPresets(data, 'read-only'), ['risk', 'ask']);
+  assert.deepEqual(futureTurnPresets(data, 'unrestricted'), []);
+  assert.deepEqual(futureTurnPresets({}, 'workspace'), []);
+});

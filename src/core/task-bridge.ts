@@ -1,3 +1,4 @@
+import { testSelection, type TestSelection } from './isolated-tests.js';
 import { z } from 'zod';
 import { childTaskSchema, taskResultSchema } from './task-model.js';
 import type { Tasks } from './tasks.js';
@@ -14,6 +15,7 @@ export async function taskBridge(
   topicReport?: (input: unknown) => unknown,
   authorize?: () => void,
   readReport?: (reportId: string) => unknown,
+  test?: (input: TestSelection) => Promise<unknown>,
 ) {
   return capabilityBridge(
     'tab-ai-tasks',
@@ -23,9 +25,16 @@ export async function taskBridge(
           authorize?.();
           return fn();
         });
-      const ready = () => {
-        ensure?.();
-      };
+      if (test)
+        mcp.registerTool(
+          'task_test_isolated',
+          {
+            description:
+              '在禁网临时副本中运行本项目预配置的 Python 测试，无宿主目录挂载。target 只能选择清单内的相对文件路径。不要对失败请求自动改用宿主命令。',
+            inputSchema: testSelection.shape,
+          },
+          (input) => call(() => test(input)),
+        );
       if (topicReport)
         mcp.registerTool(
           'topic_report',
@@ -67,7 +76,7 @@ export async function taskBridge(
         },
         (input) =>
           call(() => {
-            ready();
+            ensure?.();
             return tasks.progress(sessionId, input.summary, false, input.lessons);
           }),
       );
@@ -80,7 +89,7 @@ export async function taskBridge(
         },
         () =>
           call(() => {
-            ready();
+            if (!tasks.forSession(sessionId)) ensure?.();
             return tasks.listForSession(sessionId);
           }),
       );
@@ -93,7 +102,7 @@ export async function taskBridge(
         },
         (input) =>
           call(() => {
-            ready();
+            ensure?.();
             return tasks.createChild(sessionId, input);
           }),
       );
@@ -106,7 +115,7 @@ export async function taskBridge(
         },
         (input) =>
           call(() => {
-            ready();
+            ensure?.();
             return tasks.report(sessionId, input);
           }),
       );
@@ -124,7 +133,7 @@ export async function taskBridge(
         },
         (input) =>
           call(() => {
-            ready();
+            ensure?.();
             return tasks.review(
               sessionId,
               input.taskId,
@@ -167,7 +176,7 @@ export async function taskBridge(
         },
         (input) =>
           call(() => {
-            ready();
+            ensure?.();
             const list = tasks.listForSession(sessionId);
             if (!list.slice(1).some((t) => t.id === input.taskId))
               throw new Error('只能取消直接子任务');
