@@ -8,6 +8,7 @@ import {
   showReportDocument,
   showToolDetail,
 } from '/dashboard.js';
+import { renderMarkdown } from '/markdown.js';
 import { showAgentRelay } from '/agent-relay.js';
 import { createApprovalPolicySaver, updateApprovalPolicyNotice } from '/approval-policy-save.js';
 import { preserveConversationScroll } from '/transcript-scroll.js';
@@ -334,6 +335,16 @@ function renderState() {
                 ? '原文发送 · 不附加管理提示词'
                 : `原文发送 · 结果将回传${platformNames[session.route.platform]}会话`;
 }
+const messageFormats = new Map();
+async function openWorkspaceDocument(reference, caller, stageId) {
+  const params = new URLSearchParams({ path: reference.path });
+  if (stageId) params.set('stageId', stageId);
+  const doc = await api(`/sessions/${caller}/workspace-document?${params}`);
+  if (selected !== caller) return;
+  showReportDocument(doc, {
+    onFileLink: (next) => void safe(() => openWorkspaceDocument(next, caller, stageId))(),
+  });
+}
 function transcriptMessage(kind, author, event, text) {
   const message = node('article', 'message ' + kind),
     content = node('div', 'message-content'),
@@ -344,7 +355,35 @@ function transcriptMessage(kind, author, event, text) {
   timestamp.dateTime = at.toISOString();
   timestamp.title = at.toLocaleString();
   meta.append(node('span', 'role', author), timestamp);
-  content.append(meta, node('div', 'body', text));
+  const body = node('div', 'body');
+  if (['user', 'assistant', 'response', 'topic_summary_input'].includes(kind)) {
+    const key = `${selected}:${event.id}`,
+      caller = selected;
+    const toggle = node('button', 'message-format');
+    toggle.type = 'button';
+    const draw = () => {
+      const raw = messageFormats.get(key) === 'raw';
+      toggle.textContent = raw ? '格式化阅读' : '查看原文';
+      toggle.setAttribute('aria-pressed', String(raw));
+      if (raw) {
+        body.classList.remove('markdown-body', 'markdown-fallback');
+        body.textContent = text;
+      } else
+        renderMarkdown(body, text, {
+          onFileLink: (reference) =>
+            void safe(() => openWorkspaceDocument(reference, caller, event.stageId))(),
+        });
+    };
+    toggle.onclick = () => {
+      const restore = preserveConversationScroll($('messages'));
+      messageFormats.set(key, messageFormats.get(key) === 'raw' ? 'formatted' : 'raw');
+      draw();
+      restore();
+    };
+    meta.append(toggle);
+    draw();
+  } else body.textContent = text;
+  content.append(meta, body);
   message.append(content);
   return message;
 }
@@ -657,6 +696,54 @@ function renderEvents(events, { prepend = false } = {}) {
     );
   restoreScroll();
 }
+if (!$('approval-reader')) {
+  const dialog = node('dialog', 'approval-reader');
+  dialog.id = 'approval-reader';
+  dialog.setAttribute('aria-labelledby', 'approval-reader-title');
+  const heading = node('div', 'approval-reader-heading');
+  const title = node('strong', '', '工具调用审批');
+  title.id = 'approval-reader-title';
+  const close = node('button', '', '返回对话');
+  close.id = 'approval-reader-close';
+  close.type = 'button';
+  heading.append(title, close);
+  const status = node('p', 'approval-reader-status');
+  status.id = 'approval-reader-status';
+  status.setAttribute('role', 'status');
+  const content = node('div', 'approval-reader-content');
+  content.id = 'approval-reader-content';
+  dialog.append(heading, status, content);
+  document.body.append(dialog);
+}
+let approvalReaderRequest, approvalReaderReturn;
+function closeApprovalReader() {
+  if ($('approval-reader').open) $('approval-reader').close();
+}
+$('approval-reader-close').onclick = closeApprovalReader;
+$('approval-reader').onclose = () => {
+  approvalReaderRequest = undefined;
+  $('approval-reader-content').replaceChildren();
+  if (approvalReaderReturn?.isConnected) approvalReaderReturn.focus({ preventScroll: true });
+};
+function showApprovalReader(card, request, returnButton) {
+  const dialog = $('approval-reader');
+  const clone = card.cloneNode(true);
+  const originalButtons = [...card.querySelectorAll('button')];
+  [...clone.querySelectorAll('button')].forEach((button, index) => {
+    button.onclick = originalButtons[index].onclick;
+    button.disabled = originalButtons[index].disabled;
+  });
+  clone.querySelector('.approval-expand')?.remove();
+  const detail = clone.querySelector('.approval-detail');
+  if (detail) detail.open = true;
+  clone.classList.add('approval-reader-card');
+  approvalReaderRequest = request.id;
+  approvalReaderReturn = returnButton;
+  $('approval-reader-content').replaceChildren(clone);
+  $('approval-reader-status').textContent = '';
+  if (!dialog.open) dialog.showModal();
+}
+
 function renderInteractions() {
   const currentTask = (state.tasks || []).find((t) => t.sessionId === selected);
   const pending = state.interactions.filter(
@@ -669,13 +756,23 @@ function renderInteractions() {
           )),
     ),
     signature = JSON.stringify(pending);
+  if (approvalReaderRequest && !pending.some((request) => request.id === approvalReaderRequest))
+    closeApprovalReader();
   if (signature === interactionSignature) return;
   const restoreScroll = preserveConversationScroll($('messages'));
   interactionSignature = signature;
   $('interactions').replaceChildren(
     ...pending.map((request) => {
       const card = node('div', 'interaction');
-      card.append(node('h3', '', request.title));
+      card.dataset.requestId = request.id;
+      if (request.kind === 'approval') {
+        card.classList.add('approval-card');
+        const heading = node('div', 'approval-heading');
+        const expand = node('button', 'approval-expand', '展开审批');
+        expand.onclick = () => showApprovalReader(card, request, expand);
+        heading.append(node('h3', '', request.title), expand);
+        card.append(heading);
+      } else card.append(node('h3', '', request.title));
       const origin = state.sessions.find((s) => s.id === request.sessionId);
       card.append(
         node(
@@ -685,12 +782,22 @@ function renderInteractions() {
         ),
       );
       const decide = safe(async (answer) => {
-        const buttons = [...card.querySelectorAll('button')];
+        const cards = [card, ...document.querySelectorAll('.interaction')].filter(
+          (item) => item.dataset.requestId === request.id,
+        );
+        const buttons = [...new Set(cards.flatMap((item) => [...item.querySelectorAll('button')]))];
+        if (approvalReaderRequest === request.id)
+          $('approval-reader-status').textContent = '正在提交审批决定…';
         buttons.forEach((b) => (b.disabled = true));
         try {
           await api(`/sessions/${request.sessionId}/answer`, { id: request.id, answer });
           $('error').hidden = true;
           await refresh();
+          if (approvalReaderRequest === request.id) closeApprovalReader();
+        } catch (error) {
+          if (approvalReaderRequest === request.id)
+            $('approval-reader-status').textContent = error.message;
+          throw error;
         } finally {
           buttons.forEach((b) => (b.disabled = false));
         }
@@ -723,6 +830,7 @@ function renderInteractions() {
           if (summary.caution) card.append(node('p', 'approval-caution', summary.caution));
         }
         const detail = node('details', 'approval-detail');
+        detail.open = true;
         detail.append(node('summary', '', '查看完整请求'), node('pre', '', request.detail));
         card.append(
           detail,
@@ -761,6 +869,7 @@ function renderInteractions() {
             ['allow', 'session', 'auto', 'class'].includes(option.id) ? 'primary' : '',
             option.label,
           );
+          b.dataset.approvalOption = option.id;
           b.title = option.description || '';
           b.onclick = () => {
             if (option.id === 'auto' && !window.confirm(option.description)) return;
@@ -845,6 +954,22 @@ function renderInteractions() {
       return card;
     }),
   );
+  if ($('approval-reader').open && approvalReaderRequest) {
+    const request = pending.find((item) => item.id === approvalReaderRequest);
+    const card = [...$('interactions').children].find(
+      (item) => item.dataset.requestId === approvalReaderRequest,
+    );
+    if (request && card) {
+      const position = $('approval-reader-content').scrollTop;
+      const option = document.activeElement?.dataset?.approvalOption;
+      showApprovalReader(card, request, card.querySelector('.approval-expand'));
+      $('approval-reader-content').scrollTop = position;
+      if (option)
+        [...$('approval-reader-content').querySelectorAll('button')]
+          .find((button) => button.dataset.approvalOption === option)
+          ?.focus({ preventScroll: true });
+    }
+  }
   restoreScroll();
 }
 let approvalPolicyTarget,

@@ -17,11 +17,15 @@ import { agentSettingsSchema } from '../core/session-settings.js';
 import { recoveryInputSchema } from '../core/task-recovery.js';
 import { instructionsSchema } from '../core/session-instructions.js';
 import { searchTasks } from '../core/task-search.js';
+import { workspaceDocument } from '../core/workspace-document.js';
 
 const publicFiles = new Map([
   ['/', 'index.html'],
   ['/work', 'index.html'],
   ['/workbench.js', 'workbench.js'],
+  ['/markdown.js', 'markdown.js'],
+  ['/markdown.css', 'markdown.css'],
+  ['/vendor/marked-15.0.12.js', 'vendor/marked-15.0.12.js'],
   ['/work-navigation.js', 'work-navigation.js'],
   ['/history-search.js', 'history-search.js'],
   ['/work-settings.js', 'work-settings.js'],
@@ -418,6 +422,21 @@ export function createDashboard(manager: Manager, token: string, setup?: SetupSe
         return json(response, 200, { tasks: manager.tasks.snapshot() });
       if (path === '/api/tasks' && request.method === 'POST')
         return json(response, 201, await manager.createTask(await body(request)));
+      const documentMatch = /^\/api\/sessions\/([^/]+)\/workspace-document$/.exec(path);
+      if (documentMatch && request.method === 'GET') {
+        const session = manager.store.get(documentMatch[1]!);
+        if (!session) return json(response, 404, { error: '会话不存在' });
+        const params = new URL(request.url!, 'http://localhost').searchParams;
+        const stageId = params.get('stageId'),
+          stage = stageId ? manager.store.stages.get(stageId) : undefined;
+        if (stageId && (!stage || stage.sessionId !== session.id))
+          return json(response, 403, { error: '执行阶段不属于此会话' });
+        const doc = await workspaceDocument(
+          stage?.workspace ?? session.workspace,
+          params.get('path') ?? '',
+        );
+        return json(response, 200, doc);
+      }
       const diagnosisMatch = /^\/api\/tasks\/([0-9a-f-]{36})\/diagnose$/.exec(path);
       if (diagnosisMatch && request.method === 'GET') {
         const task = manager.store.taskRecord(diagnosisMatch[1]!);
