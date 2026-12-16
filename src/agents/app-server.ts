@@ -1,5 +1,6 @@
 import { executionSandbox, verifyAppServerExecution } from '../core/execution-policy.js';
 import { appServerApprovalModes, appServerExecutionCapabilities } from './approval-capabilities.js';
+import { requestTurnPermissions } from './turn-permissions.js';
 import { approvalEvidence } from './approval-evidence.js';
 import { AppServerUsageHistory } from './app-server-usage-history.js';
 import { appServerUsage } from './token-usage.js';
@@ -119,7 +120,7 @@ export class AppServerAdapter implements AgentAdapter {
       nativePolicy?: {
         approvalPolicy?: unknown;
         approvalsReviewer?: string;
-        sandbox?: { type: string };
+        sandbox?: { type: string; [key: string]: unknown };
       };
       discard: (reason: string) => void;
     }
@@ -305,11 +306,12 @@ export class AppServerAdapter implements AgentAdapter {
     const earlyMessages: RpcMessage[] = [];
     const seenQuestions = new Set<string>();
     const proposedChanges = new Map<string, unknown>();
-    const pendingElicitations = new Map<string | number, AbortController>();
-    const cancelElicitations = () => {
-      for (const controller of pendingElicitations.values())
+    const permissionParts = new Map<string | number, string[]>();
+    const pendingRequests = new Map<string | number, AbortController>();
+    const cancelRequests = () => {
+      for (const controller of pendingRequests.values())
         controller.abort(new Error('原生请求已结束'));
-      pendingElicitations.clear();
+      pendingRequests.clear();
     };
     let resolveDone!: () => void, rejectDone!: (error: Error) => void;
     const done = new Promise<void>((resolve, reject) => {
@@ -334,14 +336,13 @@ export class AppServerAdapter implements AgentAdapter {
         return;
       }
       if (message.id !== undefined && message.method) {
-        if (
-          message.method === 'mcpServer/elicitation/request' &&
-          pendingElicitations.has(message.id)
-        )
-          return;
+        if (pendingRequests.has(message.id)) return;
         const controller =
-          message.method === 'mcpServer/elicitation/request' ? new AbortController() : undefined;
-        if (controller) pendingElicitations.set(message.id, controller);
+          message.method === 'mcpServer/elicitation/request' ||
+          message.method.endsWith('/requestApproval')
+            ? new AbortController()
+            : undefined;
+        if (controller) pendingRequests.set(message.id, controller);
         void this.answer(
           rpc,
           message,
@@ -355,6 +356,7 @@ export class AppServerAdapter implements AgentAdapter {
             keep = true;
           },
           approvalContext,
+          permissionParts,
           (() => {
             const p = message.params as
               { threadId?: string; turnId?: string; itemId?: string } | undefined;
@@ -371,8 +373,8 @@ export class AppServerAdapter implements AgentAdapter {
             if (!controller?.signal.aborted || signal.aborted) rejectDone(error);
           })
           .finally(() => {
-            if (controller && pendingElicitations.get(message.id!) === controller)
-              pendingElicitations.delete(message.id!);
+            if (controller && pendingRequests.get(message.id!) === controller)
+              pendingRequests.delete(message.id!);
           });
         return;
       }
@@ -389,10 +391,13 @@ export class AppServerAdapter implements AgentAdapter {
           hooks.outputActivity?.();
         if (message.method === 'serverRequest/resolved') {
           const p = message.params as { threadId?: string; requestId?: string | number };
+          if (p?.threadId === session.nativeId && p.requestId !== undefined) {
+            for (const id of permissionParts.get(p.requestId) ?? [String(p.requestId)])
+              hooks.approvalResult?.(id, 'native_accepted');
+            permissionParts.delete(p.requestId);
+          }
           if (p?.threadId === session.nativeId && p.requestId !== undefined)
-            hooks.approvalResult?.(String(p.requestId), 'native_accepted');
-          if (p?.threadId === session.nativeId && p.requestId !== undefined)
-            pendingElicitations.get(p.requestId)?.abort(new Error('原生请求已结束'));
+            pendingRequests.get(p.requestId)?.abort(new Error('原生请求已结束'));
         } else if (message.method === 'thread/tokenUsage/updated') {
           const value = appServerUsage(message.params, session.nativeId, this.provider);
           if (value) hooks.usage?.(value);
@@ -462,7 +467,7 @@ export class AppServerAdapter implements AgentAdapter {
           const { turn } = turnEvent.parse(message.params);
           if (turn.id !== turnId || turnEnded) return;
           turnEnded = true;
-          cancelElicitations();
+          cancelRequests();
           const live = this.live.get(session.id);
           if (live) live.turnId = undefined;
           if (turn.status === 'completed') resolveDone();
@@ -571,6 +576,17 @@ export class AppServerAdapter implements AgentAdapter {
         policy: typeof result.approvalPolicy === 'string' ? result.approvalPolicy : undefined,
         reviewer: result.approvalsReviewer,
         sandbox: result.sandbox?.type,
+        sandboxDigest:
+          result.sandbox &&
+          createHash('sha256').update(JSON.stringify(result.sandbox)).digest('hex'),
+        reused: !!prior,
+        networkAccess:
+          typeof result.sandbox?.networkAccess === 'boolean'
+            ? result.sandbox.networkAccess
+            : undefined,
+        writableRootCount: Array.isArray(result.sandbox?.writableRoots)
+          ? result.sandbox.writableRoots.length
+          : undefined,
       });
       if (!prior && nativeApprovalReviewer(session) === 'auto_review') {
         if (result.approvalsReviewer !== 'auto_review' || result.approvalPolicy !== 'on-request')
@@ -646,7 +662,7 @@ export class AppServerAdapter implements AgentAdapter {
       await done;
       completed = true;
     } finally {
-      cancelElicitations();
+      cancelRequests();
       if (this.live.get(session.id)?.rpc === rpc) this.live.delete(session.id);
       this.maintenance.detach(session.id, rpc);
       signal.removeEventListener('abort', abort);
@@ -689,6 +705,7 @@ export class AppServerAdapter implements AgentAdapter {
     threadId?: string,
     onSessionApproval?: () => void,
     approvalContext?: Interaction['approvalContext'],
+    permissionParts?: Map<string | number, string[]>,
     proposedChanges?: unknown,
   ): Promise<void> {
     const method = message.method!;
@@ -731,6 +748,23 @@ export class AppServerAdapter implements AgentAdapter {
         status: output.isError ? 'failed' : 'completed',
         output: content.map((c) => c.text).join('\n'),
       });
+    } else if (method === 'item/permissions/requestApproval') {
+      const active = [...this.live.values()].find((v) => v.rpc === rpc);
+      const expected = active?.turnId;
+      const { response, ids } = await requestTurnPermissions(
+        this.provider,
+        message.params,
+        String(message.id),
+        threadId,
+        expected,
+        hooks,
+        signal,
+      );
+      if (!expected || active?.turnId !== expected || signal.aborted) throw Error('本轮已结束');
+      permissionParts?.set(message.id!, ids);
+      rpc.write({ id: message.id, result: response });
+      for (const id of ids) hooks.approvalResult?.(id, 'native_submitted');
+      return;
     } else if (
       method === 'item/commandExecution/requestApproval' ||
       method === 'item/fileChange/requestApproval'
@@ -760,20 +794,41 @@ export class AppServerAdapter implements AgentAdapter {
       const active = [...this.live.values()].find((v) => v.rpc === rpc);
       if (params.turnId && (!active?.turnId || params.turnId !== active.turnId))
         throw Error('审批请求不属于当前原生轮次');
+      const payload = {
+        ...params,
+        ...(params.changes === undefined && proposedChanges !== undefined
+          ? { changes: proposedChanges }
+          : {}),
+      };
+      if (
+        params.changes !== undefined &&
+        proposedChanges !== undefined &&
+        JSON.stringify(params.changes) !== JSON.stringify(proposedChanges)
+      )
+        throw Error('文件审批与原生提案不一致，未批准。');
+      const requiresHuman =
+        (params.kind != null && params.kind !== 'command') ||
+        !params.turnId ||
+        !params.threadId ||
+        !params.itemId ||
+        params.environmentId != null;
+      if (params.kind === 'humanCommand')
+        throw Error('当前接入未协商强制人工检查点，请在原生终端确认。');
+      if (!choices.length) throw Error('原生请求没有支持的决定。');
       const request = {
         kind: 'approval' as const,
-        approvalEvidence: approvalEvidence(
-          this.provider,
-          String(message.id),
-          method.includes('commandExecution') ? 'command' : 'edit',
-          {
-            ...params,
-            ...(params.changes === undefined && proposedChanges !== undefined
-              ? { changes: proposedChanges }
-              : {}),
-          },
-          typeof params.itemId === 'string' ? params.itemId : undefined,
-        ),
+        approvalEvidence: {
+          ...approvalEvidence(
+            this.provider,
+            String(message.id),
+            method.includes('commandExecution') ? 'command' : 'edit',
+            payload,
+            typeof params.itemId === 'string' ? params.itemId : undefined,
+          ),
+          ...(requiresHuman
+            ? { requireHuman: '命令类型、调用归属或实际执行环境需要人工确认。' }
+            : {}),
+        },
         approvalAutomation:
           this.provider === 'traecli'
             ? ('traecli-command-file' as const)
@@ -781,12 +836,7 @@ export class AppServerAdapter implements AgentAdapter {
         title: method.includes('commandExecution')
           ? `${agentNames[this.provider]} 请求执行命令`
           : `${agentNames[this.provider]} 请求修改文件`,
-        ...approvalPresentation(
-          message.params,
-          workspace,
-          true,
-          method.includes('commandExecution'),
-        ),
+        ...approvalPresentation(payload, workspace, true, method.includes('commandExecution')),
         approvalOptions: choices,
         approvalContext,
       };

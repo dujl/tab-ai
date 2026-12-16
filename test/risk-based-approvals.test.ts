@@ -221,7 +221,7 @@ test('risk-based AGY can edit different project files without one approval per e
   }
 });
 
-test('enabling risk mode never bulk-allows a pending high-risk or unknown action', async () => {
+test('a run grant never bulk-allows a pending high-risk or unknown action', async () => {
   const f = fixture();
   let processed = 0;
   f.agent.handler = async (run) => {
@@ -239,10 +239,14 @@ test('enabling risk mode never bulk-allows a pending high-risk or unknown action
     await until(() => f.manager.interactions().length === 3);
     const requests = f.manager.interactions();
     const low = requests.find((r) => r.approvalRisk?.level === 'low')!;
-    assert.ok(low.approvalOptions?.some((o) => o.id === 'auto'));
-    f.manager.answer(low.sessionId, low.id, { allow: true, scope: 'auto' });
+    assert.ok(!low.approvalOptions?.some((o) => o.id === 'auto'));
+    f.manager.answer(low.sessionId, low.id, {
+      allow: true,
+      scope: 'class',
+      offerId: low.approvalOffer!.id,
+    });
     await until(() => processed === 2);
-    assert.equal(f.store.get(low.sessionId)!.approvalControl?.mode, 'risk-based');
+    assert.equal(f.store.get(low.sessionId)!.approvalControl?.mode, undefined);
     assert.equal(f.manager.interactions().length, 2);
     assert.deepEqual(
       f.manager
@@ -254,7 +258,7 @@ test('enabling risk mode never bulk-allows a pending high-risk or unknown action
     for (const r of f.manager.interactions()) f.manager.answer(r.sessionId, r.id, { allow: false });
     await f.manager.idle();
     const audit = f.store.approvals.records(low.sessionId);
-    assert.equal(audit.filter((r) => r.decision.source === 'rule').length, 1);
+    assert.equal(audit.filter((r) => r.decision.source === 'grant').length, 1);
     assert.ok(
       audit
         .filter((r) => r.risk.level === 'high' || r.risk.level === 'unknown')
@@ -268,6 +272,8 @@ test('enabling risk mode never bulk-allows a pending high-risk or unknown action
 
 test('class grants allow another bounded read but never protected files, and can be revoked while waiting', async () => {
   const f = fixture();
+  writeFileSync(join(f.dir, 'one.txt'), 'one');
+  writeFileSync(join(f.dir, 'two.txt'), 'two');
   let reads = 0;
   f.agent.handler = async (run) => {
     await run.hooks.ask(read(run, join(f.dir, 'one.txt')), run.signal);
@@ -281,7 +287,11 @@ test('class grants allow another bounded read but never protected files, and can
     await until(() => f.manager.interactions().length === 1);
     const first = f.manager.interactions()[0]!;
     assert.ok(first.approvalOptions?.some((o) => o.id === 'class'));
-    f.manager.answer(first.sessionId, first.id, { allow: true, scope: 'class' });
+    f.manager.answer(first.sessionId, first.id, {
+      allow: true,
+      scope: 'class',
+      offerId: first.approvalOffer!.id,
+    });
     await until(() => reads === 2 && f.manager.interactions().length === 1);
     const high = f.manager.interactions()[0]!;
     assert.equal(high.approvalRisk!.level, 'high');
@@ -310,6 +320,7 @@ test('class grants allow another bounded read but never protected files, and can
 
 test('native request duplicates share one decision and native callbacks never receive framework scopes', async () => {
   const f = fixture();
+  writeFileSync(join(f.dir, 'one.txt'), 'one');
   let answers: unknown[] = [];
   f.agent.handler = async (run) => {
     const r = read(run, join(f.dir, 'one.txt'));
@@ -319,7 +330,11 @@ test('native request duplicates share one decision and native callbacks never re
     await f.manager.receive(incoming('work'));
     await until(() => f.manager.interactions().length === 1);
     const request = f.manager.interactions()[0]!;
-    f.manager.answer(request.sessionId, request.id, { allow: true, scope: 'class' });
+    f.manager.answer(request.sessionId, request.id, {
+      allow: true,
+      scope: 'class',
+      offerId: request.approvalOffer!.id,
+    });
     await f.manager.idle();
     assert.deepEqual(answers, [{ allow: true }, { allow: true }]);
     assert.equal(f.store.approvals.records(request.sessionId).length, 1);

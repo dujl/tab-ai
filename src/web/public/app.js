@@ -768,7 +768,7 @@ function renderInteractions() {
               option.id === 'auto'
                 ? { allow: true, scope: 'auto' }
                 : option.id === 'class'
-                  ? { allow: true, scope: 'class' }
+                  ? { allow: true, scope: 'class', offerId: request.approvalOffer?.id }
                   : option.id === 'session'
                     ? { allow: true, scope: 'session' }
                     : option.id === 'cancel'
@@ -873,6 +873,15 @@ function renderApprovalPolicyFeedback(session) {
 }
 function showApprovalPolicyDescription() {
   const preset = $('execution-preset').value;
+  for (const option of $('execution-boundary').options) {
+    option.disabled =
+      (preset === 'inherit' && option.value !== 'inherit') ||
+      !!approvalPolicyData?.executionCapabilities?.unsupported?.some(
+        (p) => p.preset === preset && p.boundary === option.value,
+      );
+  }
+  if ($('execution-boundary').selectedOptions[0]?.disabled)
+    $('execution-boundary').value = 'inherit';
   $('approval-advanced').hidden = preset !== 'legacy';
   $('execution-boundary-label').hidden = preset === 'legacy';
   $('execution-description').textContent =

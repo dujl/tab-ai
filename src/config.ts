@@ -113,6 +113,16 @@ const schema = z
       .int()
       .min(1000)
       .default(30 * 60 * 1000),
+    approvalReuse: z
+      .object({
+        agents: z.array(agentKindSchema).optional(),
+        categories: z
+          .array(z.enum(['workspace-read', 'workspace-edit', 'project-test']))
+          .optional(),
+        percent: z.number().int().min(0).max(100).default(0),
+      })
+      .strict()
+      .optional(),
     interactionTimeoutMs: z
       .number()
       .int()

@@ -19,6 +19,7 @@ export const DEFAULT_TRAE_EXECUTION_POLICY = {
 export interface ExecutionCapabilities {
   presets: ExecutionPolicy['preset'][];
   boundaries: ExecutionPolicy['boundary'][];
+  unsupported?: Pick<ExecutionPolicy, 'preset' | 'boundary'>[];
   source: string;
   detail: string;
 }
@@ -59,7 +60,11 @@ export const executionBoundaries = [
   { id: 'unrestricted', label: '关闭原生沙箱 · 完全访问' },
 ] as const;
 export function validateExecutionPolicy(policy: ExecutionPolicy, caps: ExecutionCapabilities) {
-  if (!caps.presets.includes(policy.preset) || !caps.boundaries.includes(policy.boundary))
+  if (
+    caps.unsupported?.some((p) => p.preset === policy.preset && p.boundary === policy.boundary) ||
+    !caps.presets.includes(policy.preset) ||
+    !caps.boundaries.includes(policy.boundary)
+  )
     throw Error('当前 Agent / 接入版本不支持此执行策略或范围；未更改设置。' + caps.detail);
   if (policy.preset === 'inherit' && policy.boundary !== 'inherit')
     throw Error('沿用原生配置时执行范围也须沿用；请先选择明确的执行策略。');

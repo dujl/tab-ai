@@ -1,3 +1,4 @@
+import { protectedApprovalPatterns } from '../core/approval-paths.js';
 import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
 import { approvalEvidence } from './approval-evidence.js';
@@ -75,21 +76,26 @@ export class PiRunExtension {
       },
     };
     return `import { randomUUID } from 'node:crypto';
-import { realpathSync } from 'node:fs';
+import { realpathSync,lstatSync } from 'node:fs';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const config = ${JSON.stringify(config)};
-const localReadTools = new Set(['read', 'grep', 'find', 'ls']);
+const protectedPaths=[${protectedApprovalPatterns.map((pattern) => pattern.toString()).join(',')}];
+const localReadTools = new Set(['read']);
 function isWorkspaceRead(event, cwd) {
   if (!localReadTools.has(event.toolName)) return false;
   const path = event.input.path ?? '.';
   if (typeof path !== 'string' || path.startsWith('~') || path.startsWith('@')) return false;
   try {
     const root = realpathSync(cwd);
-    const rel = relative(root, realpathSync(resolve(root, path)));
+    if(path.split(sep).includes('..'))return false;
+    const target=resolve(root,path);
+    const stat=lstatSync(target);
+    if(!stat.isFile()||stat.nlink!==1||realpathSync(target)!==target)return false;
+    const rel = relative(root,target);
     return rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel) &&
-      !rel.split(sep).some((name) => /^\\.(?:env(?:\\..*)?|git|pi|tab-ai|ssh|aws|npmrc|netrc)$|^(?:auth|credentials?|secrets?)\\.|\\.(?:pem|key|pfx|p12)$/i.test(name));
+      !protectedPaths.some(pattern=>pattern.test(target));
   } catch { return false; }
 }
 function lock(value) {

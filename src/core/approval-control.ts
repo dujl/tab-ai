@@ -14,6 +14,10 @@ export interface NativeApprovalState {
   policy?: string;
   reviewer?: string;
   sandbox?: string;
+  networkAccess?: boolean;
+  writableRootCount?: number;
+  sandboxDigest?: string;
+  reused?: boolean;
   modes?: string[];
   verification?: 'native-reported' | 'launch-configured';
   executionRevision?: number;
@@ -25,7 +29,7 @@ export const approvalControlModes = [
     id: 'risk-based',
     label: '风险分级自动',
     description:
-      '已接管请求中，工作区读取、修改及可信项目 pytest 测试自动处理；测试包含插件及本次原生执行/网络权限，不保证沙箱隔离。高风险或信息不足仍确认，不拦截原生自行放行的动作。',
+      '核验普通文件读写、固定单文件读取命令和目录查询，其他命令、额外权限及证据不足的请求需确认。仅处理原生上送的操作。',
   },
   {
     id: 'manual',
@@ -77,5 +81,12 @@ export function approvalBoundary(session: Session): string {
     session.nativeId ?? '',
     { configured: session.workspace, real: realWorkspace },
     session.approvalControl?.revision ?? 0,
+    session.executionPolicy,
+    session.nativeApprovalState?.sandbox,
+    session.nativeApprovalState?.sandboxDigest,
+    session.nativeApprovalState?.reviewer,
+    session.nativeApprovalState?.policy,
+    session.nativeApprovalState?.networkAccess,
+    session.nativeApprovalState?.writableRootCount,
   ]);
 }
