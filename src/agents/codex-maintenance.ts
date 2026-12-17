@@ -72,7 +72,7 @@ export class AppServerMaintenance {
       };
     try {
       await rpc.request('initialize', {
-        clientInfo: { name: 'tab-ai-management', version: '0.3.0' },
+        clientInfo: { name: 'tab-ai-management', version: '0.4.0' },
         capabilities: { experimentalApi: true },
       });
       rpc.write({ method: 'initialized' });

@@ -66,12 +66,12 @@ Dashboard 默认仅监听 `127.0.0.1:4317`，访问令牌保存在数据目录�
 
 ### 安装包方式
 
-公共发布包可用 `npm install --global tab-ai` 安装。公共 npm 的 `tab-ai@0.3.0` 尚未包含 TRAE CLI 对接；需要这一能力时使用包含对接的源码或对应本地 tarball。版本号相同不代表安装来源与功能相同，完整步骤见 [安装指南](docs/installation.md#选择安装方式)。
+公共发布包可用 `npm install --global tab-ai` 安装。本源码准备发布为 `0.4.0`，包含 TRAE CLI、Antigravity CLI 和 Pi 对接；公共 npm 的旧版 `tab-ai@0.3.0` 不包含这些对接。发布前使用当前源码或对应 tarball，发布后可安装 `tab-ai@0.4.0`。完整步骤见 [安装指南](docs/installation.md#选择安装方式)。
 
 不改源码的使用者可以安装由本仓库构建的 npm tarball：
 
 ```sh
-npm install --global /path/to/tab-ai-0.3.0.tgz
+npm install --global /path/to/tab-ai-0.4.0.tgz
 tab-ai init --local
 tab-ai serve
 ```

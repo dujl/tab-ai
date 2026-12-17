@@ -469,7 +469,7 @@ export class AgyAdapter implements AgentAdapter {
     const raw = await rpc.request('initialize', {
       protocolVersion: 1,
       clientCapabilities: {},
-      clientInfo: { name: clientName, title: 'tab-ai', version: '0.3.0' },
+      clientInfo: { name: clientName, title: 'tab-ai', version: '0.4.0' },
     });
     const parsed = initializeResult.parse(raw);
     const caps = parsed.agentCapabilities;
