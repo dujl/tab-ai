@@ -91,6 +91,59 @@ test('root/children auto scheduling keeps native sessions and task inputs indepe
   }
 });
 
+test('a parent can create 100 direct children even with nested work and concurrent requests', async () => {
+  const f = fixture();
+  f.agent.handler = async () => {};
+  try {
+    const t = await root(f);
+    await until(() => f.store.taskRecord(t.id)?.state === 'waiting');
+    const create = (key: string, sessionId = t.sessionId!) =>
+      f.manager.tasks.createChild(sessionId, { ...child(key), start: false });
+    const branch = await create('branch');
+    await create('nested', branch.sessionId!);
+    for (let i = 2; i <= 99; i++) await create(`child-${i}`);
+
+    const attempts = await Promise.allSettled([create('last-a'), create('last-b')]);
+    const rejected = attempts.filter((r) => r.status === 'rejected');
+    assert.equal(rejected.length, 1);
+    assert.match(rejected[0]!.reason.message, /100 个直接子任务/);
+    assert.equal(f.manager.tasks.listForSession(t.sessionId!).length, 101);
+    assert.equal((await create('branch')).id, branch.id);
+    await assert.rejects(create('overflow'), /100 个直接子任务/);
+    assert.match(f.manager.tasks.context(t.sessionId!), /"sessionTotal":102/);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('the 256-task tree limit includes the root and all branches', async () => {
+  const f = fixture();
+  f.agent.handler = async () => {};
+  try {
+    const t = await root(f);
+    await until(() => f.store.taskRecord(t.id)?.state === 'waiting');
+    const create = (key: string) =>
+      f.manager.tasks.createChild(t.sessionId!, { ...child(key), start: false });
+    for (let i = 0; i < 3; i++) {
+      const branch = await create(`branch-${i}`);
+      for (let j = 0; j < (i === 2 ? 51 : 100); j++)
+        f.store.saveTask({
+          ...branch,
+          id: randomUUID(),
+          key: randomUUID(),
+          parentId: branch.id,
+          sessionId: undefined,
+          state: 'cancelled',
+        });
+    }
+    await create('last');
+    await assert.rejects(create('overflow'), /256 个任务/);
+    assert.equal(f.manager.tasks.tree(t).length, 256);
+  } finally {
+    await f.cleanup();
+  }
+});
+
 test('a long-running task still accepts direct messages and child input after its fortieth turn', async () => {
   const f = fixture();
   f.agent.handler = async () => {};

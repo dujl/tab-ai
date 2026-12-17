@@ -336,6 +336,14 @@ export class Store {
       .all()
       .map((r) => JSON.parse(String(r.data)) as TaskRecord);
   }
+  taskCounts(parent: TaskRecord): { total: number; direct: number } {
+    const row = this.db
+      .prepare(
+        'SELECT count(*) AS total, count(*) FILTER (WHERE parent_id=?) AS direct FROM task_records WHERE root_id=?',
+      )
+      .get(parent.id, parent.rootId)!;
+    return { total: Number(row.total), direct: Number(row.direct) };
+  }
   taskByKey(key: string): TaskRecord | undefined {
     const row = this.db.prepare('SELECT data FROM task_records WHERE creation_key=?').get(key);
     return row ? (JSON.parse(String(row.data)) as TaskRecord) : undefined;
