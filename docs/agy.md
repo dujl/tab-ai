@@ -89,6 +89,11 @@ IM 继续同一上下文。未设置通道背景和附加指令的会话可使�
 失败。未取得首次受理确认时，默认 90 秒返回结果未确认提示，可通过
 `agents.agy.inputAcceptanceTimeoutMs` 调整；这些情形均不会自动重放用户请求。
 
+当原生轮次结束时仍有未完成的 `ask_question` 结构化提问，工作台会显示问题卡片，任务等待回答。
+你可以单选、多选或填写自定义答案。推荐项不会自动选中。点击「提交全部回答」后，tab-ai
+把回答作为下一条输入发回同一原生会话。超时后旧卡片失效，任务不会自动接续目标，可在对话框
+发送回答继续。普通文本中的问题或编号列表不会触发等待。
+
 工具记录、执行计划（ACP `plan`）和 Token 统计（ACP `usage_update` 与 `session/prompt`
 用量）均来自原生事件；没有上报的值显示未知。任务编排通过会话专属 HTTP MCP 服务器
 `tab_ai_tasks` 注入到 `session/new` / `session/resume` / `session/load` 的 `mcpServers`。

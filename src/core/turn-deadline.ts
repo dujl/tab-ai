@@ -138,7 +138,7 @@ export class TurnDeadline {
     if (this.tools.get(event.id)?.signature === signature) return;
     this.tools.set(event.id, {
       signature,
-      open: ['running', 'waiting', 'unknown'].includes(event.status),
+      open: ['running', 'waiting', 'waiting_answer', 'unknown'].includes(event.status),
     });
     this.activity(
       event.status === 'completed'

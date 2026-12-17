@@ -16,7 +16,7 @@ import { NativeTopicRouter } from '../src/agents/topic-router.js';
 import { creationOptions } from '../src/core/session-instructions.js';
 import { sessionIdentity } from '../src/core/session-identity.js';
 import { approvalModes } from '../src/core/approval-policy.js';
-import { fixture, incoming } from './helpers.js';
+import { fixture, incoming, until } from './helpers.js';
 
 function installFakeAgy(dir: string): string {
   const executable = join(dir, 'fake-agy.mjs');
@@ -918,5 +918,124 @@ test('AGY explains keychain authentication failures and never sends or replays t
     assert.ok(!readTrace(f.dir).some((x) => ['session/prompt', 'authenticate'].includes(x.method)));
   } finally {
     await f.cleanup();
+  }
+});
+
+for (const outcome of ['answer', 'timeout', 'stop'] as const)
+  test(`AGY keeps structured questions in the current task until ${outcome}`, async () => {
+    const f = fixture();
+    f.config.taskAcceptance = { enabled: true };
+    f.config.interactionTimeoutMs = outcome === 'timeout' ? 200 : 10000;
+    const adapter = new AgyAdapter(installFakeAgy(f.dir));
+    const prompts = () => readTrace(f.dir).filter((e) => e.method === 'session/prompt');
+    f.agent.handler = async (run) => {
+      await adapter.run(run);
+      f.manager.tasks.report(run.session.id, {
+        summary: 'done',
+        artifacts: [],
+        checks: ['ok'],
+        issues: [],
+      });
+    };
+    try {
+      const source = f.store.create(incoming('').route, 'agy', f.dir);
+      const task = await f.manager.createTask({
+        sourceSessionId: source.id,
+        agent: 'agy',
+        key: outcome,
+        title: 'choose',
+        objective: 'ask-choice-fixture',
+        workspace: 'default',
+      });
+      await until(() => f.manager.interactions().length > 0, 5000);
+      const request = f.manager.interactions()[0]!;
+      const id = task.sessionId!;
+      assert.equal(request.sessionId, id);
+      assert.equal(request.kind, 'question');
+      assert.equal(request.mode, undefined);
+      assert.equal(f.store.get(id)?.status, 'waiting');
+      assert.deepEqual(
+        request.questions?.map((q) => q.multiSelect),
+        [false, true, false],
+      );
+      assert.equal(request.questions?.[0]?.options?.[0], '(Recommended) 本地');
+      const lastTool = () =>
+        JSON.parse(f.store.events(id).findLast((e) => e.type === 'tool')!.text);
+      assert.equal(lastTool().status, 'waiting_answer');
+      assert.equal(prompts().length, 1);
+      assert.equal(
+        f.store.events(id).some((e) => e.type === 'assistant' && e.text.includes('[1]')),
+        false,
+      );
+      const answer = { answers: { '1': ['远端'], '2': ['报告', '日志'], '3': ['自定义'] } };
+      if (outcome === 'answer') {
+        assert.throws(
+          () => f.manager.answer(id, request.id, { answers: { '1': ['远端'] } }),
+          /请回答/,
+        );
+        assert.equal(prompts().length, 1);
+        f.manager.answer(id, request.id, answer);
+      } else if (outcome === 'stop') f.manager.stop(id);
+      await f.manager.idle();
+      assert.equal(f.manager.interactions().length, 0);
+      assert.throws(() => f.manager.answer(id, request.id, answer), /已结束/);
+      assert.equal(f.agent.inputs.length, 1);
+      assert.equal(f.store.taskJobs().filter((j) => j.taskId === task.id).length, 1);
+      const trace = prompts();
+      assert.equal(trace.length, outcome === 'answer' ? 2 : 1);
+      if (outcome === 'answer') {
+        assert.equal(trace[1].params.sessionId, trace[0].params.sessionId);
+        const text = trace[1].params.prompt[0].text;
+        assert.doesNotMatch(text, /Recommended|ask-choice-fixture/);
+        assert.deepEqual(
+          JSON.parse(text.split('\n')[1]).map((q: { answers: string[] }) => q.answers),
+          Object.values(answer.answers),
+        );
+        assert.equal(f.store.taskRecord(task.id)?.state, 'completed');
+      }
+      if (outcome === 'timeout') {
+        assert.equal(lastTool().status, 'interrupted');
+        assert.equal(f.store.taskRecord(task.id)?.questionTimedOut, true);
+        const node = f.manager.taskCatalog().find((n) => n.taskId === task.id);
+        assert.equal(node?.presentation?.state, 'paused');
+        assert.match(node?.presentation?.detail ?? '', /提问已超时/);
+        f.manager.tasks.enqueueUser(id, '选择远端', 'manual-answer');
+        await until(() => f.agent.inputs.length === 2, 5000);
+        await f.manager.idle();
+        assert.equal(f.store.taskRecord(task.id)?.questionTimedOut, undefined);
+        assert.equal(f.store.taskRecord(task.id)?.state, 'completed');
+        assert.equal(f.store.events(id).filter((e) => e.type === 'interaction_timeout').length, 1);
+      }
+    } finally {
+      await f.cleanup();
+      await adapter.close();
+    }
+  });
+
+test('AGY does not infer questions from numbered text or completed tool calls', async () => {
+  const f = fixture();
+  const adapter = new AgyAdapter(installFakeAgy(f.dir));
+  try {
+    const session = f.store.create(incoming('').route, 'agy', f.dir);
+    for (const text of ['ask-choice-fixture-text', 'ask-choice-fixture-complete']) {
+      const chunks: string[] = [];
+      await adapter.run({
+        session,
+        text,
+        signal: AbortSignal.timeout(5000),
+        hooks: {
+          nativeId() {},
+          activity() {},
+          text: (t) => chunks.push(t),
+          async ask() {
+            throw Error('unexpected question');
+          },
+        },
+      });
+      assert.match(chunks.join(''), /Recommended/);
+    }
+  } finally {
+    await f.cleanup();
+    await adapter.close();
   }
 });

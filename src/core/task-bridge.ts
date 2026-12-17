@@ -1,6 +1,7 @@
 import { testSelection, type TestSelection } from './isolated-tests.js';
 import { z } from 'zod';
 import { childTaskSchema, taskResultSchema } from './task-model.js';
+import type { TaskQuestions } from './task-questions.js';
 import type { Tasks } from './tasks.js';
 import { topicReportSchema } from './topic-control.js';
 import { capabilityBridge } from './capability-bridge.js';
@@ -16,6 +17,7 @@ export async function taskBridge(
   authorize?: () => void,
   readReport?: (reportId: string) => unknown,
   test?: (input: TestSelection) => Promise<unknown>,
+  questions?: TaskQuestions,
 ) {
   return capabilityBridge(
     'tab-ai-tasks',
@@ -25,6 +27,34 @@ export async function taskBridge(
           authorize?.();
           return fn();
         });
+      if (questions) {
+        const decision = {
+          requestId: z.string().uuid(),
+          reason: z.string().trim().min(1).max(1000),
+        };
+        mcp.registerTool(
+          'task_answer',
+          {
+            description:
+              '仅代答分派给本轮的低风险子任务选择题。answers 以问题 ID 为键、原选项数组为值。reason 必须说明用户决定或项目依据。禁止代为授权或猜测。',
+            inputSchema: {
+              ...decision,
+              answers: z.record(z.string(), z.array(z.string().max(8000))),
+            },
+          },
+          (input) =>
+            call(() => questions.answer(sessionId, input.requestId, input.answers, input.reason)),
+        );
+        mcp.registerTool(
+          'task_escalate',
+          {
+            description:
+              '将无法可靠决定的子任务问题逐级交给上级或用户，说明原因。涉及风险必须在原因中明确指出。',
+            inputSchema: decision,
+          },
+          (input) => call(() => questions.escalate(sessionId, input.requestId, input.reason)),
+        );
+      }
       if (test)
         mcp.registerTool(
           'task_test_isolated',
@@ -90,7 +120,11 @@ export async function taskBridge(
         () =>
           call(() => {
             if (!tasks.forSession(sessionId)) ensure?.();
-            return tasks.listForSession(sessionId);
+            const records = tasks.listForSession(sessionId);
+            const pendingQuestions = questions?.list(sessionId);
+            if (pendingQuestions?.length && records.length)
+              Object.assign(records[0]!, { pendingQuestions });
+            return records;
           }),
       );
       mcp.registerTool(

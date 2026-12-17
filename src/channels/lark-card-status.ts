@@ -18,6 +18,8 @@ export function interactionAppearance(prompt: CardPrompt) {
 }
 
 export function toolRunAppearance(view: ToolRunView) {
+  if (view.status === 'running' && view.tools.some((tool) => tool.status === 'waiting_answer'))
+    return { color: 'blue', label: '待回答' };
   if (view.status === 'running')
     return view.tools.some((tool) => tool.status === 'waiting')
       ? { color: 'orange', label: '待审批' }

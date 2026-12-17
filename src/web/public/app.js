@@ -523,7 +523,10 @@ function renderState() {
       ? '进展未确认，发送后可在队列中选择“中断并执行”。'
       : queuedInputs.has(session.id) && !compose.disabled && $('message-queue').hidden
         ? '补充已排队，当前轮结束后处理。'
-        : compose.hint;
+        : state.delegatedQuestions?.some((q) => q.sessionId === session.id) &&
+            !state.interactions.some((r) => r.sessionId === session.id)
+          ? '等待父任务回答，可在卡片上接管。'
+          : compose.hint;
   $('compose-hint').textContent =
     [hint, target].filter(Boolean).join(' · ') || 'Enter 发送，Shift + Enter 换行';
 }
@@ -687,6 +690,7 @@ function renderEvents(events, { prepend = false } = {}) {
         const names = {
           running: '等待工具结果',
           waiting: '待审批',
+          waiting_answer: '待回答',
           blocked: '未执行',
           completed: '已完成',
           failed: '失败',
@@ -699,7 +703,15 @@ function renderEvents(events, { prepend = false } = {}) {
         group.open = expanded.has(event.id);
         const tools = [...event.tools.values()];
         const heading = node('summary', 'tool-heading', '工具调用 · ' + tools.length + ' 次');
-        for (const state of ['failed', 'waiting', 'running', 'interrupted', 'blocked', 'unknown']) {
+        for (const state of [
+          'failed',
+          'waiting',
+          'waiting_answer',
+          'running',
+          'interrupted',
+          'blocked',
+          'unknown',
+        ]) {
           const count = tools.filter((tool) => tool.status === state).length;
           if (!count) continue;
           const flag = node('span', 'tool-status', count + ' 项' + names[state]);
@@ -791,14 +803,22 @@ function renderEvents(events, { prepend = false } = {}) {
           ) &&
           input.userText.includes('这是一个独立任务 session');
         const author =
-          input.origin === 'child-report' ? '子任务报告' : initial ? '任务目标' : '用户';
+          input.origin === 'task-coordination'
+            ? '任务协调'
+            : input.origin === 'child-report'
+              ? '子任务报告'
+              : initial
+                ? '任务目标'
+                : '用户';
         const explicit = '\n\n用户本次要求：\n';
         const extra = initial && input.userText.indexOf(explicit);
         const summary = initial
           ? task.objective + (extra >= 0 ? input.userText.slice(extra) : '')
           : input.userText;
         const message = transcriptMessage(
-          input.origin === 'child-report' ? 'report' : 'user',
+          input.origin === 'task-coordination' || input.origin === 'child-report'
+            ? 'report'
+            : 'user',
           author,
           event,
           summary,
@@ -848,6 +868,32 @@ function renderEvents(events, { prepend = false } = {}) {
         }
         message.append(details);
         return message;
+      }
+      if (event.type === 'decision') {
+        try {
+          const entry = JSON.parse(event.text);
+          if (entry.source === 'parent') {
+            const message = transcriptMessage('decision', '父任务已代答', event, '');
+            const details = node('details', '');
+            details.dataset.key = 'answer-' + entry.id;
+            details.open = expanded.has(details.dataset.key);
+            details.append(node('summary', '', entry.parentTitle + ' · 查看回答与依据'));
+            for (const q of entry.questions)
+              details.append(
+                node('p', '', q.question + ' ' + entry.answer.answers[q.id].join('、')),
+              );
+            details.append(node('p', '', '依据：' + entry.reason));
+            message.querySelector('.body').append(details);
+            return message;
+          }
+          if (entry.answer?.answers)
+            return transcriptMessage(
+              'decision',
+              '用户回答',
+              event,
+              Object.values(entry.answer.answers).flat().join('、'),
+            );
+        } catch {}
       }
       // Resolve authors from this event's stage. The current agent may have taken over later.
       const agent = stages.find((s) => s.id === event.stageId)?.agent;
@@ -1073,7 +1119,10 @@ async function chooseFutureTurns(card, request, origin) {
 }
 const interactionCards = new WeakMap();
 function renderInteractions() {
-  const pending = consoleUI.pendingInteractions(),
+  const delegated = (state.delegatedQuestions ?? []).filter(
+    (q) => q.sessionId === selected || q.parentSessionId === selected,
+  );
+  const pending = [...consoleUI.pendingInteractions(), ...delegated],
     signature = JSON.stringify(pending);
   if (approvalReaderRequest && !pending.some((request) => request.id === approvalReaderRequest))
     closeApprovalReader();
@@ -1095,6 +1144,25 @@ function renderInteractions() {
       const card = node('div', 'interaction');
       interactionCards.set(card, key);
       card.dataset.requestId = request.id;
+      if (request.parentSessionId) {
+        const details = node('details', '');
+        const child = state.tasks?.find((t) => t.sessionId === request.sessionId);
+        const label =
+          selected === request.parentSessionId
+            ? '正在协调子任务 · ' + (child?.title || request.sessionId.slice(0, 8))
+            : '等待父任务回答 · ' + request.parentTitle;
+        details.append(node('summary', '', label));
+        for (const q of request.questions)
+          details.append(node('p', '', q.question + ' ' + q.options.join(' / ')));
+        const takeover = node('button', '', '接管回答');
+        takeover.type = 'button';
+        takeover.onclick = safe(async () => {
+          await api('/sessions/' + request.sessionId + '/takeover-question', { id: request.id });
+          await refresh();
+        });
+        card.append(details, takeover);
+        return card;
+      }
       if (request.kind === 'approval') {
         card.classList.add('approval-card');
         const heading = node('div', 'approval-heading');

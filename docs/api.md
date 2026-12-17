@@ -133,6 +133,10 @@ API 与 Dashboard 使用同一服务，默认 `http://127.0.0.1:4317`。请求�
 
 ## 审批与提问
 
+`GET /api/state` 将等待上级回答的提问单列在 `delegatedQuestions`，此时 `interactions` 中没有该提问。每项包含请求 `id`、提问方 `sessionId`、当前代答方 `parentSessionId` 和 `parentTitle`、题目 `questions` 及代答截止时间 `deadline`（毫秒时间戳）。
+
+用户接管时，向 `POST /api/sessions/:id/takeover-question` 提交 `{"id":"<请求 UUID>"}`。路径使用提问方的 `sessionId`。接管后刷新 `/api/state`，在 `interactions` 中找到原请求，再通过下方接口回答。接管不会延长原提问的有效期。请求已结束或会话不匹配时，服务拒绝接管。
+
 `POST /api/sessions/:id/answer` 接受 `{id,answer}`。审批答案为 `{allow:boolean,scope?:"once"|"session"|"class",offerId?:string,cancel?:boolean}`，只允许请求实际提供的决定；问题答案为 `{answers:{问题ID:[答案]}}`。MCP 表单可附 action 为 accept/decline/cancel，拒绝或取消时答案为空，按原 schema 还原类型。无效答案不结算原请求。
 
 `GET /api/sessions/:id/approval-policy` 返回 `frameworkMode/frameworkModes`、`nativeSource`（inherit/session）、`nativeModes/nativeOptionsLoaded`、最近的 `nativeState`、覆盖说明及 `mode/defaulted/revision/canRevoke`。执行策略字段包括 `executionPolicy`、`executionPlan`、`executionCapabilities`、`executionPresets` 和 `executionLabel`。普通读取不探测 Agent。加 `?refresh=1` 可核验当前版本支持的策略，不启动用户任务。

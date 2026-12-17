@@ -936,6 +936,7 @@ export class TaskAcceptance {
       !parent.sessionId ||
       parent.state !== 'waiting' ||
       parent.followUpAnswered ||
+      parent.questionTimedOut ||
       parent.deferred ||
       parent.result ||
       parent.executionMode === 'interactive'

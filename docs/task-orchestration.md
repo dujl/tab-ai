@@ -80,12 +80,16 @@ Dashboard 可直接选中父节点后“新增子任务”。这会调用同一�
 | ------------------ | -------------------- | ------------------------ |
 | `task_list`        | 查询任务状态与结果   | 自己和直接子任务         |
 | `task_create`      | 新建子任务           | 当前任务下面             |
+| `task_answer`      | 选择原选项并说明依据 | 分派给当前轮的子任务提问 |
+| `task_escalate`    | 转交上级或用户       | 分派给当前轮的子任务提问 |
 | `task_progress`    | 保存阶段进展，不结项 | 自己的任务               |
 | `task_report`      | 提交成果包           | 自己的任务               |
 | `task_review`      | 指定版本验收/返工    | 直接子任务               |
 | `task_report_read` | 读取版本化交付报告   | 本任务、下级或已声明依赖 |
 | `task_experience`  | 检索有来源的经验     | 同一授权聊天与用户范围   |
 | `task_cancel`      | 取消不再需要的工作   | 直接子任务及其后代       |
+
+当 Agent 创建并启动的子任务提出可代答的选择题时，直接父任务可在 `task_list` 返回的首条记录中查看 `pendingQuestions`。有明确依据时，调用 `task_answer` 提交 `requestId`、`answers`（按问题 ID 提供原选项数组）和 `reason`。依据不足时，调用 `task_escalate` 提交 `requestId` 和 `reason`。逐级转交共用同一截止时间，用户可在[工作台](dashboard.md#任务工作台)接管。审批、授权表单和用户直接发起的轮次由用户处理。
 
 结果结构：
 

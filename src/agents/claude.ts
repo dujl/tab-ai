@@ -385,7 +385,7 @@ export class ClaudeAdapter implements AgentAdapter {
             options.mcpServer?.source === 'sdk' &&
             options.mcpServer.name === TASK_MCP_SERVER &&
             !options.decisionReason &&
-            /^mcp__tab_ai_tasks__(?:task_(list|create|report|review|cancel|progress|report_read|experience)|topic_report)$/.test(
+            /^mcp__tab_ai_tasks__(?:task_(list|create|report|review|cancel|answer|escalate|progress|report_read|experience)|topic_report)$/.test(
               tool,
             )
           )

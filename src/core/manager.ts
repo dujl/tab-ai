@@ -66,6 +66,7 @@ import QRCode from 'qrcode';
 import { Tasks, type TaskTurnOutcome } from './tasks.js';
 import { TaskRecovery } from './task-recovery.js';
 import { TaskContinuity } from './continuity.js';
+import { TaskQuestions } from './task-questions.js';
 import { taskBridge } from './task-bridge.js';
 import { Topics } from './topics.js';
 import {
@@ -272,6 +273,7 @@ export class Manager {
   private nativeApprovalModes = new Map<string, string[]>();
   readonly approvals: ApprovalService;
   readonly tasks: Tasks;
+  readonly questions: TaskQuestions;
   readonly reports: SessionReports;
   readonly relay: AgentRelay;
   readonly channelStates = new Map<string, ChannelState>();
@@ -342,7 +344,9 @@ export class Manager {
             .filter((n) => n.taskId)
             .map((n) => [n.taskId!, n.presentation!]),
         ),
-      waitingForUser: (id) => this.interactions().some((r) => r.sessionId === id),
+      waitingForUser: (id) =>
+        [...this.pending.values()].some(({ request }) => request.sessionId === id),
+      questionPrompt: (sid, batch) => this.questions.prompt(sid, batch),
       resolveWorkspace: (value) => sessionWorkspace(value, this.config.workspaces),
       provision: (task, message, settings) => this.provisionTask(task, message, settings),
       completed: (id) => this.releaseCompleted(id),
@@ -377,6 +381,36 @@ export class Manager {
               session.id,
               'tasks',
             ),
+    });
+    this.questions = new TaskQuestions(store, this.tasks, {
+      active: (sid) => this.active.get(sid)?.controller.signal,
+      capacity: () => !this.closing && this.active.size < this.config.maxConcurrentRuns,
+      steer: (s, text, signal) => this.agents[s.agent].steer?.(s, text, signal),
+      settle: (request, answers, parent, reason) => {
+        const pending = this.pending.get(request.id);
+        if (
+          !pending ||
+          pending.request !== request ||
+          request.kind !== 'question' ||
+          Date.now() >= request.expiresAt!
+        )
+          throw Error('提问已结束');
+        this.store.event(
+          request.sessionId,
+          'decision',
+          JSON.stringify({
+            id: request.id,
+            answer: { answers },
+            source: 'parent',
+            parentTaskId: parent.id,
+            parentSessionId: parent.sessionId,
+            parentTitle: parent.title,
+            questions: request.questions,
+            reason,
+          }),
+        );
+        pending.settle({ answers });
+      },
     });
     this.reports = new SessionReports(
       store,
@@ -745,7 +779,9 @@ export class Manager {
     const jobs = (['running', 'pending', 'held'] as const).flatMap((state) =>
       this.store.taskJobs(state),
     );
+    const delegated = new Set(this.questions.views().map((q) => q.sessionId));
     projectTaskStatus(entries, sessions, tasks, jobs, this.interactions(), Date.now(), {
+      waitingForParent: (id) => delegated.has(id),
       warning: (id) => this.active.get(id)?.deadline?.alert,
       autoReview: this.config.taskAcceptance?.enabled !== false,
       canRetry: (parent, child) => this.tasks.acceptance.canRequestRetry(parent, child),
@@ -1919,25 +1955,27 @@ export class Manager {
     return this.approvalPolicyInfo(id);
   }
   interactions(): Interaction[] {
-    return [...this.pending.values()].map(({ request }) => {
-      const view: Interaction = { ...request, approvalEvidence: undefined };
-      if (
-        view.futureTurnChoice &&
-        (this.store.get(view.sessionId)?.pendingExecutionPolicy ||
-          view.futureTurnChoice.epoch !== this.store.approvals.control(view.sessionId).epoch)
-      )
-        delete view.futureTurnChoice;
-      if (
-        view.approvalOffer &&
-        view.approvalOffer.epoch !== this.store.approvals.control(view.sessionId).epoch
-      ) {
-        delete view.approvalOffer;
-        view.approvalOptions = view.approvalOptions?.filter(
-          (o) => o.id !== 'session' && o.id !== 'class',
-        );
-      }
-      return view;
-    });
+    return [...this.pending.values()]
+      .filter(({ request }) => !this.questions.has(request.id))
+      .map(({ request }) => {
+        const view: Interaction = { ...request, approvalEvidence: undefined };
+        if (
+          view.futureTurnChoice &&
+          (this.store.get(view.sessionId)?.pendingExecutionPolicy ||
+            view.futureTurnChoice.epoch !== this.store.approvals.control(view.sessionId).epoch)
+        )
+          delete view.futureTurnChoice;
+        if (
+          view.approvalOffer &&
+          view.approvalOffer.epoch !== this.store.approvals.control(view.sessionId).epoch
+        ) {
+          delete view.approvalOffer;
+          view.approvalOptions = view.approvalOptions?.filter(
+            (o) => o.id !== 'session' && o.id !== 'class',
+          );
+        }
+        return view;
+      });
   }
   private trackInteraction(job: Promise<void>): void {
     const settled = job
@@ -2884,6 +2922,7 @@ export class Manager {
             last.status = 'idle';
             this.save(last);
           }
+          this.questions.ended(session.id);
           this.active.delete(session.id);
           void this.resumeInbox();
           this.controls.refresh(session.id);
@@ -3197,6 +3236,7 @@ export class Manager {
                 return handler(input);
               }
             : undefined,
+          this.questions,
         );
         this.taskBridges.set(session.id, shared);
         void shared.catch(() => this.taskBridges.delete(session.id));
@@ -4246,6 +4286,7 @@ export class Manager {
         clearTimeout(timer);
         signal.removeEventListener('abort', abort);
         this.pending.delete(interaction.id);
+        this.questions.clear(interaction.id);
         this.store.event(
           session.id,
           'interaction_closed',
@@ -4318,17 +4359,20 @@ export class Manager {
         settle: (answer) => finish(answer),
         cancel: () => finish(undefined, new Error('交互已取消')),
       });
-      this.continuity.notice(
-        session.id,
-        interaction.kind === 'approval' ? '需要你审批。' : '有一个问题等待回答。',
-        interaction.id,
-      );
+      const delegated = this.questions.offer(interaction, signal);
       signal.addEventListener('abort', abort, { once: true });
       const channel = this.channels.get(interactionMessage.route.account);
       let openingPolicy = false;
       this.trackInteraction(
         (async () => {
           try {
+            if (delegated) await delegated;
+            if (finished) return;
+            this.continuity.notice(
+              session.id,
+              interaction.kind === 'approval' ? '需要你审批。' : '有一个问题等待回答。',
+              interaction.id,
+            );
             await beforeDelivery;
             if (finished) return;
             if ((await this.batchApprovals(interactionMessage, interaction)) || finished) return;
@@ -4484,7 +4528,10 @@ export class Manager {
           JSON.stringify({ id, answer, source: 'human', risk: pending.request.approvalRisk }),
         );
       });
-    } else this.store.event(sessionId, 'decision', JSON.stringify({ id, answer }));
+    } else {
+      this.store.event(sessionId, 'decision', JSON.stringify({ id, answer }));
+      this.questions.remember(pending.request, answer);
+    }
     pending.settle(answer);
   }
 

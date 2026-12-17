@@ -51,6 +51,7 @@ export function projectTaskStatus(
     canRetry?: (parent: TaskRecord, child: TaskRecord) => boolean;
     retrying?: (failureId: string) => boolean;
     autoReview?: boolean;
+    waitingForParent?: (sid: string) => boolean;
     warning?: (id: string) => TurnWarning | undefined;
   } = {},
 ) {
@@ -136,6 +137,9 @@ export function projectTaskStatus(
         );
       }
       if (s?.status === 'detached') return view('paused', '终端接管中，交回会话后可继续');
+      if (s && options.waitingForParent?.(s.id)) return view('active', '等待父任务回答');
+      if (work.some((j) => j.questionBatch && j.state === 'running'))
+        return view('active', '正在协调子任务');
       if (s?.status === 'waiting')
         return view(
           work.some((j) => j.state === 'running') ? 'active' : 'paused',
@@ -257,6 +261,8 @@ export function projectTaskStatus(
           return view('active', '等待父任务自动验收');
         return view('paused', '等待父任务验收');
       }
+      if (t?.questionTimedOut && !queued.some((j) => j.key?.startsWith(t.id + ':user:')))
+        return view('paused', '提问已超时，请发送回答后继续');
       if (queued.length && t) {
         const seen = new Set<string>();
         for (
