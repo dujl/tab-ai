@@ -6,13 +6,15 @@ import { sanitizeToolActivity, toolSummary } from './tool-privacy.js';
 export const toolStatus: Record<ToolActivity['status'], string> = {
   running: '执行中',
   waiting: '待审批',
+  waiting_answer: '待回答',
   blocked: '未执行',
   completed: '已完成',
   failed: '失败',
   interrupted: '已中断',
   unknown: '结果未上报',
 };
-const pending = (tool: ToolActivity) => tool.status === 'running' || tool.status === 'waiting';
+export const isPendingTool = (tool: ToolActivity) =>
+  ['running', 'waiting', 'waiting_answer'].includes(tool.status);
 export const toolTiming = (tool: ToolActivity) =>
   [
     ...(tool.durationMs === undefined
@@ -61,7 +63,7 @@ export class ToolProgress {
   record(event: ToolActivity): void {
     if (this.finished || !event.id || !event.name) return;
     const prior = this.entries.get(event.id);
-    if (prior && !pending(prior) && pending(event)) return;
+    if (prior && !isPendingTool(prior) && isPendingTool(event)) return;
     const next = sanitizeToolActivity({
       ...prior,
       ...event,
@@ -131,7 +133,7 @@ export class ToolProgress {
   async finish(status: ToolRunView['status']): Promise<void> {
     if (this.finished) return;
     for (const tool of this.entries.values())
-      if (pending(tool))
+      if (isPendingTool(tool))
         this.record({ ...tool, status: status === 'completed' ? 'unknown' : 'interrupted' });
     this.finished = true;
     this.view.status = status;

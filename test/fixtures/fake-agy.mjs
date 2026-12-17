@@ -398,6 +398,44 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       .map((b) => b.text)
       .join('\n');
 
+    if (
+      text.startsWith('ask-choice-fixture') ||
+      (text.startsWith('任务：') && text.includes('目标：ask-choice-fixture'))
+    ) {
+      const update = (update, sessionId = activeSessionId) =>
+        send({ method: 'session/update', params: { sessionId, update } });
+      const questions = [
+        { question: '保存位置？', options: ['(Recommended) 本地', '远端'], is_multi_select: false },
+        { question: '保留哪些？', options: ['报告', '日志'], is_multi_select: true },
+        { question: '记录名称？', options: ['默认名称'] },
+      ];
+      const tool = {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'question-1',
+        title: 'Run ask_question',
+        status: 'in_progress',
+        rawInput: { questions },
+      };
+      update({ ...tool, toolCallId: 'foreign' }, 'another-session');
+      if (text !== 'ask-choice-fixture-text') {
+        update(tool);
+        update({
+          sessionUpdate: 'tool_call_update',
+          toolCallId: tool.toolCallId,
+          status: text === 'ask-choice-fixture-complete' ? 'completed' : 'in_progress',
+        });
+      }
+      update({
+        sessionUpdate: 'agent_message_chunk',
+        content: {
+          type: 'text',
+          text: '\n保存位置？\n- [1] (Recommended) 本地\n- [2] 远端\n\n保留哪些？\n- [1] 报告\n- [2] 日志\n\n记录名称？\n- [1] 默认名称\n',
+        },
+      });
+      send({ id: promptId, result: { stopReason: 'end_turn' } });
+      return;
+    }
+
     if (text === 'slow-cancel') {
       pendingPromptId = promptId;
       send({

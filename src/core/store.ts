@@ -383,7 +383,7 @@ export class Store {
     taskId: string,
     key: string,
     text: string,
-    metadata?: Pick<TaskJob, 'parentReport' | 'origin'>,
+    metadata?: Pick<TaskJob, 'parentReport' | 'origin' | 'questionBatch'>,
   ): TaskJob {
     const existing = this.db.prepare('SELECT data FROM task_jobs WHERE job_key=?').get(key);
     if (existing) return JSON.parse(String(existing.data)) as TaskJob;
@@ -407,6 +407,12 @@ export class Store {
       .run(job.state, JSON.stringify(job), job.id);
   }
   private recoverTaskJobs(): void {
+    // Native question callbacks cannot survive a restart.
+    for (const job of [...this.taskJobs('pending'), ...this.taskJobs('held')]) {
+      if (!job.questionBatch) continue;
+      job.state = 'cancelled';
+      this.saveTaskJob(job);
+    }
     for (const job of this.taskJobs('running')) {
       job.state = 'interrupted';
       job.outcome = 'interrupted';
