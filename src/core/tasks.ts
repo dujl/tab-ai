@@ -28,6 +28,9 @@ import {
 } from './task-model.js';
 export type TaskTurnOutcome = 'completed' | 'failed' | 'timed-out';
 
+const MAX_DIRECT_CHILDREN = 100;
+const MAX_TASK_TREE_SIZE = 256;
+
 interface TaskProvisionOptions {
   settings?: AgentSettings;
   origin?: TaskJob['origin'];
@@ -409,8 +412,15 @@ export class Tasks {
     return this.tree(task).filter((t) => t.parentId === task.id);
   }
   private descendants(task: TaskRecord): TaskRecord[] {
+    const byParent = new Map<string, TaskRecord[]>();
+    for (const item of this.tree(task)) {
+      if (!item.parentId) continue;
+      const siblings = byParent.get(item.parentId);
+      if (siblings) siblings.push(item);
+      else byParent.set(item.parentId, [item]);
+    }
     const result = [task];
-    for (let i = 0; i < result.length; i++) result.push(...this.children(result[i]!));
+    for (const item of result) result.push(...(byParent.get(item.id) ?? []));
     return result;
   }
   isAncestor(parentSession: string, childSession: string): boolean {
@@ -664,6 +674,13 @@ export class Tasks {
       return this.provision(task, message, { settings: input.settings, origin: 'user' });
     });
   }
+  private checkChildCapacity(parent: TaskRecord): void {
+    const { total, direct } = this.store.taskCounts(parent);
+    if (direct >= MAX_DIRECT_CHILDREN)
+      throw new Error(`直接子任务已达上限，每个任务最多创建 ${MAX_DIRECT_CHILDREN} 个直接子任务`);
+    if (total >= MAX_TASK_TREE_SIZE)
+      throw new Error(`任务树已达上限，每棵树最多包含 ${MAX_TASK_TREE_SIZE} 个任务（含根任务）`);
+  }
   async createChild(
     sessionId: string,
     raw: unknown,
@@ -684,9 +701,7 @@ export class Tasks {
     return this.dedupe(key, async () => {
       const currentParent = this.require(parent.id);
       this.ensureAccess(currentParent);
-      const tree = this.tree(currentParent);
-      if (tree.length >= 32 || this.children(currentParent).length >= 12)
-        throw new Error('任务树达到上限：最多 32 个任务、每个任务最多 12 个直接子任务');
+      this.checkChildCapacity(currentParent);
       let depth = 0,
         ancestor: TaskRecord | undefined = currentParent;
       while (ancestor?.parentId) {
@@ -731,6 +746,8 @@ export class Tasks {
       if (!input.start) task.deferred = true;
       if (input.instructions !== undefined) task.instructions = input.instructions;
       this.store.atomic(() => {
+        // Another creation may have taken the last slot while the agent was preparing.
+        this.checkChildCapacity(currentParent);
         this.store.saveTask(task);
         this.invalidateLineage(this.require(parent.id));
       });
