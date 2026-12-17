@@ -25,6 +25,7 @@ const publicFiles = new Map([
   ['/', 'index.html'],
   ['/work', 'index.html'],
   ['/workbench.js', 'workbench.js'],
+  ['/action-dialog.js', 'action-dialog.js'],
   ['/markdown.js', 'markdown.js'],
   ['/markdown.css', 'markdown.css'],
   ['/vendor/marked-15.0.12.js', 'vendor/marked-15.0.12.js'],

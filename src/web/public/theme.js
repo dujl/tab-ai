@@ -48,6 +48,8 @@
     const label = document.createElement('label');
     label.className = 'theme-control';
     label.append(picker);
-    document.querySelector('.appbar').append(label);
+    const switcher = document.getElementById('switch-client');
+    if (switcher) switcher.before(label);
+    else document.querySelector('.appbar').append(label);
   });
 })();
