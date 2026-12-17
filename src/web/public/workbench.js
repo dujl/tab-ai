@@ -203,29 +203,13 @@ function setupWorkLayout(lookup) {
   };
 }
 
-function setupManagementLink(link) {
-  link.textContent = '管理页 ↗';
-  link.target = '_blank';
-  link.rel = 'noopener noreferrer';
-  // An ordinary noopener tab starts with empty sessionStorage. Bootstrap a
-  // same-origin blank tab, sever its opener before navigation, and keep the
-  // dashboard credential out of URLs, localStorage and cross-tab messages.
-  link.addEventListener('click', (e) => {
-    if (e.defaultPrevented || link.origin !== location.origin || link.pathname !== '/') return;
-    const tab = window.open('about:blank', '_blank');
-    if (!tab) return;
-    tab.opener = null;
-    tab.location.replace(link.href);
-    e.preventDefault();
-  });
-}
-
 export function createWorkbench({
   api,
   refresh,
   selectSession,
   openTaskForm,
   taskCreationKey,
+  showError,
   sessionDisplayTitle,
   platforms,
   current,
@@ -237,7 +221,9 @@ export function createWorkbench({
   choose,
 }) {
   document.body.classList.add('workbench');
-  document.title = '工作台 · tab-ai';
+  document.title = 'Workbench · tab-ai';
+  $('client-name').textContent = 'Workbench';
+  $('overview-label').textContent = 'Activity';
   const empty = $('empty');
   const badge = el('img', 'work-badge');
   badge.src = '/tab-ai.png';
@@ -253,12 +239,11 @@ export function createWorkbench({
   empty.append(welcome);
   const brand = document.querySelector('.brand');
   brand.href = '/work';
-  setupManagementLink($('switch-client'));
-  const bar = document.querySelector('.appbar');
-  const lookup = el('label', 'work-lookup');
-  search.placeholder = '用一句话搜任务目标或历史对话';
-  lookup.append(search, el('kbd', '', '⌘ K'));
-  bar.insertBefore(lookup, $('switch-client'));
+  const lookup = document.querySelector('.work-lookup');
+  search.placeholder = '搜索任务或对话';
+  const shortcut = lookup.querySelector('kbd');
+  if (!/Mac|iPhone|iPad/.test(navigator.platform)) shortcut.textContent = 'Ctrl K';
+  shortcut.before(search);
   const chatContinuity = createContinuity({
     api,
     refresh,
@@ -268,7 +253,6 @@ export function createWorkbench({
     el,
     button,
   });
-  bar.insertBefore(chatContinuity.launch, $('switch-client'));
   const unfold = setupWorkLayout(lookup);
   const filter = el('details', 'work-filter');
   filters.before(filter);
@@ -441,10 +425,13 @@ export function createWorkbench({
     if (!show) navigation.locate.hidden = true;
     else navigation.locate.hidden = navigation.inTree();
     document.body.dataset.view = view;
-    $('navigation').querySelector('[data-view="overview"]').textContent =
-      '动态' + (inbox.attention.length ? ' · ' + inbox.attention.length : '');
+    const count = inbox.attention.length;
+    const badge = $('activity-count');
+    badge.hidden = !count;
+    badge.textContent = count > 99 ? '99+' : count ? String(count) : '';
+    badge.parentElement.title = count ? '任务动态 · ' + count + ' 个任务待我处理' : '任务动态';
     if (view === 'overview') {
-      title.textContent = '任务动态';
+      title.textContent = 'Activity';
       $('subtitle').textContent = '按最近推进时间查看任务，处理待审批和待回答的请求。';
       const recent = $('recent-tasks');
       recent.previousElementSibling.querySelector('h2').textContent = '最近推进';
@@ -648,6 +635,7 @@ export function createWorkbench({
     platforms,
     sessionDisplayTitle,
     taskCreationKey,
+    showError,
     sourceLabel,
     revealSelected: navigation.revealSelected,
   });
@@ -913,6 +901,7 @@ function setupCreation({
   platforms,
   sessionDisplayTitle,
   taskCreationKey,
+  showError,
   sourceLabel,
   revealSelected,
 }) {
@@ -1120,7 +1109,7 @@ function setupCreation({
     try {
       key = taskCreationKey();
     } catch (e) {
-      alert(e.message);
+      showError(e);
       return;
     }
     form.reset();

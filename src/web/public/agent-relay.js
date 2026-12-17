@@ -1,3 +1,5 @@
+import { confirmAction } from './action-dialog.js';
+
 const labels = {
   report_pending: '正在生成任务报告',
   awaiting_confirmation: '等待确认',
@@ -183,6 +185,12 @@ export function showAgentRelay(api, sessionId, agents, onChange = () => {}) {
       for (const stage of data.stages) {
         const section = element('section'),
           t = stage.transition;
+        const confirmedPost = async (title, detail, action) => {
+          if (!(await confirmAction(title, detail))) return;
+          if (!dialog.open || !section.isConnected)
+            throw Error('接力状态已变化，请重新核对后操作。');
+          await post({ action, stageId: stage.id });
+        };
         section.className = 'relay-stage';
         section.append(
           element(
@@ -265,12 +273,13 @@ export function showAgentRelay(api, sessionId, agents, onChange = () => {}) {
             control('已核对原生历史：Agent 已收到资料', () =>
               post({ action: 'acknowledge-input', stageId: stage.id }),
             ),
-            control('确认允许下一轮重新提交资料', async () => {
-              if (
-                window.confirm('重新提交可能重复发送交接资料。确认已核对原生历史，允许下一轮重试？')
-              )
-                await post({ action: 'retry-input', stageId: stage.id });
-            }),
+            control('确认允许下一轮重新提交资料', () =>
+              confirmedPost(
+                '允许下一轮重试',
+                '重新提交可能重复发送交接资料。确认已核对原生历史，允许下一轮重试？',
+                'retry-input',
+              ),
+            ),
           );
         }
         if (t?.queue?.length) {
@@ -288,18 +297,16 @@ export function showAgentRelay(api, sessionId, agents, onChange = () => {}) {
               control('将未执行消息交给当前 Agent', () =>
                 post({ action: 'resume-queue', stageId: stage.id }),
               ),
-              control('核对后重试未知消息', async () => {
-                if (
-                  window.confirm(
-                    '消息可能已执行过，重试可能重复操作。确认已核对记录，并交给当前 Agent？',
-                  )
-                )
-                  await post({ action: 'retry-queue', stageId: stage.id });
-              }),
-              control('清理此队列', async () => {
-                if (window.confirm('确认清理队列，不再执行这些消息？'))
-                  await post({ action: 'dismiss-queue', stageId: stage.id });
-              }),
+              control('核对后重试未知消息', () =>
+                confirmedPost(
+                  '重试未知消息',
+                  '消息可能已执行过，重试可能重复操作。确认已核对记录，并交给当前 Agent？',
+                  'retry-queue',
+                ),
+              ),
+              control('清理此队列', () =>
+                confirmedPost('清理队列', '确认清理队列，不再执行这些消息？', 'dismiss-queue'),
+              ),
             );
           section.append(q);
         }

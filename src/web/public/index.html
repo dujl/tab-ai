@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>tab-ai · Agent 工作台</title>
+    <title>Console · tab-ai</title>
     <link rel="icon" type="image/png" href="/tab-ai.png" />
     <link rel="apple-touch-icon" href="/tab-ai.png" />
     <script src="/theme.js"></script>
@@ -13,12 +13,86 @@
   </head>
   <body>
     <div class="appbar">
-      <a class="brand" href="/"
-        ><img class="mark" src="/tab-ai.png" width="32" height="32" alt="" />tab-ai</a
-      >
-      <nav id="navigation" aria-label="主导航"></nav>
-      <a class="setup-link" id="switch-client" href="/work">任务工作台 ↗</a
-      ><a class="setup-link" href="/setup">接入机器人 ↗</a>
+      <a class="brand" href="/">
+        <img class="mark" src="/tab-ai.png" width="30" height="30" alt="" />tab-ai
+        <span aria-hidden="true">/</span><span id="client-name">Console</span>
+      </a>
+      <nav id="navigation" aria-label="主导航" lang="en">
+        <button type="button" data-view="tasks" title="任务">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="3" y="3" width="18" height="18" rx="4" />
+            <path d="m7.5 12 3 3 6-6" />
+          </svg>
+          Tasks
+        </button>
+        <button type="button" data-view="overview" title="工作总览">
+          <svg class="console-only" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z" />
+          </svg>
+          <svg class="work-only" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M2 12h5l3-8 4 16 3-8h5" />
+          </svg>
+          <span id="overview-label">Overview</span><span id="activity-count" hidden></span>
+        </button>
+        <button type="button" data-view="agents" title="执行者">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="2" y="4" width="20" height="16" rx="3" />
+            <path d="m6 9 3 3-3 3m6 0h5" />
+          </svg>
+          Agents
+        </button>
+        <button type="button" data-view="bots" title="机器人">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M20 14a4 4 0 0 1-4 4H9l-5 3V8a4 4 0 0 1 4-4h8a4 4 0 0 1 4 4zM9 10v2m6-2v2" />
+          </svg>
+          Bots
+        </button>
+      </nav>
+      <div class="app-tools">
+        <label class="work-lookup work-only" title="搜索任务或对话">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="10" cy="10" r="7" />
+            <path d="m15 15 6 6" />
+          </svg>
+          <kbd>⌘ K</kbd>
+        </label>
+        <button
+          id="continuity-launch"
+          class="work-only"
+          type="button"
+          title="聊天接续与授权"
+          aria-label="聊天接续"
+          aria-haspopup="dialog"
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path
+              d="M10 14a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-2 2m3 4a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l2-2"
+            />
+          </svg>
+          <span id="continuity-count" hidden></span>
+        </button>
+        <a
+          class="setup-link console-only"
+          id="add-bot"
+          href="/setup"
+          aria-label="Add Bot"
+          title="接入机器人"
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg
+          ><span>Add Bot</span>
+        </a>
+        <a
+          class="setup-link"
+          id="switch-client"
+          href="/work"
+          target="_blank"
+          rel="noopener noreferrer"
+          title="新标签页打开工作台"
+        >
+          <span>Workbench</span
+          ><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M6 6h12v12" /></svg>
+        </a>
+      </div>
     </div>
     <div class="shell">
       <aside id="work-sidebar">
@@ -513,6 +587,16 @@
           <button id="work-save" type="submit" value="defer">仅创建</button>
           <button id="work-next" type="submit" value="next">发送并新建</button>
           <button id="work-start" class="primary" type="submit" value="start">创建并发送 ↗</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="action-dialog" aria-labelledby="action-heading" aria-describedby="action-detail">
+      <form method="dialog">
+        <h2 id="action-heading"></h2>
+        <p id="action-detail"></p>
+        <div class="dialog-actions">
+          <button value="cancel" autofocus>取消</button>
+          <button value="confirm" class="primary"></button>
         </div>
       </form>
     </dialog>
