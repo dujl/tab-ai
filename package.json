@@ -1,6 +1,6 @@
 {
   "name": "tab-ai",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Every task evolves. Any agent runs it (Codex, OpenCode, Claude Code…); any bot drives it (Feishu, WeCom, DingTalk, WeChat…).",
   "license": "Apache-2.0",
   "author": "tab-ai <dujlmail@gmail.com>",

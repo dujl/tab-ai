@@ -2,7 +2,7 @@
 
 完整的源码/安装包选择、首次任务和独立实例步骤见 [安装指南](installation.md)。本页侧重配置字段与生效范围。
 
-配置中的 Agent 必须由实际启动的 tab-ai 构建支持。公共 npm 的 0.3.0 与包含 TRAE CLI 的当前源码可能显示相同版本号，但支持的 Agent 不同；先按 [安装来源](installation.md#选择安装方式) 确认构建，再设置 `defaultAgent`。
+配置中的 Agent 必须由实际启动的 tab-ai 构建支持。TRAE CLI、Antigravity CLI 和 Pi 对接包含在准备发布的 0.4.0 中，公共 npm 的旧版 0.3.0 不支持；先按 [安装来源](installation.md#选择安装方式) 确认构建，再设置 `defaultAgent`。
 
 ## 1. 安装和启动
 

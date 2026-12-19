@@ -45,7 +45,7 @@ test('WeChat API preserves uint64 IDs and authenticates only bot POSTs; errors r
   assert.equal(result.message_id, '18446744073709551615');
   assert.equal(result.item.svr_id, '18446744073709551614');
   assert.equal(requests[0].init.headers.Authorization, 'Bearer private');
-  assert.equal(JSON.parse(requests[0].init.body).base_info.bot_agent, 'tab-ai/0.3.0');
+  assert.equal(JSON.parse(requests[0].init.body).base_info.bot_agent, 'tab-ai/0.4.0');
   await new WechatApi(config.baseUrl, undefined, request).call(
     'get_qrcode_status?qrcode=abc',
     undefined,

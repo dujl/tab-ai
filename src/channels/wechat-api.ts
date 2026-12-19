@@ -75,7 +75,7 @@ export class WechatApi {
               body: JSON.stringify({
                 ...data,
                 ...(this.token
-                  ? { base_info: { channel_version: '0.3.0', bot_agent: 'tab-ai/0.3.0' } }
+                  ? { base_info: { channel_version: '0.4.0', bot_agent: 'tab-ai/0.4.0' } }
                   : {}),
               }),
             }
