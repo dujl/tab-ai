@@ -52,7 +52,7 @@ export async function capabilityBridge(
         res.once('finish', () => {
           if (res.statusCode === 200) probe.seen = true;
         });
-      const mcp = new McpServer({ name, version: '0.3.0' });
+      const mcp = new McpServer({ name, version: '0.4.0' });
       servers.add(mcp);
       const call = async (fn: () => unknown | Promise<unknown>) => {
         try {

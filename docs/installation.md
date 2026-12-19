@@ -17,7 +17,7 @@ npm --version
 
 ## 选择安装方式
 
-本指南描述当前源码。公共 npm 发布包、源码 checkout 和本地 tarball 是不同的安装来源，能力应按所用构建确认。公共 npm 的 `tab-ai@0.3.0` 尚未包含 TRAE CLI 对接；需要 TRAE CLI 时，使用包含该对接的源码或由它生成的安装包。源码与发布包可能具有相同版本号，`tab-ai --version` 不能单独证明代码相同。
+本指南描述准备发布的 `0.4.0` 源码，包含 TRAE CLI、Antigravity CLI 和 Pi 对接。公共 npm 的旧版 `tab-ai@0.3.0` 不包含这些对接；`0.4.0` 发布前使用当前源码或对应 tarball，发布后可安装 `tab-ai@0.4.0`。公共包、源码 checkout 和本地 tarball 的能力应按实际安装来源确认。
 
 ### 使用公共 npm 发布包
 
@@ -57,10 +57,10 @@ npm run verify
 npm pack --pack-destination /path/to/output
 ```
 
-当前版本会生成 `tab-ai-0.3.0.tgz`，版本号以 package.json 为准。收到安装包的使用者执行：
+当前版本会生成 `tab-ai-0.4.0.tgz`，版本号以 package.json 为准。收到安装包的使用者执行：
 
 ```sh
-npm install --global /path/to/tab-ai-0.3.0.tgz
+npm install --global /path/to/tab-ai-0.4.0.tgz
 tab-ai --version
 tab-ai --help
 ```
@@ -68,14 +68,14 @@ tab-ai --help
 不具备全局 npm 目录写权限时，使用个人安装前缀：
 
 ```sh
-npm install --global --prefix "$HOME/.local" /path/to/tab-ai-0.3.0.tgz
+npm install --global --prefix "$HOME/.local" /path/to/tab-ai-0.4.0.tgz
 export PATH="$HOME/.local/bin:$PATH"
 tab-ai --help
 ```
 
 PATH 设置只影响当前终端；长期使用可写入自己的 shell 配置。无需为使用 tab-ai 而用 sudo 运行 Agent。首次安装还会下载平台相关的 Agent SDK 二进制，耗时取决于网络；tarball 不是包含全部依赖的离线包。包内提供构建后的 CLI、网页、配置模板和 docs；全局安装文档位于 `$(npm root -g)/tab-ai/docs`，自定义前缀时用 `npm root -g --prefix "$HOME/.local"` 查询。
 
-本地 tarball 的内容取决于打包时的源码和构建结果；相同的 `tab-ai-0.3.0.tgz` 文件名不保证包含相同功能。安装包由提供者明确说明来源和能力，所用 Agent 应出现在 `tab-ai doctor` 检查列表中。
+本地 tarball 的内容取决于打包时的源码和构建结果；相同的 `tab-ai-0.4.0.tgz` 文件名不保证包含相同功能。安装包由提供者明确说明来源和能力，所用 Agent 应出现在 `tab-ai doctor` 检查列表中。
 
 ## 先运行只有网页的实例
 

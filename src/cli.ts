@@ -22,7 +22,7 @@ import { confirm } from '@inquirer/prompts';
 const program = new Command()
   .name('tab-ai')
   .description(SLOGAN)
-  .version('0.3.0')
+  .version('0.4.0')
   .option('-c, --config <path>', '配置文件', defaultConfigFile());
 const config = () => loadConfig(resolve(program.opts<{ config: string }>().config));
 function ensureConfig(): string {

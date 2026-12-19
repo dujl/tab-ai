@@ -6,7 +6,7 @@ Session；可以从网页或当前 IM 入口继续同一任务。
 
 ## 选择包含对接的构建
 
-公共 npm 的 `tab-ai@0.3.0` 尚未包含 TRAE CLI Agent；需要使用包含此对接的源码分支或它生成的本地 tarball。当前源码的版本号同样可能为 0.3.0，确认功能时应同时检查安装来源、实际启动入口和 `doctor` 中是否有 `traecli` 项。安装方法见 [安装指南](installation.md#选择安装方式)。
+TRAE CLI 对接包含在准备发布的 `0.4.0` 中；公共 npm 的旧版 `tab-ai@0.3.0` 不包含此 Agent。`0.4.0` 发布前使用当前源码或对应 tarball，发布后可安装 `tab-ai@0.4.0`。同时检查安装来源、实际启动入口和 `doctor` 中是否有 `traecli` 项。安装方法见 [安装指南](installation.md#选择安装方式)。
 
 修改 checkout 中的代码不会更新另一个目录里的全局 npm 包。以下步骤直接使用 `node dist/cli.js`，明确启动本源码的构建；需要使用 `tab-ai` 命令时，可安装对应 tarball，或在源码目录执行 `npm link --ignore-scripts`。
 

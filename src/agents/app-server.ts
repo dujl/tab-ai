@@ -238,7 +238,7 @@ export class AppServerAdapter implements AgentAdapter {
     signal.addEventListener('abort', abort, { once: true });
     try {
       await rpc.request('initialize', {
-        clientInfo: { name: 'tab-ai-settings', version: '0.3.0' },
+        clientInfo: { name: 'tab-ai-settings', version: '0.4.0' },
       });
       rpc.write({ method: 'initialized' });
       return await appServerModels(rpc, this.provider, signal);
@@ -261,7 +261,7 @@ export class AppServerAdapter implements AgentAdapter {
     signal.addEventListener('abort', abort, { once: true });
     try {
       await rpc.request('initialize', {
-        clientInfo: { name: 'tab-ai-diagnose', version: '0.3.0' },
+        clientInfo: { name: 'tab-ai-diagnose', version: '0.4.0' },
       });
       rpc.write({ method: 'initialized' });
       const config = await appServerModelConfig(rpc, session);
@@ -486,14 +486,14 @@ export class AppServerAdapter implements AgentAdapter {
     try {
       if (!prior)
         await rpc.request('initialize', {
-          clientInfo: { name: 'tab-ai', title: 'tab-ai', version: '0.3.0' },
+          clientInfo: { name: 'tab-ai', title: 'tab-ai', version: '0.4.0' },
           capabilities: { experimentalApi: true },
         });
       if (!prior) rpc.write({ method: 'initialized' });
       let dynamicTools: object[] | undefined;
       let taskToolsSchema: string | undefined;
       if (taskBridge) {
-        taskClient = new Client({ name: `tab-ai-${this.provider}-task-tools`, version: '0.3.0' });
+        taskClient = new Client({ name: `tab-ai-${this.provider}-task-tools`, version: '0.4.0' });
         await taskClient.connect(
           new StreamableHTTPClientTransport(new URL(taskBridge.url), {
             requestInit: { headers: { Authorization: `Bearer ${taskBridge.token}` } },

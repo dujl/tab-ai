@@ -54,3 +54,7 @@ node dist/cli.js -c "$TAB_AI_DEV_DIR/config.json" serve
 5. 同步相关用法、API、配置与限制，再运行 `npm run verify`。测试分类、覆盖率和原生联调见 [测试指南](docs/testing.md)。
 
 提交通常说明问题、最终行为和验证结果。公开问题或日志中使用合成 Session/聊天 ID，删除用户内容、原生输出、登录链接和凭证。漏洞私下报告流程见 [安全说明](SECURITY.md)。
+
+## 发布版本
+
+版本升级、GitHub Release、npm 发布和失败处理见 [发布指南](docs/releasing.md)。本次版本说明见 [0.4.0](docs/releases/v0.4.0.md)。
