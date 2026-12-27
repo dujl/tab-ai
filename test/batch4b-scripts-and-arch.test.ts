@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { once } from 'node:events';
+import { existsSync, readFileSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import { test } from 'node:test';
 import { createScriptsDialog, groupProjectScripts } from '../src/web/public/scripts-drawer.js';
 import { createDashboard } from '../src/web/server.js';
 import { doc, node, scriptsControlIds } from './dashboard-dom.js';
+import { fixture, incoming } from './helpers.js';
 
 const custom = {
   source: 'tab-ai',
@@ -128,4 +129,39 @@ test('scripts dialog locks runs, copies literal output and discards stale scans'
   assert.match(get('status').textContent, /当前工作目录未发现/);
   assert.equal(get('list').textContent, '');
   assert.ok(get('output-wrap').hidden);
+});
+
+test('Manager delegates chat commands and retains the same native session through handoff', async (t) => {
+  const source = readFileSync('src/core/manager.ts', 'utf8');
+  assert.ok(source.split('\n').length < 5000);
+  assert.ok(existsSync('src/core/manager/command-router.ts'));
+  assert.match(source, /routeChatCommand\(this\.commandContext\(\), message, current\)/);
+  const f = fixture();
+  t.after(() => f.cleanup());
+  async function command(text: string) {
+    const count = f.channel.sent.length;
+    await f.manager.receive(incoming('/tab ' + text));
+    assert.ok(f.channel.sent.length > count);
+    return f.channel.sent.at(-1)!.text;
+  }
+  assert.match(await command('help'), /tab-ai 管理命令/);
+  const start = incoming('hello');
+  assert.equal(f.store.current(start.route), undefined);
+  await f.manager.receive(start);
+  await f.manager.idle();
+  const session = f.store.current(start.route)!;
+  assert.match(await command('status'), /已打开，空闲/);
+  assert.ok((await command('detach')).includes('tab-ai native ' + session.id));
+  assert.equal(f.store.get(session.id)?.status, 'detached');
+  assert.match(await command('attach'), /会话已交回/);
+  assert.equal(f.store.current(start.route)?.status, 'idle');
+  assert.equal(f.store.current(start.route)?.nativeId, session.nativeId);
+  assert.equal(f.agent.inputs.length, 1);
+});
+
+test('web typecheck includes the scripts dialog and emits no bundles', () => {
+  const config = JSON.parse(readFileSync('tsconfig.web.json', 'utf8'));
+  assert.equal(config.compilerOptions.checkJs, true);
+  assert.equal(config.compilerOptions.noEmit, true);
+  assert.ok(config.include.includes('src/web/public/scripts-drawer.js'));
 });

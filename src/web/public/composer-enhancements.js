@@ -158,6 +158,7 @@ export function insertMention(
 }
 
 const $ = (id) => document.getElementById(id);
+const button = (id) => /** @type {HTMLButtonElement} */ ($(id));
 
 export function createComposerEnhancements({
   api,
@@ -167,7 +168,7 @@ export function createComposerEnhancements({
   daily,
   showView,
 }) {
-  const prompt = $('prompt'),
+  const prompt = /** @type {HTMLTextAreaElement} */ ($('prompt')),
     composer = $('composer'),
     popover = $('composer-popover');
   const lookup = createFileLookup(api);
@@ -197,7 +198,7 @@ export function createComposerEnhancements({
         insertMention(prompt, item.file.path, trigger.start, trigger.end);
       return;
     }
-    const target = item.target && $(item.target);
+    const target = item.target && button(item.target);
     if (target && (target.disabled || target.hidden || (!daily && item.id === 'split'))) {
       showError(
         new Error(
@@ -246,7 +247,7 @@ export function createComposerEnhancements({
   }
   prompt.addEventListener('input', (event) => {
     syncTextareaHeight(prompt);
-    if (event.isComposing) dismiss();
+    if ('isComposing' in event && event.isComposing) dismiss();
     else complete();
   });
   prompt.addEventListener('compositionend', complete);
@@ -269,8 +270,8 @@ export function createComposerEnhancements({
   const pending = new Map(),
     uploading = new Map();
   const chips = $('composer-attachments'),
-    attach = $('composer-attach'),
-    input = $('composer-file-input');
+    attach = button('composer-attach'),
+    input = /** @type {HTMLInputElement} */ ($('composer-file-input'));
   const ids = (id) => (pending.get(id) || []).map((file) => file.id);
   const note = document.createElement('small');
   note.setAttribute('role', 'status');
@@ -282,7 +283,7 @@ export function createComposerEnhancements({
     const count = uploading.get(id) || 0;
     // During a full state render the settings panel applies its lock after session selection.
     if (next || composer.dataset.configLocked !== 'true')
-      $('send').disabled = $('queue-send').disabled = sendDisabled || count > 0;
+      button('send').disabled = button('queue-send').disabled = sendDisabled || count > 0;
     attach.disabled = input.disabled = disabled || child || sending || files.length + count >= 10;
     chips.hidden = child || (!files.length && !count);
     chips.replaceChildren(
@@ -358,7 +359,8 @@ export function createComposerEnhancements({
     if (!attach.disabled) composer.classList.add('drop-active');
   };
   composer.ondragleave = (event) => {
-    if (!composer.contains(event.relatedTarget)) composer.classList.remove('drop-active');
+    if (!composer.contains(/** @type {Node} */ (event.relatedTarget)))
+      composer.classList.remove('drop-active');
   };
   composer.ondrop = (event) => {
     composer.classList.remove('drop-active');

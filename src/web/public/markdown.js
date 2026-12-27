@@ -1,5 +1,8 @@
+import { copyWithFeedback } from './task-structure.js';
 import { highlightCode } from './syntax-highlight.js';
 import { Lexer } from './vendor/marked-15.0.12.js';
+
+export { copyWithFeedback };
 
 // Parse with Marked, but never insert its HTML output. Every rendered tag and
 // attribute below is chosen by this module rather than by the reply's author.
@@ -7,24 +10,6 @@ const MAX_SOURCE_LENGTH = 200_000;
 const MAX_TOKENS = 20_000;
 const MAX_DEPTH = 32;
 const ENTITY = /&(?:#(?:x[\da-f]+|\d+)|[a-z][a-z\d]+);/gi;
-
-const copyTimers = new WeakMap();
-export async function copyWithFeedback(copy, text, button, label) {
-  let ok;
-  try {
-    ok = (await copy(text, button)) !== false;
-  } catch {
-    ok = false;
-  }
-  clearTimeout(copyTimers.get(button));
-  button.textContent = ok ? '已复制' : '复制失败';
-  copyTimers.set(
-    button,
-    setTimeout(() => {
-      button.textContent = label;
-    }, 1400),
-  );
-}
 
 /**
  * Render Markdown into one existing element, synchronously. The caller retains

@@ -59,6 +59,7 @@ export function groupNodesByWorkspace(nodes) {
   return result.sort((a, b) => Number(priority.has(b)) - Number(priority.has(a)));
 }
 
+/** @param {{ storage?: Pick<Storage, 'getItem' | 'setItem'>, key?: string, maxEntries?: number, maxLength?: number }} [options] */
 export function createDraftStore({
   storage,
   key = 'tab-ai-drafts-v1',

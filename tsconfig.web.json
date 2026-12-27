@@ -1,0 +1,24 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "ES2022",
+    "moduleResolution": "Bundler",
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "allowJs": true,
+    "checkJs": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "noImplicitAny": false
+  },
+  "include": [
+    "src/web/public/composer-enhancements.js",
+    "src/web/public/command-palette.js",
+    "src/web/public/diff-drawer.js",
+    "src/web/public/scripts-drawer.js",
+    "src/web/public/syntax-highlight.js",
+    "src/web/public/notifications.js",
+    "src/web/public/split-pane.js",
+    "src/web/public/usage-analytics.js",
+    "src/web/public/workbench-extras.js"
+  ]
+}

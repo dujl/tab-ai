@@ -1,4 +1,4 @@
-import { copyWithFeedback } from './markdown.js';
+import { copyWithFeedback } from './task-structure.js';
 
 // Git quotes unusual names, including UTF-8 bytes written as octal escapes.
 function gitPath(value) {
@@ -107,18 +107,19 @@ export function createDiffDrawer({
 }) {
   const $ = (key) => document.getElementById('diff-' + key);
   const drawer = $('drawer'),
-    toggle = document.getElementById('work-diff-toggle');
-  const scope = $('scope'),
-    checkpoint = $('checkpoint-select'),
-    search = $('search');
+    toggle = /** @type {HTMLButtonElement} */ (document.getElementById('work-diff-toggle'));
+  const scope = /** @type {HTMLSelectElement} */ ($('scope')),
+    checkpoint = /** @type {HTMLSelectElement} */ ($('checkpoint-select')),
+    search = /** @type {HTMLInputElement} */ ($('search'));
   const content = $('content'),
     feedback = $('status-msg'),
-    copy = $('copy-patch');
+    copy = /** @type {HTMLButtonElement} */ ($('copy-patch'));
   const form = $('commit-form'),
-    message = $('commit-msg'),
-    submit = $('commit-submit');
-  const revert = $('revert-btn'),
-    remove = $('worktree-remove');
+    message = /** @type {HTMLInputElement} */ ($('commit-msg')),
+    submit = /** @type {HTMLButtonElement} */ ($('commit-submit'));
+  const revert = /** @type {HTMLButtonElement} */ ($('revert-btn')),
+    remove = /** @type {HTMLButtonElement} */ ($('worktree-remove'));
+  const refresh = /** @type {HTMLButtonElement} */ ($('refresh'));
   const checked = new Set();
   const cards = new WeakMap();
   let sessionId,
@@ -141,7 +142,7 @@ export function createDiffDrawer({
     const busy = loading || writing;
     const disabled = busy || running;
     const turn = inTurn();
-    scope.disabled = checkpoint.disabled = $('refresh').disabled = writing;
+    scope.disabled = checkpoint.disabled = refresh.disabled = writing;
     form.hidden = turn || !paths.length;
     message.disabled = disabled;
     submit.disabled = disabled || !message.value.trim() || !checked.size;
@@ -415,7 +416,7 @@ export function createDiffDrawer({
   $('all').onclick = () => selectPath('');
   copy.onclick = () =>
     copyWithFeedback(copyText, visible.map((section) => section.body).join(''), copy, '复制补丁');
-  $('refresh').onclick = () => load();
+  refresh.onclick = () => load();
   scope.onchange = checkpoint.onchange = () => {
     search.value = '';
     return load(false);
@@ -424,7 +425,8 @@ export function createDiffDrawer({
     close();
     toggle.focus({ preventScroll: true });
   };
-  toggle.onclick = () => (drawer.hidden ? open() : close());
+  const toggleDrawer = () => (drawer.hidden ? open() : close());
+  toggle.onclick = toggleDrawer;
   document.addEventListener('keydown', (event) => {
     if (event.defaultPrevented || event.isComposing || document.querySelector('dialog[open]'))
       return;
@@ -439,7 +441,7 @@ export function createDiffDrawer({
       selected()
     ) {
       event.preventDefault();
-      if (!event.repeat) toggle.onclick();
+      if (!event.repeat) toggleDrawer();
     }
   });
   return { open, close, sync };

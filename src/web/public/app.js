@@ -6,7 +6,7 @@ import {
 import { createCommandPalette } from './command-palette.js';
 import { createDiffDrawer } from './diff-drawer.js';
 import { createScriptsDialog } from './scripts-drawer.js';
-import { copyText, shortId } from './task-structure.js';
+import { copyText, copyWithFeedback, shortId } from './task-structure.js';
 import { highlightCode } from './syntax-highlight.js';
 import { createNotifier } from './notifications.js';
 import { createDraftStore } from '/workbench-extras.js';
@@ -466,7 +466,6 @@ function setSelected(id) {
   transcriptStageOptions = '';
   $('transcript-stage').value = '';
   $('interactions').replaceChildren();
-  $('native-info').hidden = true;
 }
 function select(id, taskId, options) {
   setSelected(id);
@@ -799,12 +798,33 @@ function renderDependencies(unmet) {
   }
 }
 
+function renderNativeInfo(session) {
+  const info = $('native-info');
+  info.hidden = session?.status !== 'detached';
+  if (info.hidden) return;
+  // Keep the button and its copy feedback intact across state refreshes.
+  if (info.dataset.sessionId === session.id) return;
+  info.dataset.sessionId = session.id;
+  const command = 'tab-ai native ' + session.id;
+  const row = node('div', 'native-info-row');
+  const copy = node('button', 'native-copy', '复制命令');
+  copy.type = 'button';
+  copy.onclick = () => copyWithFeedback(copyText, command, copy, '复制命令');
+  row.append(node('code', '', command), copy);
+  info.replaceChildren(
+    node('strong', '', '在本机终端执行：'),
+    row,
+    node('p', 'footnote', '退出后自动交回。手动启动原生 CLI 时，退出后点击“已退出终端，交回”。'),
+  );
+}
+
 function renderState() {
   diffDrawer.sync();
   splitWatch?.sync();
   syncPrimaryRun();
   const session = state.sessions.find((s) => s.id === selected);
   renderApprovalPolicyFeedback(session);
+  renderNativeInfo(session);
   if (!session) {
     $('project-scripts-open').disabled = true;
     scriptsDialog.sync();
@@ -2610,14 +2630,10 @@ $('open-session').onclick = safe(async () => {
 });
 $('native').onclick = safe(async () => {
   await api(`/sessions/${selected}/detach`, {});
-  $('native-info').textContent =
-    `在本机终端执行：\ntab-ai native ${selected}\n\n退出后自动交回。手动启动原生 CLI 时，退出后点击“已退出终端，交回”。`;
-  $('native-info').hidden = false;
   await refresh();
 });
 $('attach').onclick = safe(async () => {
   await api(`/sessions/${selected}/attach`, {});
-  $('native-info').hidden = true;
   await refresh();
 });
 function settingsOptions(element, options, selectedValue) {

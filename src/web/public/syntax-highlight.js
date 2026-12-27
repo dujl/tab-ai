@@ -28,6 +28,7 @@ const sql = new Set(
   ),
 );
 
+/** @returns {[string, RegExp][]} */
 function rules(family) {
   if (family === 'diff')
     return [
@@ -35,6 +36,7 @@ function rules(family) {
       ['diff-add', /^\+.*$/],
       ['diff-del', /^-.*$/],
     ];
+  /** @type {[string, RegExp][]} */
   const result = [];
   if (family === 'html')
     result.push(

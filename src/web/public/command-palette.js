@@ -72,13 +72,14 @@ export function createCommandPalette({
   openInbox,
 }) {
   const $ = (id) => document.getElementById(id);
-  const dialog = $('command-palette'),
-    input = $('command-palette-input'),
+  const dialog = /** @type {HTMLDialogElement} */ ($('command-palette')),
+    input = /** @type {HTMLInputElement} */ ($('command-palette-input')),
     list = $('command-palette-list');
-  const shortcuts = $('shortcuts-dialog');
+  const shortcuts = /** @type {HTMLDialogElement} */ ($('shortcuts-dialog'));
   const lookup = createFileLookup(api);
   $('shortcuts-close').onclick = () => shortcuts.close();
   function commands() {
+    /** @type {{id: string, label: string, detail?: string, run: () => void}[]} */
     const items = [
       { id: 'new', label: '新建任务', detail: '⌥N', run: () => $('new').click() },
       {
@@ -163,7 +164,7 @@ export function createCommandPalette({
       dialog.close();
     } else options.navigate(event);
   };
-  const shortcut = document.querySelector('.work-lookup kbd');
+  const shortcut = /** @type {HTMLElement} */ (document.querySelector('.work-lookup kbd'));
   shortcut.title = '打开命令面板';
   shortcut.onclick = (event) => {
     event.preventDefault();
@@ -194,7 +195,11 @@ export function createCommandPalette({
       !event.ctrlKey &&
       !event.metaKey &&
       !event.altKey &&
-      !event.target.closest?.('input, textarea, select, [contenteditable]')
+      !(
+        /** @type {Element} */ (event.target).closest?.(
+          'input, textarea, select, [contenteditable]',
+        )
+      )
     ) {
       event.preventDefault();
       shortcuts.showModal();

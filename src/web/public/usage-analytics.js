@@ -97,6 +97,7 @@ export function buildTrendChartModel(timeSeries, metric = 'totalTokens', agents 
 }
 
 const $ = (id) => document.getElementById('analytics-' + id);
+const selectField = (id) => /** @type {HTMLSelectElement} */ ($(id));
 function el(tag, text, cls) {
   const node = document.createElement(tag);
   if (text != null) node.textContent = String(text);
@@ -630,8 +631,8 @@ export function createUsageAnalytics({
   showError,
 }) {
   const base = '/analytics/usage';
-  const dialog = $('drilldown'),
-    open = $('drilldown-open'),
+  const dialog = /** @type {HTMLDialogElement} */ ($('drilldown')),
+    open = /** @type {HTMLButtonElement} */ ($('drilldown-open')),
     status = $('status-bar');
   const sort = { key: 'totalTokens', dir: 'desc' };
   let active = false,
@@ -639,7 +640,8 @@ export function createUsageAnalytics({
     request,
     detail,
     rank = 'rootTasks';
-  const filters = () => Object.fromEntries(filterNames.map((name) => [name, $(name).value]));
+  const filters = () =>
+    Object.fromEntries(filterNames.map((name) => [name, selectField(name).value]));
 
   function close() {
     detail?.abort();
@@ -654,7 +656,7 @@ export function createUsageAnalytics({
     detail?.abort();
     detail = new AbortController();
     const { signal } = detail;
-    const range = $('range').value;
+    const range = selectField('range').value;
     open.disabled = true;
     $('drilldown-title').textContent = '会话用量';
     $('drilldown-body').textContent = '正在加载会话…';
@@ -681,13 +683,13 @@ export function createUsageAnalytics({
   }
 
   function filter({ agent, workspace }) {
-    if (agent) $('agent').value = agent;
-    if (workspace) $('workspace').value = workspace;
+    if (agent) selectField('agent').value = agent;
+    if (workspace) selectField('workspace').value = workspace;
     return refresh();
   }
   function trend() {
     if (!report) return;
-    const metric = $('trend-metric').value;
+    const metric = selectField('trend-metric').value;
     drawChart(
       $('trend-chart'),
       $('trend-legend'),
@@ -713,11 +715,11 @@ export function createUsageAnalytics({
         return renderOutliers(target, rows, locate);
     }
   }
-  for (const tab of $('rank-tabs').children) {
+  const tabs = /** @type {HTMLCollectionOf<HTMLButtonElement>} */ ($('rank-tabs').children);
+  for (const tab of tabs) {
     tab.onclick = () => {
       rank = tab.dataset.rank;
-      for (const other of $('rank-tabs').children)
-        other.setAttribute('aria-pressed', String(other === tab));
+      for (const other of tabs) other.setAttribute('aria-pressed', String(other === tab));
       rankings();
     };
   }
@@ -772,7 +774,7 @@ export function createUsageAnalytics({
   for (const name of filterNames) $(name).onchange = refresh;
   $('refresh').onclick = refresh;
   for (const format of ['csv', 'json']) {
-    const control = $('export-' + format);
+    const control = /** @type {HTMLButtonElement} */ ($('export-' + format));
     control.onclick = async () => {
       const current = filters();
       control.disabled = true;
