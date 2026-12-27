@@ -67,3 +67,31 @@ export function preserveConversationScroll(container, { scrollContainer, prepend
     }
   };
 }
+
+// Keep the actual message subtree (including formatted Markdown, focus and
+// open details) until its source event or tool group changes.
+const itemSignatures = new WeakMap();
+export function createTranscriptPatch(container) {
+  const old = new Map([...container.children].map((child) => [child.dataset.scrollKey, child]));
+  const next = [];
+  function keep(key, signature, create) {
+    const prior = old.get(key);
+    const element = prior && itemSignatures.get(prior) === signature ? prior : create();
+    if (element !== prior) {
+      element.dataset.scrollKey = key;
+      itemSignatures.set(element, signature);
+    }
+    next.push(element);
+  }
+
+  function commit() {
+    const retained = new Set(next);
+    for (const element of old.values()) if (!retained.has(element)) element.remove();
+    let cursor = container.firstElementChild;
+    for (const element of next) {
+      if (element !== cursor) container.insertBefore(element, cursor);
+      cursor = element.nextElementSibling;
+    }
+  }
+  return { keep, commit };
+}

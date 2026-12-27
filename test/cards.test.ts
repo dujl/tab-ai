@@ -733,7 +733,8 @@ test('DingTalk falls back to text when native approval choices exceed its tenant
   const request = approval();
   request.approvalOptions = [
     { id: 'allow', label: '允许本次' },
-    { id: 'session', label: '本会话允许' },
+    { id: 'session', label: '本会话允许此类' },
+    { id: 'class', label: '本轮允许此类' },
     { id: 'deny', label: '拒绝' },
   ];
   assert.equal(

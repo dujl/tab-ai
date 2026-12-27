@@ -222,7 +222,7 @@ test('process arguments are data and loopback inspection recognizes only bounded
         .level,
       'low',
     );
-    assert.equal(check("pgrep -fl 'launchctl|rm|.env'").automatic, false);
+    assert.equal(check("pgrep -fl 'launchctl|rm|.env'").automatic, true);
     assert.equal(
       check(
         'curl -fsS --max-time 30 http://127.0.0.1:8780/api/collection-tasks -o artifacts/catalog.json',
@@ -277,7 +277,11 @@ test('risk mode keeps unisolated tests manual across rounds', async () => {
       await f.manager.receive(incoming(text));
       await until(() => f.manager.interactions().length === 1);
       const r = f.manager.interactions()[0]!;
-      assert.equal(r.approvalOffer, undefined);
+      assert.ok(r.approvalOffer);
+      assert.deepEqual(
+        r.approvalOptions?.map((o) => o.id),
+        ['allow', 'class', 'deny'],
+      );
       f.manager.answer(s.id, r.id, { allow: true });
       await f.manager.idle();
     }

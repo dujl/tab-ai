@@ -7,6 +7,16 @@ import {
 } from '../core/types.js';
 import type { RpcProcess } from './rpc.js';
 
+// TRAE resolves the backend variant before turn/start. A model selected
+// here must not inherit a variant belonging to the global default model.
+export function traeModelOverrides(session: Session) {
+  if (session.agent !== 'traecli' || !session.settings) return undefined;
+  return {
+    model_backend_variant: '',
+    model_reasoning_effort: session.settings.effort ?? 'none',
+  };
+}
+
 export async function appServerModelConfig(
   rpc: RpcProcess,
   session: Session,

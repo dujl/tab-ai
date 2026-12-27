@@ -604,3 +604,52 @@ test('Codex file approval uses the same native item proposal for bounded automat
     await f.cleanup();
   }
 });
+
+test('app-server preserves local command context and requires review for unknown contexts', async () => {
+  const { CodexAdapter } = await import('../src/agents/codex.js');
+  const f = fixture();
+  const command = join(f.dir, 'fake-codex.mjs');
+  copyFileSync(new URL('./fixtures/fake-codex.mjs', import.meta.url), command);
+  chmodSync(command, 0o755);
+  const adapter = new CodexAdapter(command);
+  try {
+    const session = f.store.create(incoming('').route, 'codex', f.dir);
+    for (const [kind, environmentId, local] of [
+      [null, null, true],
+      ['command', '', true],
+      ['exec', 'local', true],
+      ['commandExecution', '  ', true],
+      ['unknown', '', false],
+      ['exec', 'remote', false],
+    ] as const) {
+      let asked = false;
+      await adapter.run({
+        session,
+        text: 'command-context:' + JSON.stringify({ kind, environmentId }),
+        signal: AbortSignal.timeout(5000),
+        hooks: {
+          nativeId(id) {
+            session.nativeId = id;
+          },
+          text() {},
+          activity() {},
+          async ask(request) {
+            asked = true;
+            const evidence = request.approvalEvidence!;
+            assert.equal(!!evidence.requireHuman, !local);
+            assert.equal(evidence.environmentId, environmentId === 'remote' ? 'remote' : undefined);
+            assert.equal(
+              assessApproval(session, evidence).rule,
+              local ? 'literal-pwd' : 'human-required',
+            );
+            return { allow: false };
+          },
+        },
+      });
+      assert.ok(asked);
+    }
+  } finally {
+    await adapter.close();
+    await f.cleanup();
+  }
+});

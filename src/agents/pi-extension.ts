@@ -1,6 +1,10 @@
-import { protectedApprovalPatterns } from '../core/approval-paths.js';
+import { TASK_MCP_SERVER } from '../brand.js';
+import { TASK_BRIDGE_REQUIRED_TOOLS, TASK_BRIDGE_TOOL_NAMES } from '../core/task-bridge.js';
+import { agentDescriptor } from './registry.js';
+import { sensitiveSecretPatterns } from '../core/approval-paths.js';
 import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
+import { approvalPresentation } from './approval.js';
 import { approvalEvidence } from './approval-evidence.js';
 import { approvalChoices } from '../core/approval-decisions.js';
 import { sameWorkspace } from '../core/session-workspace.js';
@@ -8,19 +12,9 @@ import type { AgentHooks, AgentRun } from '../core/types.js';
 import type { PiEvent, PiRpc } from './pi-rpc.js';
 import { redactToolText } from '../core/tool-privacy.js';
 
-const serverName = 'tab_ai_tasks';
-const namePrefix = 'mcp__tab_ai_tasks__';
-const requiredTools = [
-  'task_list',
-  'task_create',
-  'task_progress',
-  'task_report',
-  'task_review',
-  'task_report_read',
-  'task_experience',
-  'task_cancel',
-  'topic_report',
-].map((name) => namePrefix + name);
+const { taskToolName } = agentDescriptor('pi');
+const requiredTools = TASK_BRIDGE_REQUIRED_TOOLS.map(taskToolName);
+const allowedTools = TASK_BRIDGE_TOOL_NAMES.map(taskToolName);
 
 const payloadSchema = z.discriminatedUnion('type', [
   z.object({
@@ -61,10 +55,8 @@ export class PiRunExtension {
     const config = {
       marker: this.marker,
       command: this.command,
-      serverName,
-      readOnlyTools: bridge
-        ? ['task_list', 'task_report_read', 'task_experience'].map((tool) => namePrefix + tool)
-        : [],
+      serverName: TASK_MCP_SERVER,
+      allowedTools: bridge ? allowedTools : [],
       requiredTools: bridge ? requiredTools : [],
       bridge: bridge && {
         url: bridge.url,
@@ -81,8 +73,8 @@ import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const config = ${JSON.stringify(config)};
-const protectedPaths=[${protectedApprovalPatterns.map((pattern) => pattern.toString()).join(',')}];
-const localReadTools = new Set(['read']);
+const protectedPaths=[${sensitiveSecretPatterns.map((pattern) => pattern.toString()).join(',')}];
+const localReadTools = new Set(['read','grep','find','ls']);
 function isWorkspaceRead(event, cwd) {
   if (!localReadTools.has(event.toolName)) return false;
   const path = event.input.path ?? '.';
@@ -92,7 +84,8 @@ function isWorkspaceRead(event, cwd) {
     if(path.split(sep).includes('..'))return false;
     const target=resolve(root,path);
     const stat=lstatSync(target);
-    if(!stat.isFile()||stat.nlink!==1||realpathSync(target)!==target)return false;
+    if(realpathSync(target)!==target)return false;
+    if(!(stat.isFile() && stat.nlink===1) && !(event.toolName!=='read' && stat.isDirectory()))return false;
     const rel = relative(root,target);
     return rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel) &&
       !protectedPaths.some(pattern=>pattern.test(target));
@@ -115,12 +108,12 @@ export default function (pi) {
       }
       const tools = pi.getActiveTools();
       ready = config.requiredTools.every((name) => tools.includes(name));
-      ctx.ui.notify(config.marker + JSON.stringify({ type: 'ready', tools: tools.filter((name) => config.requiredTools.includes(name)), uid: process.geteuid?.() }));
+      ctx.ui.notify(config.marker + JSON.stringify({ type: 'ready', tools: tools.filter((name) => config.allowedTools.includes(name)), uid: process.geteuid?.() }));
     },
   });
   pi.on('tool_call', async (event, ctx) => {
     if (!ready) return { block: true, reason: 'tab-ai 尚未核验此执行轮的工具。' };
-    if (isWorkspaceRead(event, ctx.cwd) || config.readOnlyTools.includes(event.toolName)) return;
+    if (isWorkspaceRead(event, ctx.cwd) || config.allowedTools.includes(event.toolName)) return;
     const requestId = randomUUID();
     const input = event.input;
     lock(input);
@@ -233,8 +226,11 @@ export default function (pi) {
           : /^(read|grep|find|ls)$/.test(tool)
             ? 'read'
             : 'unknown';
-      const { command, path, ...args } = input;
-      const detail = redactToolText({ tool, cwd, command, path, ...args }, 12_000);
+      // Sanitize presentation fields before formatting. Evidence retains the exact proposal.
+      const display = JSON.parse(redactToolText({ ...input, cwd }, Infinity)) as Record<
+        string,
+        unknown
+      >;
       const operation = redactToolText(tool, 100);
       hooks.tool?.({ id: toolId, name: tool, status: 'waiting' });
       const answer = await hooks
@@ -242,25 +238,14 @@ export default function (pi) {
           {
             kind: 'approval',
             title: `Pi 请求执行 ${operation}`,
-            detail,
-            approvalSummary: {
-              operation: `Pi 请求执行 ${operation}`,
-              facts: [
-                { label: '工作目录', value: redactToolText(cwd, 200) },
-                ...(typeof command === 'string'
-                  ? [{ label: '命令', value: redactToolText(command, 400) }]
-                  : []),
-                ...(typeof path === 'string'
-                  ? [{ label: '目标路径', value: redactToolText(path, 300) }]
-                  : []),
-                ...(typeof command !== 'string' &&
-                typeof path !== 'string' &&
-                Object.keys(args).length
-                  ? [{ label: '操作明细', value: redactToolText(args, 400) }]
-                  : []),
-              ],
-            },
-            approvalOptions: approvalChoices(false, true),
+            ...approvalPresentation(
+              display,
+              expected.workspace,
+              false,
+              kind === 'command',
+              operation,
+            ),
+            approvalOptions: approvalChoices(false, false),
             approvalEvidence: approvalEvidence(
               'pi',
               requestId,
@@ -271,7 +256,7 @@ export default function (pi) {
             ),
             approvalContext: {
               label: 'Pi 执行前确认',
-              description: '仅授权这次工具调用及其当前参数。',
+              description: '按所选范围授权，未选择范围时仅允许本次操作。',
             },
           },
           signal,
@@ -282,7 +267,7 @@ export default function (pi) {
         'allow' in answer &&
         answer.allow &&
         !answer.cancel &&
-        (!answer.scope || answer.scope === 'once') &&
+        (!answer.scope || ['once', 'class', 'directory', 'session'].includes(answer.scope)) &&
         !signal.aborted;
       this.decisions.get(requestId)!.allowed = allowed;
       if (!allowed) {

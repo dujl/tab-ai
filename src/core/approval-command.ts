@@ -5,6 +5,7 @@ import {
   insideApprovalRoot as inside,
   protectedApprovalPath as protectedPath,
 } from './approval-paths.js';
+import { readCommand, testProject, workspaceDirectory } from './approval-command-tiers.js';
 import type { ApprovalEvidence, ApprovalRisk } from './approval-risk.js';
 
 type Assessment = Pick<ApprovalRisk, 'level' | 'rule' | 'reason' | 'category' | 'profile'>;
@@ -21,17 +22,28 @@ const high = (reason: string, rule = 'external-or-destructive'): Assessment => (
 });
 
 // Authorization grammar, deliberately independent of the presentation parser.
-// Quotes produce literal argv. Expansion, redirection, pipes, background jobs,
-// globs and shell programs are not treated as literal commands.
-function parse(source: string, evidenceOnly = false): Parsed {
+// In approval mode, keep stage boundaries and recognize only the two exact
+// stderr suffixes. Literal parsing for configuration and execution evidence
+// never treats a pipeline as a list of independent invocations.
+// The scan mode only finds high-risk operations. Its partial commands must
+// never be used to authorize a request or to establish execution evidence.
+function parse(
+  source: string,
+  mode: 'literal' | 'evidence' | 'scan' | 'approval' = 'literal',
+  separators: string[] = [],
+): Parsed {
+  const scan = mode === 'scan';
+  const substitutions: { end: string; quote: string }[] = [];
+  let redirect = false;
   const commands: string[][] = [];
   let argv: string[] = [],
     word = '',
     started = false,
     quote = '',
-    complete = true;
+    complete = !scan;
   const token = () => {
-    if (started) argv.push(word);
+    if (started && !redirect) argv.push(word);
+    if (started) redirect = false;
     word = '';
     started = false;
   };
@@ -40,11 +52,24 @@ function parse(source: string, evidenceOnly = false): Parsed {
     if (argv.length) commands.push(argv);
     else complete = false;
     argv = [];
+    redirect = false;
   };
-  if (!source || source.length > 32000 || source.includes('\0'))
+  if (!source || (!scan && (source.length > 32000 || source.includes('\0'))))
     return { commands, complete: false };
   for (let i = 0; i < source.length; i++) {
     const c = source[i]!;
+    if (scan && !quote && c === substitutions.at(-1)?.end) {
+      command();
+      quote = substitutions.pop()!.quote;
+      continue;
+    }
+    if (scan && quote !== "'" && (c === '`' || (c === '$' && source[i + 1] === '('))) {
+      command();
+      substitutions.push({ end: c === '$' ? ')' : '`', quote });
+      if (c === '$') i++;
+      quote = '';
+      continue;
+    }
     if (quote) {
       if (c === quote) {
         quote = '';
@@ -65,16 +90,48 @@ function parse(source: string, evidenceOnly = false): Parsed {
     }
     if (c === '\\') {
       const next = source[++i];
+      if (scan && next === '\n') continue;
       if (next === undefined || next === '\n' || next === '\r') complete = false;
       word += next ?? '';
       started = true;
       continue;
     }
-    if (c === ';' || c === '\n') {
+    if (scan && '<>'.includes(c)) {
+      // Drop the optional descriptor and the redirect target, including
+      // redirects preceding the executable or between git and its subcommand.
+      if (/^\d+$/.test(word)) started = false;
+      token();
+      redirect = true;
+      if (source[i + 1] === '&') i++;
+      continue;
+    }
+    if (mode === 'approval') {
+      if (!started && argv.length && c === '2') {
+        const stderr = /^2>(?:&1|\/dev\/null)[ \t]*(?=$|\||&&)/.exec(source.slice(i));
+        if (stderr) {
+          i += stderr[0].length - 1;
+          continue;
+        }
+      }
+      if (c === '|') {
+        command();
+        separators.push(c);
+        continue;
+      }
+      if (
+        c === ';' ||
+        c === '[' ||
+        (c === '=' && !started) ||
+        (/\s/.test(c) && c !== ' ' && c !== '\t')
+      )
+        complete = false;
+    }
+    if (c === ';' || c === '\n' || (scan && '|&()'.includes(c))) {
       command();
       continue;
     }
     if (c === '&' && source[i + 1] === '&') {
+      if (mode === 'approval') separators.push('&&');
       command();
       i++;
       continue;
@@ -82,7 +139,7 @@ function parse(source: string, evidenceOnly = false): Parsed {
     // Only after execution: a literal output file and optional stderr merge leave
     // the command's exit status intact. Never use this for permission decisions.
     if (
-      evidenceOnly &&
+      mode === 'evidence' &&
       !started &&
       argv.length &&
       (c === '>' || c === '1') &&
@@ -101,12 +158,13 @@ function parse(source: string, evidenceOnly = false): Parsed {
   token();
   if (argv.length) commands.push(argv);
   else if (/[;&]\s*$/.test(source)) complete = false;
+  if (mode === 'approval' && separators.length !== commands.length - 1) complete = false;
   return { commands, complete };
 }
 const shells = new Set(['sh', 'bash', 'zsh']);
-function expand(source: string, depth = 0, evidenceOnly = false): Parsed {
+function expandEvidence(source: string, depth = 0): Parsed {
   if (depth > 3) return { commands: [], complete: false };
-  const parsed = parse(source, evidenceOnly),
+  const parsed = parse(source, 'evidence'),
     commands: string[][] = [];
   let complete = parsed.complete;
   for (const argv of parsed.commands) {
@@ -121,7 +179,7 @@ function expand(source: string, depth = 0, evidenceOnly = false): Parsed {
         complete = false;
         continue;
       }
-      const nested = expand(argv[2]!, depth + 1, evidenceOnly);
+      const nested = expandEvidence(argv[2]!, depth + 1);
       commands.push(...nested.commands);
       complete &&= nested.complete;
     } else commands.push(argv);
@@ -131,7 +189,7 @@ function expand(source: string, depth = 0, evidenceOnly = false): Parsed {
 // Consumers of execution evidence need literal invocations, not words appearing
 // in echo/which output or scripts whose control flow cannot be established.
 export function validationCommandArguments(source: string): string[][] | undefined {
-  const parsed = expand(source, 0, true);
+  const parsed = expandEvidence(source);
   return parsed.complete ? parsed.commands : undefined;
 }
 function bounded(path: string, cwd: string, root: string): boolean {
@@ -512,68 +570,289 @@ function localRead(argv: string[], cwd: string, root: string): Assessment | unde
     profile: { id: 'local-inspection', permissionScope: 'native-request' },
   };
 }
-export function assessCommand(evidence: ApprovalEvidence, cwd: string, root: string): Assessment {
-  const parsed = expand(evidence.command ?? '');
-  // Known dangerous executable positions take precedence even in a compound
-  // command whose remaining grammar cannot be authorized automatically.
-  for (const original of parsed.commands) {
-    let offset = 0;
-    while (/^[A-Za-z_]\w*=/.test(original[offset] ?? '')) offset++;
-    const argv = original.slice(offset);
-    const name = basename(argv[0] ?? '');
-    if (
+const dangerousExecutables = new Set([
+  'sudo',
+  'doas',
+  'launchctl',
+  'systemctl',
+  'service',
+  'kill',
+  'killall',
+  'pkill',
+  'chmod',
+  'chown',
+  'security',
+  'osascript',
+  'scp',
+  'rsync',
+  'ssh',
+  'rm',
+  'rmdir',
+  'mkfs',
+  'dd',
+  'docker',
+  'kubectl',
+  'su',
+  'chroot',
+  'mount',
+  'umount',
+  'iptables',
+  'nft',
+  'ufw',
+  'useradd',
+  'usermod',
+  'passwd',
+  'crontab',
+]);
+const dangerousGitKey =
+  /^(?:core\.(?:sshcommand|fsmonitor|hookspath|pager|editor)|credential\.helper|alias\..*)(?:=|$)/i;
+function dangerousGit(args: string[]): boolean {
+  let i = 0;
+  while (args[i]?.startsWith('-')) {
+    const flag = args[i++]!;
+    if (flag === '--') break;
+    if (flag.startsWith('-c')) {
+      const config = flag === '-c' ? args[i++] : flag.slice(2);
+      if (config && dangerousGitKey.test(config)) return true;
+    } else if (['-C', '--git-dir', '--work-tree'].includes(flag)) i++;
+  }
+  const sub = args[i++];
+  const rest = args.slice(i);
+  switch (sub) {
+    case 'branch':
+      return rest.some((a) => ['-D', '--delete', '-f', '--force'].includes(a));
+    case 'config':
+      return rest.some((a) => a === '--global' || a === '--system' || dangerousGitKey.test(a));
+    case 'remote':
+      return ['add', 'set-url'].includes(rest.find((a) => !a.startsWith('-')) ?? '');
+    default:
+      return ['push', 'reset', 'clean', 'checkout', 'restore'].includes(sub ?? '');
+  }
+}
+
+// Options taking a separate value. Other wrapper flags are switches or have
+// attached values. A wrapper is transparent only for detecting high risk.
+const wrapperValues = new Map<string, string[]>([
+  ['env', ['-u', '-C', '--unset', '--chdir']],
+  ['command', []],
+  ['nice', ['-n', '--adjustment']],
+  ['nohup', []],
+  ['timeout', ['-k', '-s', '--signal', '--kill-after']],
+  ['taskset', ['-c', '--cpu-list']],
+  ['stdbuf', ['-i', '-o', '-e']],
+  ['time', ['-f', '-o', '--format', '--output']],
+  [
+    'xargs',
+    [
+      '-n',
+      '-P',
+      '-I',
+      '-L',
+      '-d',
+      '-s',
+      '-a',
+      '-E',
+      '--max-args',
+      '--max-procs',
+      '--replace',
+      '--max-lines',
+      '--delimiter',
+    ],
+  ],
+]);
+function peelWrappers(argv: string[], depth: number) {
+  let i = 0;
+  for (;;) {
+    while (/^[A-Za-z_]\w*=/.test(argv[i] ?? '')) i++;
+    const name = basename(argv[i] ?? '');
+    const values = wrapperValues.get(name);
+    if (!values || depth >= 6) return { name, args: argv.slice(i + 1), depth };
+    depth++;
+    i++;
+    let mask = name === 'taskset';
+    while (argv[i]?.startsWith('-')) {
+      const flag = argv[i++]!;
+      if (flag === '--') break;
+      if (name === 'env' && (flag === '-S' || flag === '--split-string') && argv[i]) {
+        const words = parse(argv[i]!, 'scan').commands[0] ?? [];
+        argv = [...words, ...argv.slice(i + 1)];
+        i = 0;
+        continue;
+      }
+      if (
+        name === 'taskset' &&
+        (['-p', '--pid', '--cpu-list'].includes(flag) || flag.startsWith('-c'))
+      )
+        mask = false;
+      if (values.includes(flag)) i++;
+    }
+    if (name === 'timeout' || (mask && /^(?:0x)?[\da-f,]+$/i.test(argv[i] ?? ''))) i++;
+  }
+}
+
+function curlUpload(args: string[]): boolean {
+  let upload = false;
+  const targets: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    const data =
+      /^(?:--(?:data(?:-raw|-binary|-urlencode|-ascii)?|form|upload-file|json)(?:=(.*))?$|-[fsSLk]*[dFT](.*)$)/s.exec(
+        arg,
+      );
+    if (data) {
+      upload = true;
+      if (!(data[1] || data[2]) && !arg.includes('=')) i++;
+    } else if (arg === '--url') targets.push(args[++i] ?? '');
+    else if (arg.startsWith('--url=')) targets.push(arg.slice(6));
+    else if (
       [
-        'sudo',
-        'doas',
-        'launchctl',
-        'systemctl',
-        'service',
-        'kill',
-        'killall',
-        'pkill',
-        'chmod',
-        'chown',
-        'security',
-        'osascript',
-        'scp',
-        'rsync',
-        'ssh',
-        'rm',
-        'rmdir',
-        'mkfs',
-        'dd',
-        'docker',
-        'kubectl',
-      ].includes(name) ||
-      (name === 'git' &&
-        argv.slice(1).some((v) => ['push', 'reset', 'clean', 'checkout', 'restore'].includes(v))) ||
-      (['npm', 'pnpm', 'yarn'].includes(name) && argv.includes('publish'))
+        '-X',
+        '--request',
+        '-H',
+        '--header',
+        '-o',
+        '--output',
+        '--max-time',
+        '--connect-timeout',
+      ].includes(arg)
+    )
+      i++;
+    else if (!arg.startsWith('-')) targets.push(arg);
+  }
+  if (!upload) return false;
+  if (args.some((arg) => /@./s.test(arg)) || !targets.length) return true;
+  return targets.some((target) => {
+    try {
+      const url = new URL(target.includes('://') ? target : 'http://' + target);
+      return (
+        !['localhost', '[::1]'].includes(url.hostname) && !/^127\.\d+\.\d+\.\d+$/.test(url.hostname)
+      );
+    } catch {
+      return true;
+    }
+  });
+}
+
+const bypassFlag =
+  /^(?:--dangerously-bypass-approvals-and-sandbox|--dangerously-skip-permissions|--sandbox=false|--yolo)$/;
+function scanCommand(command: string, depth: number): Assessment | undefined {
+  // Split first to keep scanning linear even for long repeated command names.
+  const pipeline = command.split('|');
+  if (
+    pipeline.some(
+      (part, i) =>
+        i > 0 &&
+        /^\s*(?:sudo\s+)?(?:\/(?:usr\/)?bin\/)?(?:ba|z|da|k|a)?sh\b/.test(part) &&
+        /\b(?:curl|wget)\b/.test(pipeline[i - 1]!),
+    )
+  )
+    return high('命令将远程下载内容直接交给 shell 执行，需要人工确认。', 'remote-code-exec');
+  const { commands } = parse(command, 'scan');
+  for (const original of commands) {
+    const { name, args, depth: used } = peelWrappers(original, depth);
+    if (args.some((arg) => bypassFlag.test(arg)) || original.some((arg) => bypassFlag.test(arg)))
+      return high('命令请求跳过审批或关闭沙箱，需要人工确认。', 'sandbox-bypass');
+    if (shells.has(name) && used < 6) {
+      const flag = args.findIndex((arg) => /^-[a-zA-Z]*c$/.test(arg));
+      const script = args[flag + 1];
+      if (flag >= 0 && script) {
+        const nested = scanCommand(script, used + 1);
+        if (nested) return nested;
+      }
+    }
+    if (
+      (name === 'curl' && curlUpload(args)) ||
+      (name === 'wget' && args.some((a) => /^--post-(?:data|file)(?:=|$)/.test(a)))
+    )
+      return high(
+        '命令可能上传本地数据或向外部地址发送请求体，需要人工确认。',
+        'data-exfiltration',
+      );
+    if (
+      dangerousExecutables.has(name) ||
+      (name === 'git' && dangerousGit(args)) ||
+      (['npm', 'pnpm', 'yarn'].includes(name) && args.find((a) => !a.startsWith('-')) === 'publish')
     )
       return high('命令包含系统/进程控制、删除、发布或其他高影响操作，需要人工确认。');
   }
+}
+export function detectHighRiskCommand(command: string): Assessment | undefined {
+  return scanCommand(command, 0);
+}
+
+export function assessCommand(evidence: ApprovalEvidence, cwd: string, root: string): Assessment {
+  const detected = detectHighRiskCommand(evidence.command ?? '');
+  if (detected) return detected;
+  return assessSequence(evidence.command ?? '', evidence, cwd, root, 0);
+}
+
+function assessSequence(
+  source: string,
+  evidence: ApprovalEvidence,
+  cwd: string,
+  root: string,
+  depth: number,
+): Assessment {
+  const separators: string[] = [];
+  const parsed = parse(source, 'approval', separators);
   if (!parsed.complete || !parsed.commands.length)
     return unknown('命令包含未适配的 shell 语法或动态展开，不能自动批准。');
   const results: Assessment[] = [];
-  for (const argv of parsed.commands) {
+  for (const [index, argv] of parsed.commands.entries()) {
+    if (argv[0] === 'cd' && index === 0 && argv.length === 2 && separators[0] === '&&') {
+      const next = workspaceDirectory(argv[1]!, cwd, root);
+      if (!next) return unknown('工作目录无法核验。');
+      cwd = next;
+      continue;
+    }
     let result: Assessment | undefined;
-    if (argv.length === 1 && argv[0] === '/bin/pwd' && !evidence.extraPermissions)
+    const exe = basename(argv[0]!);
+    const read =
+      !evidence.extraPermissions && readCommand(argv, cwd, root, separators[index - 1] === '|');
+    if (
+      shells.has(exe) &&
+      depth < 3 &&
+      [exe, '/bin/' + exe, '/usr/bin/' + exe].includes(argv[0]!) &&
+      argv.length === 3 &&
+      ['-c', '-lc'].includes(argv[1]!)
+    ) {
+      result = assessSequence(argv[2]!, evidence, cwd, root, depth + 1);
+    } else if (argv.length === 1 && argv[0] === '/bin/pwd' && !evidence.extraPermissions)
       result = {
         level: 'low',
         rule: 'literal-pwd',
         reason: '查看已核验的实际工作目录。',
         category: 'workspace-read',
       };
-    else if (processRead(argv) && !evidence.extraPermissions)
+    else if ((processRead(argv) || read === 'process-inspection') && !evidence.extraPermissions)
       result = {
         level: 'low',
         rule: 'process-inspection',
         reason: '查询进程；搜索字符串作为数据处理，不执行其中的命令名。',
         category: 'process-inspection',
       };
-    else
-      result =
-        pytest(argv, cwd, root, evidence) ??
-        (!evidence.extraPermissions ? localRead(argv, cwd, root) : undefined);
+    else if (read)
+      result = {
+        level: 'low',
+        category: 'workspace-read',
+        rule: 'workspace-read-command',
+        reason: '工作区内只读检查命令。',
+      };
+    else {
+      result = pytest(argv, cwd, root, evidence);
+      if (!result && !evidence.extraPermissions) {
+        const project = testProject(argv, cwd, root);
+        result = project
+          ? {
+              level: 'medium',
+              category: 'project-test',
+              rule: 'trusted-project-test',
+              reason: '运行当前项目的测试、检查或构建，可能执行项目代码。',
+              profile: { id: 'trusted-project-test', project, permissionScope: 'native-request' },
+            }
+          : localRead(argv, cwd, root);
+      }
+    }
     results.push(result ?? unknown('命令不在已适配的项目测试或只读检查范围。'));
   }
   const highRisk = results.find((r) => r.level === 'high');
@@ -581,6 +860,14 @@ export function assessCommand(evidence: ApprovalEvidence, cwd: string, root: str
   const unresolved = results.find((r) => r.level === 'unknown');
   if (unresolved) return unresolved;
   if (results.length > 1) {
+    if (results.every((r) => r.level === 'low'))
+      return {
+        level: 'low',
+        category: 'workspace-read',
+        rule: 'workspace-read-command',
+        reason: '已逐项核验只读检查命令。',
+      };
+    if (separators.includes('|')) return unknown('管道仅允许逐项核验的只读命令。');
     if (
       results.some(
         (r) =>

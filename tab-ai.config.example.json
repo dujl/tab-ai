@@ -14,7 +14,7 @@
     "agy": { "command": "agy" },
     "pi": { "command": "pi" }
   },
-  "maxConcurrentRuns": 4,
+  "maxConcurrentRuns": null,
   "turnTimeoutMs": 14400000,
   "turnIdleTimeoutMs": 1800000,
   "turnUnconfirmedTimeoutMs": 300000,

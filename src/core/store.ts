@@ -1,5 +1,12 @@
-import { successorExecutionPolicy } from './execution-policy.js';
+import { ContinuityStore } from './continuity/store.js';
+import { appServerAgents } from '../agents/registry.js';
+import { exposeLegacyAdapterFields, getAdapterState, setAdapterState } from './adapter-state.js';
+import { z } from 'zod';
+import { agentSettingsSchema } from './session-settings.js';
+import { agentKindSchema } from './agent-kind.js';
+import { executionPolicySchema, successorExecutionPolicy } from './execution-policy.js';
 import { taskFailure } from './task-failure.js';
+import { approvalBoundary } from './approval-control.js';
 import { ApprovalStore } from './approval-store.js';
 import { ReportStore } from './report-store.js';
 import { AgentStageStore } from './agent-stages.js';
@@ -7,10 +14,13 @@ import { UsageLedger } from './usage-ledger.js';
 import {
   AUTOMATIC_TASK_TURN_LIMIT,
   LEGACY_TASK_TURN_LIMIT_ERROR,
+  inferTaskJobKind,
+  taskJobDelivery,
   type TaskRecord,
   type TaskJob,
 } from './task-model.js';
-import { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync } from 'node:sqlite';
+import { DatabaseMaintenance } from './database-maintenance.js';
 import { mkdirSync, chmodSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -19,12 +29,14 @@ import {
   type Incoming,
   type Route,
   type Session,
+  type TaskTemplate,
   type SessionCardRecord,
   routeKey,
 } from './types.js';
+import { restoreToolPayload } from './tool-privacy.js';
 import { recentTools } from './tool-progress.js';
 import { taskTitle } from './session-title.js';
-import { sessionInstructions } from './session-instructions.js';
+import { dashboardInstructionsSchema, sessionInstructions } from './session-instructions.js';
 import type { TopicUpdate } from './topic-control.js';
 import { sessionChildren } from './session-hierarchy.js';
 import {
@@ -57,9 +69,124 @@ export const INBOX_LIMITS = {
   messageBytes: 256 * 1024,
 } as const;
 export class InboxCapacityError extends Error {}
-export class Store {
-  private db: DatabaseSync;
+type StoreChange =
+  { kind: 'state' } | { kind: 'event'; sessionId: string; eventId: number; eventType: string };
+
+export const taskTemplateSchema = z
+  .object({
+    name: z.string().trim().min(1).max(80),
+    workspace: z.string().trim().min(1).max(4096).optional(),
+    agent: agentKindSchema.optional(),
+    settings: agentSettingsSchema.optional(),
+    executionPolicy: executionPolicySchema.optional(),
+    instructions: dashboardInstructionsSchema.optional(),
+    criteria: z.string().max(2000).optional(),
+  })
+  .strict();
+
+export class Store extends DatabaseMaintenance {
+  readonly continuity: ContinuityStore;
+  private stmts = new Map<string, ReturnType<DatabaseSync['prepare']>>();
+  private stageIds = new Map<string, string | undefined>();
+  private stmt(sql: string) {
+    let statement = this.stmts.get(sql);
+    if (!statement) {
+      statement = this.db.prepare(sql);
+      this.stmts.set(sql, statement);
+    }
+    return statement;
+  }
+  private readonly listeners = new Set<(info: StoreChange) => void>();
+  private changeQueue?: StoreChange[];
+  private streamRevision = 0;
+  get writeRevision(): number {
+    return this.streamRevision;
+  }
+  onChange(listener: (info: StoreChange) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+  private changed(info: StoreChange = { kind: 'state' }): void {
+    if (this.changeQueue) {
+      this.changeQueue.push(info);
+      return;
+    }
+    this.streamRevision++;
+    for (const listener of this.listeners) {
+      try {
+        listener(info);
+      } catch {
+        // A subscriber cannot invalidate a successful write.
+      }
+    }
+  }
+  private _revision = 0;
+  private lastChanges = 0;
+  private dataVersion = 0;
+  // All stores share this connection. SQLite also counts writes by stages, reports,
+  // approvals and usage. A rollback can conservatively invalidate one cached view.
+  get revision(): number {
+    const changes = Number(this.stmt('SELECT total_changes() AS n').get()!.n);
+    const version = Number(this.stmt('PRAGMA data_version').get()!.data_version);
+    if (version !== this.dataVersion || changes !== this.lastChanges) {
+      this._revision += Math.max(1, changes - this.lastChanges);
+      this.lastChanges = changes;
+      this.dataVersion = version;
+    }
+    return this._revision;
+  }
   private receiptCleanup?: NodeJS.Timeout;
+  readonly templates = {
+    list: (): TaskTemplate[] =>
+      this.stmt('SELECT data FROM task_templates ORDER BY updated_at DESC, rowid DESC')
+        .all()
+        .map((row) => JSON.parse(String(row.data))),
+    get: (id: string): TaskTemplate | undefined => {
+      const row = this.stmt('SELECT data FROM task_templates WHERE id=?').get(id);
+      return row && JSON.parse(String(row.data));
+    },
+    create: (input: unknown): TaskTemplate => {
+      const now = Date.now();
+      const template = {
+        ...taskTemplateSchema.parse(input),
+        id: randomUUID(),
+        createdAt: now,
+        updatedAt: now,
+      };
+      const result = this.stmt(
+        'INSERT INTO task_templates(id,name,data,updated_at) SELECT ?,?,?,? WHERE (SELECT count(*) FROM task_templates)<100',
+      ).run(template.id, template.name, JSON.stringify(template), now);
+      if (!result.changes) throw Error('最多保存 100 个任务模板。');
+      this.changed();
+      return template;
+    },
+    update: (id: string, input: unknown): TaskTemplate | undefined => {
+      const previous = this.templates.get(id);
+      if (!previous) return;
+      const template = {
+        ...taskTemplateSchema.parse(input),
+        id,
+        createdAt: previous.createdAt,
+        updatedAt: Date.now(),
+      };
+      if (
+        !this.stmt('UPDATE task_templates SET name=?,data=?,updated_at=? WHERE id=?').run(
+          template.name,
+          JSON.stringify(template),
+          template.updatedAt,
+          id,
+        ).changes
+      )
+        return;
+      this.changed();
+      return template;
+    },
+    delete: (id: string): boolean => {
+      if (!this.stmt('DELETE FROM task_templates WHERE id=?').run(id).changes) return false;
+      this.changed();
+      return true;
+    },
+  };
   readonly approvals: ApprovalStore;
   readonly reports: ReportStore;
   readonly stages: AgentStageStore;
@@ -78,18 +205,39 @@ export class Store {
       .run(UNIFIED_TASK_MIGRATION, Date.now(), JSON.stringify({ fresh: true }));
     this.unifiedTasks = true;
   }
+  private txDepth = 0;
   private savepointSequence = 0;
-  private unit<T>(fn: () => T): T {
-    const name = `unit_${++this.savepointSequence}`;
-    this.db.exec(`SAVEPOINT ${name}`);
+  // Publish only committed writes. Nested savepoints share the outer queue.
+  atomic<T>(fn: () => T): T {
+    const sp = this.txDepth ? `sp_${++this.savepointSequence}` : undefined;
+    this.db.exec(sp ? `SAVEPOINT ${sp}` : 'BEGIN IMMEDIATE');
+    this.txDepth++;
+    const outer = this.changeQueue;
+    const queue = (this.changeQueue ??= []);
+    const start = queue.length;
+    let result: T;
     try {
-      const result = fn();
-      this.db.exec(`RELEASE ${name}`);
-      return result;
+      result = fn();
+      this.db.exec(sp ? `RELEASE ${sp}` : 'COMMIT');
     } catch (error) {
-      this.db.exec(`ROLLBACK TO ${name}; RELEASE ${name}`);
+      queue.length = start;
+      this.stageIds.clear();
+      this.db.exec(sp ? `ROLLBACK TO ${sp}; RELEASE ${sp}` : 'ROLLBACK');
       throw error;
+    } finally {
+      this.txDepth--;
+      this.changeQueue = outer;
     }
+    if (!outer) {
+      this._revision++;
+      let stateChanged = false;
+      for (const change of queue) {
+        if (change.kind === 'state') stateChanged = true;
+        else this.changed(change);
+      }
+      if (stateChanged) this.changed();
+    }
+    return result;
   }
   private syncInteractiveTasks(id?: string, subtree = false): void {
     if (!this.unifiedTasks) return;
@@ -98,10 +246,9 @@ export class Store {
       const seed = subtree
         ? "SELECT ? UNION SELECT s.id FROM sessions s JOIN affected a ON coalesce(json_extract(s.data,'$.parentSessionId'),json_extract(s.data,'$.topicParentId'))=a.id"
         : 'SELECT ?';
-      sessions = this.db
-        .prepare(
-          `WITH RECURSIVE affected(id) AS (${seed}),family(id) AS (SELECT id FROM affected UNION SELECT coalesce(json_extract(s.data,'$.parentSessionId'),json_extract(s.data,'$.topicParentId')) FROM sessions s JOIN family f ON s.id=f.id WHERE coalesce(json_extract(s.data,'$.parentSessionId'),json_extract(s.data,'$.topicParentId')) IS NOT NULL) SELECT data FROM sessions WHERE id IN (SELECT id FROM family)`,
-        )
+      sessions = this.stmt(
+        `WITH RECURSIVE affected(id) AS (${seed}),family(id) AS (SELECT id FROM affected UNION SELECT coalesce(json_extract(s.data,'$.parentSessionId'),json_extract(s.data,'$.topicParentId')) FROM sessions s JOIN family f ON s.id=f.id WHERE coalesce(json_extract(s.data,'$.parentSessionId'),json_extract(s.data,'$.topicParentId')) IS NOT NULL) SELECT data FROM sessions WHERE id IN (SELECT id FROM family)`,
+      )
         .all(id)
         .map((r) => JSON.parse(String(r.data)) as Session);
     } else sessions = this.list();
@@ -125,19 +272,24 @@ export class Store {
         .all(...ids)
         .map((r) => [String(r.session_id), String(r.text)]),
     );
-    for (const task of unifiedTaskPlan(sessions, tasks, (session) => first.get(session), false))
-      writeUnifiedTask(this.db, task);
+    const plan = unifiedTaskPlan(sessions, tasks, (session) => first.get(session), false);
+    for (const task of plan) writeUnifiedTask(this.db, task);
+    if (plan.length) this.changed();
   }
-  constructor(directory: string) {
+  constructor(directory: string, options: { recover?: boolean } = {}) {
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     chmodSync(directory, 0o700);
-    this.db = new DatabaseSync(join(directory, 'state.sqlite'));
+    super(directory, { create: true });
     chmodSync(join(directory, 'state.sqlite'), 0o600);
-    this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
-      CREATE TABLE IF NOT EXISTS continuity (kind TEXT NOT NULL, key TEXT NOT NULL, data TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(kind,key));
-      CREATE INDEX IF NOT EXISTS continuity_recent ON continuity(kind,at DESC);
+    this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
+      PRAGMA temp_store=MEMORY; PRAGMA cache_size=-32000;
+      CREATE TABLE IF NOT EXISTS task_templates (id TEXT PRIMARY KEY, name TEXT NOT NULL, data TEXT NOT NULL, updated_at INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS task_templates_updated ON task_templates(updated_at DESC);
       CREATE TABLE IF NOT EXISTS task_records (id TEXT PRIMARY KEY, root_id TEXT NOT NULL, parent_id TEXT, creation_key TEXT UNIQUE NOT NULL, data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS task_jobs (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, job_key TEXT UNIQUE NOT NULL, state TEXT NOT NULL, data TEXT NOT NULL, at INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS task_records_root ON task_records(root_id);
+      CREATE INDEX IF NOT EXISTS task_records_parent ON task_records(parent_id);
+      CREATE INDEX IF NOT EXISTS task_jobs_task_state ON task_jobs(task_id,state,at);
       CREATE INDEX IF NOT EXISTS task_jobs_pending ON task_jobs(state,at);
       CREATE TABLE IF NOT EXISTS topic_updates (id TEXT PRIMARY KEY, parent_id TEXT NOT NULL, child_id TEXT NOT NULL, revision INTEGER NOT NULL, state TEXT NOT NULL, data TEXT NOT NULL, at INTEGER NOT NULL, UNIQUE(child_id,revision));
       CREATE INDEX IF NOT EXISTS topic_updates_parent ON topic_updates(parent_id,state,at);
@@ -153,9 +305,13 @@ export class Store {
       CREATE TABLE IF NOT EXISTS group_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL, chat TEXT NOT NULL, thread TEXT NOT NULL, message_id TEXT NOT NULL, sender TEXT NOT NULL, text TEXT NOT NULL, at INTEGER NOT NULL, UNIQUE(account,message_id));
       CREATE INDEX IF NOT EXISTS group_messages_scope ON group_messages(account,chat,thread,id);
       CREATE TABLE IF NOT EXISTS group_context_cursors (session_id TEXT PRIMARY KEY, last_id INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS events_progress ON events(session_id,type,id)
+        WHERE type IN ('user','decision','stage_changed','task_result_saved','topic_report_saved','handoff_received','session_reopened');
+      CREATE INDEX IF NOT EXISTS events_handoffs ON events(session_id,id) WHERE type='handoff_received';
       CREATE INDEX IF NOT EXISTS events_session ON events(session_id, id);
       CREATE INDEX IF NOT EXISTS events_session_type ON events(session_id,type,id);
     `);
+    this.continuity = new ContinuityStore(this.db, () => this.changed());
     if (
       !this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='agent_stages'").get() &&
       this.list().length
@@ -173,17 +329,20 @@ export class Store {
         .some((r) => r.name === 'stage_id')
     )
       this.db.exec('ALTER TABLE events ADD COLUMN stage_id TEXT');
-    this.stages = new AgentStageStore(this.db);
+    this.db.exec(
+      'CREATE INDEX IF NOT EXISTS events_session_stage_type ON events(session_id,stage_id,type,id)',
+    );
+    this.stages = new AgentStageStore(this.db, () => this.changed());
     // Metadata-only adoption: never reorder sessions or attribute legacy events to invented stages.
-    this.unit(() => {
+    this.atomic(() => {
       for (const session of this.list()) {
         this.stages.sync(session);
+        this.stageIds.set(session.id, session.currentStageId);
         this.db
           .prepare('UPDATE sessions SET data=? WHERE id=?')
           .run(JSON.stringify(session), session.id);
       }
     });
-    this.stages.recover();
     if (
       !this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='approval_requests'").get() &&
       this.list().length
@@ -194,158 +353,165 @@ export class Store {
       this.db.prepare('VACUUM INTO ?').run(file);
       chmodSync(file, 0o600);
     }
-    this.approvals = new ApprovalStore(this.db);
-    this.reports = new ReportStore(this.db);
+    this.approvals = new ApprovalStore(this.db, { recover: false });
+    this.reports = new ReportStore(this.db, () => this.changed());
     this.usage = new UsageLedger(this.db);
     this.unifiedTasks = hasUnifiedTaskModel(this.db);
-    for (const session of this.list()) {
-      if (session.tokenLedger?.current.status === 'running') {
-        this.unit(() => {
+    // Establish the baseline after schema setup.
+    this.lastChanges = Number(this.stmt('SELECT total_changes() AS n').get()!.n);
+    this.dataVersion = Number(this.stmt('PRAGMA data_version').get()!.data_version);
+    if (options.recover !== false) this.recover();
+  }
+  recover(): void {
+    this.atomic(() => {
+      this.stages.recover();
+      this.approvals.recover();
+      this.reports.recover();
+      for (const session of this.list()) {
+        if (session.tokenLedger?.current.status === 'running') {
           this.usage.recover(session);
           this.db
             .prepare('UPDATE sessions SET data=? WHERE id=?')
             .run(JSON.stringify(session), session.id);
-        });
-      }
-      // Recover an explicit native-policy choice from its audit event when the field is absent.
-      if (
-        (session.agent === 'codex' || session.agent === 'traecli') &&
-        session.approvalPolicy === undefined
-      ) {
-        const choice = this.db
-          .prepare(
-            "SELECT text FROM events WHERE session_id=? AND type='system' AND text LIKE '已修改本会话审批策略：%' ORDER BY id DESC LIMIT 1",
-          )
-          .get(session.id);
-        if (String(choice?.text ?? '').startsWith('已修改本会话审批策略：native；')) {
-          session.approvalPolicy = 'native';
+        }
+        // Recover an explicit native-policy choice from its audit event when the field is absent.
+        if (appServerAgents.includes(session.agent) && session.approvalPolicy === undefined) {
+          const choice = this.db
+            .prepare(
+              "SELECT text FROM events WHERE session_id=? AND type='system' AND text LIKE '已修改本会话审批策略：%' ORDER BY id DESC LIMIT 1",
+            )
+            .get(session.id);
+          if (String(choice?.text ?? '').startsWith('已修改本会话审批策略：native；')) {
+            session.approvalPolicy = 'native';
+            this.db
+              .prepare('UPDATE sessions SET data=? WHERE id=?')
+              .run(JSON.stringify(session), session.id);
+          }
+        }
+        // Coordination is intrinsic; discard stored topicControl preferences without changing session identity.
+        if ('topicControl' in session) {
+          delete (session as Session & { topicControl?: boolean }).topicControl;
           this.db
             .prepare('UPDATE sessions SET data=? WHERE id=?')
             .run(JSON.stringify(session), session.id);
         }
-      }
-      // Coordination is intrinsic; discard stored topicControl preferences without changing session identity.
-      if ('topicControl' in session) {
-        delete (session as Session & { topicControl?: boolean }).topicControl;
-        this.db
-          .prepare('UPDATE sessions SET data=? WHERE id=?')
-          .run(JSON.stringify(session), session.id);
-      }
-      if (session.operation === 'compact') {
-        delete session.operation;
-        if (session.status === 'running') session.status = 'interrupted';
-        this.save(session);
-        const last = readCompaction(this.latestEvent(session.id, 'compaction')?.text);
-        if (last?.phase === 'running') {
-          session.contextUsageInvalidated = true;
+        if (session.operation === 'compact') {
+          delete session.operation;
+          if (session.status === 'running') session.status = 'interrupted';
           this.save(session);
-        }
-        if (last && ['accepted', 'running'].includes(last.phase))
+          const last = readCompaction(this.latestEvent(session.id, 'compaction')?.text);
+          if (last?.phase === 'running') {
+            session.contextUsageInvalidated = true;
+            this.save(session);
+          }
+          if (last && ['accepted', 'running'].includes(last.phase))
+            this.event(
+              session.id,
+              'compaction',
+              JSON.stringify({
+                ...last,
+                phase: last.phase === 'accepted' ? 'failed' : 'unconfirmed',
+                updatedAt: Date.now(),
+                code: 'service_restarted',
+                detail:
+                  last.phase === 'accepted'
+                    ? '服务重启；原生压缩尚未调用，未自动重试。'
+                    : '服务重启，原生压缩结果未确认；未自动重试。',
+              }),
+            );
           this.event(
             session.id,
-            'compaction',
-            JSON.stringify({
-              ...last,
-              phase: last.phase === 'accepted' ? 'failed' : 'unconfirmed',
-              updatedAt: Date.now(),
-              code: 'service_restarted',
-              detail:
-                last.phase === 'accepted'
-                  ? '服务重启；原生压缩尚未调用，未自动重试。'
-                  : '服务重启，原生压缩结果未确认；未自动重试。',
-            }),
+            'system',
+            '服务重启，原生压缩结果未确认；未自动重试，会话 ID 和历史保留。',
           );
-        this.event(
-          session.id,
-          'system',
-          '服务重启，原生压缩结果未确认；未自动重试，会话 ID 和历史保留。',
-        );
-      }
-      if (!session.title) {
-        const title = taskTitle(this.task(session.id, 'first') ?? '');
-        if (title) {
-          session.title = title;
-          // Metadata backfill must not reorder histories, reopen sessions or change IDs.
-          this.db
-            .prepare('UPDATE sessions SET data=? WHERE id=?')
-            .run(JSON.stringify(session), session.id);
+        }
+        if (!session.title) {
+          const title = taskTitle(this.task(session.id, 'first') ?? '');
+          if (title) {
+            session.title = title;
+            // Metadata backfill must not reorder histories, reopen sessions or change IDs.
+            this.db
+              .prepare('UPDATE sessions SET data=? WHERE id=?')
+              .run(JSON.stringify(session), session.id);
+          }
+        }
+        if (session.status === 'running' || session.status === 'waiting') {
+          session.status = 'interrupted';
+          this.save(session);
+          this.event(session.id, 'system', '服务重启，上一轮已中断；未自动重跑。');
+          for (const tool of recentTools(this, session.id))
+            if (tool.status === 'running')
+              this.event(session.id, 'tool', JSON.stringify({ ...tool, status: 'interrupted' }));
         }
       }
-      if (session.status === 'running' || session.status === 'waiting') {
-        session.status = 'interrupted';
-        this.save(session);
-        this.event(session.id, 'system', '服务重启，上一轮已中断；未自动重跑。');
-        for (const tool of recentTools(this, session.id))
-          if (tool.status === 'running')
-            this.event(session.id, 'tool', JSON.stringify({ ...tool, status: 'interrupted' }));
+      // Untyped reports cannot establish completion or trigger automatic delivery.
+      for (const job of this.topicUpdates().filter((j) => j.state === 'pending' && !j.reason)) {
+        job.state = 'cancelled';
+        this.saveTopicUpdate(job);
+        this.event(
+          job.childId,
+          'system',
+          '旧版本待回传报告未区分阶段进度与最终交付，已取消自动回传；原摘要保留，可明确要求重新汇报。',
+        );
       }
-    }
-    // Untyped reports cannot establish completion or trigger automatic delivery.
-    for (const job of this.topicUpdates().filter((j) => j.state === 'pending' && !j.reason)) {
-      job.state = 'cancelled';
-      this.saveTopicUpdate(job);
-      this.event(
-        job.childId,
-        'system',
-        '旧版本待回传报告未区分阶段进度与最终交付，已取消自动回传；原摘要保留，可明确要求重新汇报。',
-      );
-    }
-    this.recoverTaskJobs();
-    for (const job of this.topicUpdates().filter((j) => j.state === 'running')) {
-      job.state = 'interrupted';
-      this.saveTopicUpdate(job);
-      this.event(
-        job.parentId,
-        'system',
-        '服务重启，话题摘要投递轮次结果未确认；未自动重跑，可用 /tab topics 查看已提交成果。',
-      );
-    }
-    this.db.prepare('DELETE FROM group_messages WHERE at < ?').run(Date.now() - 86400_000);
-    this.syncInteractiveTasks();
-    this.db
-      .prepare("UPDATE message_inbox SET state='interrupted',detail=? WHERE state='processing'")
-      .run('处理可能已开始，未自动重跑；请核对原文和会话历史。');
-    this.db.prepare("DELETE FROM message_inbox WHERE state='done'").run();
-    this.pruneReceipts();
-    this.receiptCleanup = setInterval(() => {
+      this.recoverTaskJobs();
+      for (const job of this.topicUpdates().filter((j) => j.state === 'running')) {
+        job.state = 'interrupted';
+        this.saveTopicUpdate(job);
+        this.event(
+          job.parentId,
+          'system',
+          '服务重启，话题摘要投递轮次结果未确认；未自动重跑，可用 /tab topics 查看已提交成果。',
+        );
+      }
+      this.db.prepare('DELETE FROM group_messages WHERE at < ?').run(Date.now() - 86400_000);
+      this.syncInteractiveTasks();
+      this.db
+        .prepare("UPDATE message_inbox SET state='interrupted',detail=? WHERE state='processing'")
+        .run('处理可能已开始，未自动重跑；请核对原文和会话历史。');
+      this.db.prepare("DELETE FROM message_inbox WHERE state='done'").run();
+      this.pruneReceipts();
+    });
+    this.receiptCleanup ??= setInterval(() => {
       try {
         this.pruneReceipts();
       } catch {
         console.error('Receipt cleanup failed');
       }
+      try {
+        this.db.exec('PRAGMA wal_checkpoint(PASSIVE)');
+      } catch {
+        // Best effort: SQLite also checkpoints automatically.
+      }
     }, 60_000).unref();
   }
-  atomic<T>(fn: () => T): T {
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      const result = fn();
-      this.db.exec('COMMIT');
-      return result;
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
-    }
-  }
   taskRecord(id: string): TaskRecord | undefined {
-    const row = this.db.prepare('SELECT data FROM task_records WHERE id=?').get(id);
+    const row = this.stmt('SELECT data FROM task_records WHERE id=?').get(id);
     return row ? (JSON.parse(String(row.data)) as TaskRecord) : undefined;
   }
   taskRecords(): TaskRecord[] {
-    return this.db
-      .prepare('SELECT data FROM task_records ORDER BY rowid')
+    return this.stmt('SELECT data FROM task_records ORDER BY rowid')
       .all()
       .map((r) => JSON.parse(String(r.data)) as TaskRecord);
   }
+  taskRecordsByParent(parentId: string): TaskRecord[] {
+    return this.stmt('SELECT data FROM task_records WHERE parent_id=? ORDER BY rowid')
+      .all(parentId)
+      .map((r) => JSON.parse(String(r.data)));
+  }
+  taskRecordsByRoot(rootId: string): TaskRecord[] {
+    return this.stmt('SELECT data FROM task_records WHERE root_id=? ORDER BY rowid')
+      .all(rootId)
+      .map((r) => JSON.parse(String(r.data)));
+  }
   taskCounts(parent: TaskRecord): { total: number; direct: number } {
-    const row = this.db
-      .prepare(
-        'SELECT count(*) AS total, count(*) FILTER (WHERE parent_id=?) AS direct FROM task_records WHERE root_id=?',
-      )
-      .get(parent.id, parent.rootId)!;
+    const row = this.stmt(
+      'SELECT count(*) AS total, count(*) FILTER (WHERE parent_id=?) AS direct FROM task_records WHERE root_id=?',
+    ).get(parent.id, parent.rootId)!;
     return { total: Number(row.total), direct: Number(row.direct) };
   }
   taskByKey(key: string): TaskRecord | undefined {
-    const row = this.db.prepare('SELECT data FROM task_records WHERE creation_key=?').get(key);
+    const row = this.stmt('SELECT data FROM task_records WHERE creation_key=?').get(key);
     return row ? (JSON.parse(String(row.data)) as TaskRecord) : undefined;
   }
   saveTask(task: TaskRecord): void {
@@ -357,44 +523,73 @@ export class Store {
     }
     task.updatedAt = Date.now();
     writeUnifiedTask(this.db, task);
+    this.changed();
   }
   continuityGet<T>(kind: string, key: string): T | undefined {
-    const row = this.db
-      .prepare('SELECT data FROM continuity WHERE kind=? AND key=?')
-      .get(kind, key);
-    return row ? (JSON.parse(String(row.data)) as T) : undefined;
+    return this.continuity.get<T>(kind, key);
   }
   continuityList<T>(kind: string, limit = -1): T[] {
-    return this.db
-      .prepare('SELECT data FROM continuity WHERE kind=? ORDER BY at DESC,rowid DESC LIMIT ?')
-      .all(kind, limit)
-      .map((r) => JSON.parse(String(r.data)) as T);
+    return this.continuity.list<T>(kind, limit);
   }
   continuitySave(kind: string, key: string, data: unknown) {
-    if (data === undefined)
-      this.db.prepare('DELETE FROM continuity WHERE kind=? AND key=?').run(kind, key);
-    else
-      this.db
-        .prepare('INSERT OR REPLACE INTO continuity VALUES (?,?,?,?)')
-        .run(kind, key, JSON.stringify(data), Date.now());
+    this.continuity.save(kind, key, data);
   }
   continuityPrune(kind: string, before: number) {
-    this.db.prepare('DELETE FROM continuity WHERE kind=? AND at<?').run(kind, before);
+    this.continuity.prune(kind, before);
   }
   taskJobs(state?: TaskJob['state']): TaskJob[] {
     const rows = state
-      ? this.db.prepare('SELECT data FROM task_jobs WHERE state=? ORDER BY at,rowid').all(state)
-      : this.db.prepare('SELECT data FROM task_jobs ORDER BY at,rowid').all();
+      ? this.stmt('SELECT data FROM task_jobs WHERE state=? ORDER BY at,rowid').all(state)
+      : this.stmt('SELECT data FROM task_jobs ORDER BY at,rowid').all();
     return rows.map((r) => JSON.parse(String(r.data)) as TaskJob);
+  }
+  taskJobsByTask(taskId: string, states?: TaskJob['state'][]): TaskJob[] {
+    if (states?.length === 0) return [];
+    const filter = states ? ` AND state IN (${states.map(() => '?').join(',')})` : '';
+    return this.stmt(`SELECT data FROM task_jobs WHERE task_id=?${filter} ORDER BY at,rowid`)
+      .all(taskId, ...(states ?? []))
+      .map((r) => JSON.parse(String(r.data)));
+  }
+  taskJobById(id: string): TaskJob | undefined {
+    const row = this.stmt('SELECT data FROM task_jobs WHERE id=?').get(id);
+    return row ? JSON.parse(String(row.data)) : undefined;
+  }
+  activeTaskJobs(): TaskJob[] {
+    return this.stmt(
+      "SELECT data FROM task_jobs WHERE state IN ('pending','running','held') ORDER BY at,rowid",
+    )
+      .all()
+      .map((r) => JSON.parse(String(r.data)));
+  }
+  scheduledTaskJobs(): TaskJob[] {
+    // Persist each exchanged slot so consuming one message never moves the other
+    // ahead of an intervening internal job or another task.
+    return this.stmt(
+      `SELECT data FROM task_jobs WHERE state='pending'
+        ORDER BY coalesce(json_extract(data,'$.queueOrder[0]'),at),
+                 coalesce(json_extract(data,'$.queueOrder[1]'),rowid)`,
+    )
+      .all()
+      .map((row) => JSON.parse(String(row.data)) as TaskJob);
+  }
+  taskJobSlot(job: TaskJob): [number, number] {
+    if (job.queueOrder) return job.queueOrder;
+    const row = this.stmt('SELECT rowid FROM task_jobs WHERE id=?').get(job.id);
+    if (!row) throw Error('消息已出队，请刷新队列。');
+    return [job.at, Number(row.rowid)];
+  }
+  taskJobByKey(key: string): TaskJob | undefined {
+    const row = this.stmt('SELECT data FROM task_jobs WHERE job_key=?').get(key);
+    return row ? (JSON.parse(String(row.data)) as TaskJob) : undefined;
   }
   enqueueTask(
     taskId: string,
     key: string,
     text: string,
-    metadata?: Pick<TaskJob, 'parentReport' | 'origin' | 'questionBatch'>,
+    metadata?: Pick<TaskJob, 'kind' | 'delivery' | 'parentReport' | 'origin' | 'questionBatch'>,
   ): TaskJob {
-    const existing = this.db.prepare('SELECT data FROM task_jobs WHERE job_key=?').get(key);
-    if (existing) return JSON.parse(String(existing.data)) as TaskJob;
+    const existing = this.taskJobByKey(key);
+    if (existing) return existing;
     const job: TaskJob = {
       id: randomUUID(),
       taskId,
@@ -404,15 +599,27 @@ export class Store {
       at: Date.now(),
       ...metadata,
     };
-    this.db
-      .prepare('INSERT INTO task_jobs VALUES (?,?,?,?,?,?)')
-      .run(job.id, taskId, key, job.state, JSON.stringify(job), job.at);
+    job.kind ??= inferTaskJobKind(job);
+    const delivery = taskJobDelivery(job);
+    if (delivery) job.delivery = delivery;
+    this.stmt('INSERT INTO task_jobs VALUES (?,?,?,?,?,?)').run(
+      job.id,
+      taskId,
+      key,
+      job.state,
+      JSON.stringify(job),
+      job.at,
+    );
+    this.changed();
     return job;
   }
   saveTaskJob(job: TaskJob): void {
-    this.db
-      .prepare('UPDATE task_jobs SET state=?,data=? WHERE id=?')
-      .run(job.state, JSON.stringify(job), job.id);
+    this.stmt('UPDATE task_jobs SET state=?,data=? WHERE id=?').run(
+      job.state,
+      JSON.stringify(job),
+      job.id,
+    );
+    this.changed();
   }
   private recoverTaskJobs(): void {
     // Native question callbacks cannot survive a restart.
@@ -425,6 +632,8 @@ export class Store {
       job.state = 'interrupted';
       job.outcome = 'interrupted';
       this.saveTaskJob(job);
+      // A merged turn records one failure, even if it consumed several messages.
+      if (job.mergedInto) continue;
       const task = this.taskRecord(job.taskId);
       if (task && !['completed', 'review', 'cancelled'].includes(task.state)) {
         const recovery = task.recoveries?.find((r) => r.id === job.recoveryId);
@@ -471,12 +680,11 @@ export class Store {
   }
   claim(key: string): boolean {
     return (
-      this.db.prepare('INSERT OR IGNORE INTO receipts VALUES (?, ?)').run(key, Date.now())
-        .changes === 1
+      this.stmt('INSERT OR IGNORE INTO receipts VALUES (?, ?)').run(key, Date.now()).changes === 1
     );
   }
   acceptIncoming(message: Incoming): string | undefined {
-    return this.unit(() => {
+    return this.atomic(() => {
       const key = JSON.stringify([message.route.platform, message.route.account, message.id]);
       if (!this.claim(key)) return;
       const id = randomUUID();
@@ -494,11 +702,9 @@ export class Store {
         throw new InboxCapacityError(
           '消息超过收件箱单条 256 KiB 限制，本条未接收或执行；请缩短后重发。',
         );
-      const usage = this.db
-        .prepare(
-          'SELECT count(*) AS rows,coalesce(sum(length(CAST(data AS BLOB)) + 1024),0) AS bytes FROM message_inbox',
-        )
-        .get()!;
+      const usage = this.stmt(
+        'SELECT count(*) AS rows,coalesce(sum(length(CAST(data AS BLOB)) + 1024),0) AS bytes FROM message_inbox',
+      ).get()!;
       // Reserve space for an interruption diagnostic. The enclosing transaction
       // rolls the receipt back on rejection, allowing an explicit later retry.
       if (
@@ -508,17 +714,21 @@ export class Store {
         throw new InboxCapacityError(
           '收件箱已达 1000 条或 32 MiB 上限，本条未接收或执行。请用 /tab inbox 核对中断记录，确认后用 /tab inbox dismiss <短ID> 清理，再重新发送。',
         );
-      this.db
-        .prepare('INSERT INTO message_inbox VALUES (?,?,?,?,?,?)')
-        .run(id, key, 'pending', data, null, Date.now());
+      this.stmt('INSERT INTO message_inbox VALUES (?,?,?,?,?,?)').run(
+        id,
+        key,
+        'pending',
+        data,
+        null,
+        Date.now(),
+      );
       return id;
     });
   }
   inbox(): InboxMessage[] {
-    return this.db
-      .prepare(
-        "SELECT id,state,data,detail FROM message_inbox WHERE state != 'done' ORDER BY at,rowid",
-      )
+    return this.stmt(
+      "SELECT id,state,data,detail FROM message_inbox WHERE state != 'done' ORDER BY at,rowid",
+    )
       .all()
       .map((row) => ({
         id: String(row.id),
@@ -529,9 +739,9 @@ export class Store {
   }
   startIncoming(id: string): boolean {
     return (
-      this.db
-        .prepare("UPDATE message_inbox SET state='processing' WHERE id=? AND state='pending'")
-        .run(id).changes === 1
+      this.stmt("UPDATE message_inbox SET state='processing' WHERE id=? AND state='pending'").run(
+        id,
+      ).changes === 1
     );
   }
   finishIncoming(id: string, interrupted = false, detail?: string): void {
@@ -539,53 +749,45 @@ export class Store {
       this.releaseIncoming(id);
       return;
     }
-    this.db
-      .prepare("UPDATE message_inbox SET state='interrupted',detail=? WHERE id=?")
-      .run(detail?.slice(0, 256) ?? null, id);
+    this.stmt("UPDATE message_inbox SET state='interrupted',detail=? WHERE id=?").run(
+      detail?.slice(0, 256) ?? null,
+      id,
+    );
   }
   dismissIncoming(id: string): boolean {
     return this.releaseIncoming(id, true);
   }
   private releaseIncoming(id: string, interruptedOnly = false): boolean {
-    return this.unit(() => {
+    return this.atomic(() => {
       const condition = interruptedOnly ? "id=? AND state='interrupted'" : 'id=?';
-      this.db
-        .prepare(
-          `UPDATE receipts SET at=? WHERE key IN (SELECT receipt_key FROM message_inbox WHERE ${condition})`,
-        )
-        .run(Date.now(), id);
-      return this.db.prepare(`DELETE FROM message_inbox WHERE ${condition}`).run(id).changes === 1;
+      this.stmt(
+        `UPDATE receipts SET at=? WHERE key IN (SELECT receipt_key FROM message_inbox WHERE ${condition})`,
+      ).run(Date.now(), id);
+      return this.stmt(`DELETE FROM message_inbox WHERE ${condition}`).run(id).changes === 1;
     });
   }
   private pruneReceipts(): void {
-    this.db
-      .prepare(
-        'DELETE FROM receipts WHERE at < ? AND key NOT IN (SELECT receipt_key FROM message_inbox)',
-      )
-      .run(Date.now() - 7 * 86400_000);
+    this.stmt(
+      'DELETE FROM receipts WHERE at < ? AND key NOT IN (SELECT receipt_key FROM message_inbox)',
+    ).run(Date.now() - 7 * 86400_000);
   }
   get(id: string): Session | undefined {
-    const row = this.db.prepare('SELECT data FROM sessions WHERE id=?').get(id);
-    return row ? (JSON.parse(String(row.data)) as Session) : undefined;
+    const row = this.stmt('SELECT data FROM sessions WHERE id=?').get(id);
+    return row ? exposeLegacyAdapterFields(JSON.parse(String(row.data))) : undefined;
   }
   current(route: Route): Session | undefined {
-    const row = this.db
-      .prepare('SELECT session_id FROM bindings WHERE route_key=?')
-      .get(routeKey(route));
+    const row = this.stmt('SELECT session_id FROM bindings WHERE route_key=?').get(routeKey(route));
     return row ? this.get(String(row.session_id)) : undefined;
   }
   topicUpdates(): TopicUpdate[] {
-    return this.db
-      .prepare('SELECT data FROM topic_updates ORDER BY at,rowid')
+    return this.stmt('SELECT data FROM topic_updates ORDER BY at,rowid')
       .all()
       .map((r) => JSON.parse(String(r.data)) as TopicUpdate);
   }
   saveTopicUpdate(job: TopicUpdate): void {
-    this.db
-      .prepare(
-        'INSERT INTO topic_updates VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET parent_id=excluded.parent_id,state=excluded.state,data=excluded.data',
-      )
-      .run(job.id, job.parentId, job.childId, job.revision, job.state, JSON.stringify(job), job.at);
+    this.stmt(
+      'INSERT INTO topic_updates VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET parent_id=excluded.parent_id,state=excluded.state,data=excluded.data',
+    ).run(job.id, job.parentId, job.childId, job.revision, job.state, JSON.stringify(job), job.at);
   }
   create(
     route: Route,
@@ -616,9 +818,7 @@ export class Store {
     return session;
   }
   bind(session: Session): void {
-    this.db
-      .prepare('INSERT OR REPLACE INTO bindings VALUES (?, ?)')
-      .run(session.routeKey, session.id);
+    this.stmt('INSERT OR REPLACE INTO bindings VALUES (?, ?)').run(session.routeKey, session.id);
   }
   attachTaskTopic(id: string, expectedRouteKey: string, destination: Incoming): Session {
     return this.atomic(() => {
@@ -640,9 +840,10 @@ export class Store {
         throw Error('仅可补建原 BOT、原聊天和原用户的任务话题');
       const occupied = this.current(target);
       if (occupied && occupied.id !== id) throw Error('目标话题已绑定其他会话');
-      this.db
-        .prepare('DELETE FROM bindings WHERE route_key=? AND session_id=?')
-        .run(session.routeKey, id);
+      this.stmt('DELETE FROM bindings WHERE route_key=? AND session_id=?').run(
+        session.routeKey,
+        id,
+      );
       session.route = { ...target };
       session.routeKey = routeKey(target);
       session.ownedTopicRoot = destination.ownedTopicRoot;
@@ -688,10 +889,12 @@ export class Store {
         this.saveTopicUpdate(job);
       }
       if (previous.settings) fresh.settings = structuredClone(previous.settings);
-      if (previous.codexDeveloperInstructions !== undefined)
-        fresh.codexDeveloperInstructions = previous.codexDeveloperInstructions;
-      if (previous.traecliDeveloperInstructions !== undefined)
-        fresh.traecliDeveloperInstructions = previous.traecliDeveloperInstructions;
+      for (const agent of appServerAgents) {
+        const snapshot = getAdapterState<string>(previous, agent, 'developerInstructions');
+        if (snapshot !== undefined)
+          setAdapterState(fresh, agent, 'developerInstructions', snapshot);
+      }
+      exposeLegacyAdapterFields(fresh);
       if (previous.ownedTopicRoot) fresh.ownedTopicRoot = previous.ownedTopicRoot;
       this.save(fresh);
       this.save({ ...previous, status: 'closed' });
@@ -707,11 +910,9 @@ export class Store {
       );
       // The new native context must not replay previously collected group messages.
       const r = fresh.route,
-        through = this.db
-          .prepare(
-            'SELECT MAX(id) AS id FROM group_messages WHERE account=? AND chat=? AND thread=?',
-          )
-          .get(r.account, r.conversation, r.thread);
+        through = this.stmt(
+          'SELECT MAX(id) AS id FROM group_messages WHERE account=? AND chat=? AND thread=?',
+        ).get(r.account, r.conversation, r.thread);
       this.markGroupContext(fresh.id, Number(through?.id ?? 0));
       return fresh;
     });
@@ -721,8 +922,7 @@ export class Store {
     return this.replaceSessionWorkspace(previous, workspace);
   }
   replaceSessionWorkspace(previous: Session, workspace: string): Session {
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
+    return this.atomic(() => {
       if (this.current(previous.route)?.id !== previous.id) throw new Error('会话绑定已变化');
       const updated = { ...previous, workspace };
       this.save(updated);
@@ -737,12 +937,8 @@ export class Store {
         'system',
         `工作目录已从 ${previous.workspace} 切换至 ${workspace}；保留当前会话、原生上下文和设置，下一轮使用新目录。`,
       );
-      this.db.exec('COMMIT');
       return updated;
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
-    }
+    });
   }
   save(session: Session): void {
     const before = this.get(session.id),
@@ -752,60 +948,106 @@ export class Store {
       session.titleRevision = before.titleRevision;
     }
     try {
-      this.unit(() => {
+      this.atomic(() => {
         this.stages.sync(session, before);
+        // A later return to the old boundary must not resurrect a grant.
+        if (
+          before &&
+          (session.status === 'closed' ||
+            approvalBoundary(before, false) !== approvalBoundary(session, false))
+        )
+          this.approvals.invalidateBoundary(
+            session.id,
+            session.status === 'closed' ? null : approvalBoundary(session),
+          );
         session.updatedAt = Date.now();
-        this.db
-          .prepare('INSERT OR REPLACE INTO sessions VALUES (?,?,?,?)')
-          .run(session.id, session.routeKey, JSON.stringify(session), session.updatedAt);
-        this.syncInteractiveTasks(
+        this.stmt('INSERT OR REPLACE INTO sessions VALUES (?,?,?,?)').run(
           session.id,
-          before?.parentSessionId !== session.parentSessionId ||
-            before?.topicParentId !== session.topicParentId ||
-            before?.taskId !== session.taskId,
+          session.routeKey,
+          JSON.stringify(session),
+          session.updatedAt,
         );
+        const hierarchyChanged =
+          before?.parentSessionId !== session.parentSessionId ||
+          before?.topicParentId !== session.topicParentId ||
+          before?.taskId !== session.taskId;
+        if (
+          !before ||
+          hierarchyChanged ||
+          before.title !== session.title ||
+          before.status !== session.status ||
+          before.workspace !== session.workspace ||
+          before.agent !== session.agent
+        )
+          this.syncInteractiveTasks(session.id, hierarchyChanged);
+        this.changed();
       });
+      this.stageIds.set(session.id, session.currentStageId);
     } catch (error) {
       session.updatedAt = stamp;
       throw error;
     }
   }
   list(): Session[] {
-    return this.db
-      .prepare('SELECT data FROM sessions ORDER BY updated_at DESC')
+    return this.stmt('SELECT data FROM sessions ORDER BY updated_at DESC')
       .all()
-      .map((row) => JSON.parse(String(row.data)) as Session);
+      .map((row) => exposeLegacyAdapterFields(JSON.parse(String(row.data))));
+  }
+  updateEvent(id: number, text: string): void {
+    // A completion in the same millisecond as a poll must cross its strict at > cursor.
+    const row = this.stmt(
+      'UPDATE events SET text=?, at=max(at+1,?) WHERE id=? AND text<>? RETURNING session_id,type',
+    ).get(text, Math.max(Date.now(), this.transcriptWatermark + 1), id, text);
+    if (row)
+      this.changed({
+        kind: 'event',
+        sessionId: String(row.session_id),
+        eventId: id,
+        eventType: String(row.type),
+      });
+  }
+  private currentStageId(sessionId: string) {
+    if (!this.stageIds.has(sessionId)) {
+      const row = this.stmt(
+        "SELECT json_extract(data,'$.currentStageId') AS s FROM sessions WHERE id=?",
+      ).get(sessionId);
+      this.stageIds.set(sessionId, typeof row?.s === 'string' ? row.s : undefined);
+    }
+    return this.stageIds.get(sessionId);
   }
   event(sessionId: string, type: string, text: string): StoredEvent {
-    return this.unit(() => {
+    return this.atomic(() => {
       const at = Date.now(),
-        result = this.db
-          .prepare('INSERT INTO events(session_id,type,text,at,stage_id) VALUES (?,?,?,?,?)')
-          .run(sessionId, type, text, at, this.get(sessionId)?.currentStageId ?? null);
+        stageId = this.currentStageId(sessionId),
+        result = this.stmt(
+          'INSERT INTO events(session_id,type,text,at,stage_id) VALUES (?,?,?,?,?)',
+        ).run(sessionId, type, text, at, stageId ?? null);
       if (type === 'user') this.syncInteractiveTasks(sessionId);
+      this.changed({
+        kind: 'event',
+        sessionId,
+        eventId: Number(result.lastInsertRowid),
+        eventType: type,
+      });
       return {
         id: Number(result.lastInsertRowid),
         sessionId,
         type,
         text,
         at,
-        stageId: this.get(sessionId)?.currentStageId,
+        stageId,
       };
     });
   }
   reportEvidence(id: string, end: number) {
     const total = Number(
-      this.db
-        .prepare(
-          "SELECT count(*) AS n FROM events WHERE session_id=? AND id<=? AND type IN ('user','response','tool','system','context_reset','topic_progress','task_progress')",
-        )
-        .get(id, end)?.n ?? 0,
+      this.stmt(
+        "SELECT count(*) AS n FROM events WHERE session_id=? AND id<=? AND type IN ('user','response','tool','system','context_reset','topic_progress','task_progress')",
+      ).get(id, end)?.n ?? 0,
     );
-    const rows = this.db
-      .prepare(
-        "SELECT id,type,text,at FROM (SELECT id,type,text,at FROM events WHERE session_id=? AND id<=? AND type IN ('user','response','tool','system','context_reset','topic_progress','task_progress') ORDER BY id DESC LIMIT 200) ORDER BY id",
-      )
-      .all(id, end) as unknown as { id: number; type: string; text: string; at: number }[];
+    const rows = this.stmt(
+      "SELECT id,type,text,at FROM (SELECT id,type,text,at FROM events WHERE session_id=? AND id<=? AND type IN ('user','response','tool','system','context_reset','topic_progress','task_progress') ORDER BY id DESC LIMIT 200) ORDER BY id",
+    ).all(id, end) as unknown as { id: number; type: string; text: string; at: number }[];
     for (const r of rows)
       if (r.type === 'tool') {
         try {
@@ -855,9 +1097,8 @@ export class Store {
   // Seek the tail of each relevant event stream using events_session_type.
   // Polls, tool output and ordinary session metadata writes must not move a task.
   lastProgressAt(id: string): number | undefined {
-    const row = this.db
-      .prepare(
-        `
+    const row = this.stmt(
+      `
       WITH kinds(kind) AS (VALUES ('user'),('decision'),('stage_changed'),
         ('task_result_saved'),('topic_report_saved'),('handoff_received'),('session_reopened'))
       SELECT max((SELECT at FROM events WHERE session_id=? AND type=kind
@@ -865,60 +1106,97 @@ export class Store {
                        THEN coalesce(json_extract(text,'$.automatic'),0)=0 ELSE 1 END
                   ORDER BY id DESC LIMIT 1)) AS stamp FROM kinds
     `,
-      )
-      .get(id);
+    ).get(id);
     return row?.stamp == null ? undefined : Number(row.stamp);
   }
-  lastEventId(id: string): number {
-    return Number(
-      this.db.prepare('SELECT max(id) AS n FROM events WHERE session_id=?').get(id)?.n ?? 0,
+  progressBySession() {
+    // Match lastProgressAt even if the clock moved backwards between two events.
+    const rows = this.stmt(
+      `
+      WITH latest AS (
+        SELECT session_id,type,max(id) id FROM events
+        WHERE type IN ('user','decision','stage_changed','task_result_saved','topic_report_saved','handoff_received','session_reopened')
+          AND CASE WHEN type='decision' AND json_valid(text)
+            THEN coalesce(json_extract(text,'$.automatic'),0)=0 ELSE 1 END
+        GROUP BY session_id,type
+      )
+      SELECT session_id,max(at) AS stamp,max(at) FILTER (WHERE type='user') AS lastUser
+      FROM events WHERE id IN (SELECT id FROM latest) GROUP BY session_id
+    `,
+    ).all();
+    return new Map(
+      rows.map((row) => [
+        String(row.session_id),
+        {
+          stamp: Number(row.stamp),
+          lastUser: row.lastUser == null ? undefined : Number(row.lastUser),
+        },
+      ]),
     );
+  }
+  lastEventId(id: string): number {
+    return Number(this.stmt('SELECT max(id) AS n FROM events WHERE session_id=?').get(id)?.n ?? 0);
   }
   relayEvidenceId(id: string, endEventId = Number.MAX_SAFE_INTEGER): number {
     return Number(
-      this.db
-        .prepare(
-          `SELECT coalesce(max(id),0) n FROM events WHERE session_id=? AND id<=?
+      this.stmt(
+        `SELECT coalesce(max(id),0) n FROM events WHERE session_id=? AND id<=?
       AND type IN ('user','response','assistant','tool','agent_input','context_reset',
       'topic_progress','task_progress','topic_report_saved','task_result_saved',
       'handoff_received','session_reopened')`,
-        )
-        .get(id, endEventId)?.n,
+      ).get(id, endEventId)?.n,
     );
   }
   reportCutoff(id: string, after: number): number {
-    const opened = this.db
-      .prepare(
-        "SELECT min(id) AS n FROM events WHERE session_id=? AND id>? AND type='session_reopened'",
-      )
-      .get(id, after)?.n;
+    const opened = this.stmt(
+      "SELECT min(id) AS n FROM events WHERE session_id=? AND id>? AND type='session_reopened'",
+    ).get(id, after)?.n;
     return opened ? Number(opened) - 1 : this.lastEventId(id);
   }
   task(sessionId: string, position: 'first' | 'last' = 'last'): string | undefined {
-    const row = this.db
-      .prepare(
-        `SELECT text FROM events WHERE session_id=? AND type='user' ORDER BY id ${position === 'first' ? 'ASC' : 'DESC'} LIMIT 1`,
-      )
-      .get(sessionId);
+    const row = this.stmt(
+      `SELECT text FROM events WHERE session_id=? AND type='user' ORDER BY id ${position === 'first' ? 'ASC' : 'DESC'} LIMIT 1`,
+    ).get(sessionId);
     return row ? String(row.text) : undefined;
   }
   events(sessionId: string, limit = 200): StoredEvent[] {
-    return this.db
-      .prepare(
-        'SELECT * FROM (SELECT id, session_id as sessionId, stage_id AS stageId, type, text, at FROM events WHERE session_id=? ORDER BY id DESC LIMIT ?) ORDER BY id',
-      )
-      .all(sessionId, limit) as unknown as StoredEvent[];
+    return this.stmt(
+      'SELECT * FROM (SELECT id, session_id as sessionId, stage_id AS stageId, type, text, at FROM events WHERE session_id=? ORDER BY id DESC LIMIT ?) ORDER BY id',
+    ).all(sessionId, limit) as unknown as StoredEvent[];
+  }
+  eventsByTypes(
+    sessionId: string,
+    types: string[],
+    options: { afterId?: number; beforeId?: number; limit?: number } = {},
+  ): StoredEvent[] {
+    if (!types.length) return [];
+    const rows = this.stmt(
+      `SELECT id,session_id AS sessionId,stage_id AS stageId,type,text,at
+      FROM events INDEXED BY events_session_type
+      WHERE session_id=? AND type IN (${types.map(() => '?').join(',')}) AND id>? AND id<?
+      ORDER BY id DESC LIMIT ?`,
+    ).all(
+      sessionId,
+      ...types,
+      options.afterId ?? 0,
+      options.beforeId ?? Number.MAX_SAFE_INTEGER,
+      options.limit ?? 1000,
+    );
+    return rows.reverse() as unknown as StoredEvent[];
+  }
+  eventById(sessionId: string, eventId: number): StoredEvent | undefined {
+    return this.stmt(
+      'SELECT id, session_id AS sessionId, stage_id AS stageId, type, text, at FROM events WHERE session_id=? AND id=?',
+    ).get(sessionId, eventId) as StoredEvent | undefined;
   }
   handoffEvents(sessionId: string): StoredEvent[] {
-    return this.db
-      .prepare(
-        "SELECT id,session_id AS sessionId,stage_id AS stageId,type,text,at FROM events WHERE session_id=? AND type='handoff_received' ORDER BY id DESC LIMIT 100",
-      )
-      .all(sessionId) as unknown as StoredEvent[];
+    return this.stmt(
+      "SELECT id,session_id AS sessionId,stage_id AS stageId,type,text,at FROM events WHERE session_id=? AND type='handoff_received' ORDER BY id DESC LIMIT 100",
+    ).all(sessionId) as unknown as StoredEvent[];
   }
   // Page each indexed stream separately. Do not hold a SQLite cursor across search yields.
   *searchMessages(sessionId: string) {
-    const page = this.db.prepare(
+    const page = this.stmt(
       'SELECT id,text FROM events WHERE session_id=? AND type=? AND id<? ORDER BY id DESC LIMIT 100',
     );
     for (const type of ['user', 'assistant'] as const) {
@@ -933,46 +1211,63 @@ export class Store {
       }
     }
   }
+  private transcriptWatermark = 0;
   transcriptEvents(
     sessionId: string,
     before = Number.MAX_SAFE_INTEGER,
     limit = 120,
     stageId?: string,
+    delta?: { after: number; updatedAfter?: number; minId?: number },
   ): StoredEvent[] {
-    return this.db
-      .prepare(
-        `SELECT id,session_id AS sessionId,stage_id AS stageId,type,text,at FROM events
-      WHERE session_id=? AND id<? AND (? IS NULL OR stage_id=?) AND type IN ('user','assistant','tool','agent_tool','agent_input','error','decision','agent_run','topic_summary_input','task_report_read')
-      ORDER BY id DESC LIMIT ?`,
-      )
-      .all(
-        sessionId,
-        before,
-        stageId ?? null,
-        stageId ?? null,
-        limit + 1,
-      ) as unknown as StoredEvent[];
+    const range = delta
+      ? 'id>=? AND (id>? OR (at>? AND id>=?)) ORDER BY id ASC LIMIT 240'
+      : 'id<? ORDER BY id DESC LIMIT ?';
+    const rows = this.stmt(
+      `SELECT id,session_id AS sessionId,stage_id AS stageId,type,text,at FROM events ${stageId ? 'INDEXED BY events_session_stage_type' : ''}
+      WHERE session_id=? ${stageId ? 'AND stage_id=?' : ''} AND type IN ('user','assistant','tool','agent_tool','agent_input','error','decision','agent_run','topic_summary_input','task_report_read')
+      AND ${range}`,
+    ).all(
+      sessionId,
+      ...(stageId ? [stageId] : []),
+      ...(delta
+        ? [
+            delta.updatedAfter === undefined
+              ? delta.after + 1
+              : Math.min(delta.minId ?? 1, delta.after + 1),
+            delta.after,
+            delta.updatedAfter ?? Number.MAX_SAFE_INTEGER,
+            delta.minId ?? 1,
+          ]
+        : [before, limit + 1]),
+    ) as unknown as StoredEvent[];
+    for (const row of rows) this.transcriptWatermark = Math.max(this.transcriptWatermark, row.at);
+    // Only the full transcript needs the external payload. Keep previews if it has expired.
+    for (const row of rows) {
+      if (row.type !== 'agent_tool' || !row.text.includes('Blob"')) continue;
+      try {
+        const tool = JSON.parse(row.text);
+        restoreToolPayload(tool, this.blobs, 256 * 1024);
+        row.text = JSON.stringify(tool);
+      } catch {
+        // Preserve malformed legacy events verbatim.
+      }
+    }
+    return rows;
   }
   latestEvent(sessionId: string, type: string): StoredEvent | undefined {
-    return this.db
-      .prepare(
-        'SELECT id,session_id AS sessionId,stage_id AS stageId,type,text,at FROM events WHERE session_id=? AND type=? ORDER BY id DESC LIMIT 1',
-      )
-      .get(sessionId, type) as unknown as StoredEvent | undefined;
+    return this.stmt(
+      'SELECT id,session_id AS sessionId,stage_id AS stageId,type,text,at FROM events WHERE session_id=? AND type=? ORDER BY id DESC LIMIT 1',
+    ).get(sessionId, type) as unknown as StoredEvent | undefined;
   }
   planEvents(sessionId: string, limit: number, before?: number): StoredEvent[] {
-    return this.db
-      .prepare(
-        "WITH latest AS (SELECT id,session_id AS sessionId,stage_id AS stageId,type,text,at,row_number() OVER (PARTITION BY json_extract(text,'$.runId') ORDER BY id DESC) AS rank FROM events WHERE session_id=? AND type='agent_plan' AND json_valid(text) AND json_extract(text,'$.runId') IS NOT NULL) SELECT id,sessionId,stageId,type,text,at FROM latest WHERE rank=1 AND (? IS NULL OR id<?) ORDER BY id DESC LIMIT ?",
-      )
-      .all(sessionId, before ?? null, before ?? null, limit) as unknown as StoredEvent[];
+    return this.stmt(
+      "WITH latest AS (SELECT id,session_id AS sessionId,stage_id AS stageId,type,text,at,row_number() OVER (PARTITION BY json_extract(text,'$.runId') ORDER BY id DESC) AS rank FROM events WHERE session_id=? AND type='agent_plan' AND json_valid(text) AND json_extract(text,'$.runId') IS NOT NULL) SELECT id,sessionId,stageId,type,text,at FROM latest WHERE rank=1 AND (? IS NULL OR id<?) ORDER BY id DESC LIMIT ?",
+    ).all(sessionId, before ?? null, before ?? null, limit) as unknown as StoredEvent[];
   }
   planRunEvent(sessionId: string, runId: string): StoredEvent | undefined {
-    return this.db
-      .prepare(
-        "SELECT id,session_id AS sessionId,stage_id AS stageId,type,text,at FROM events WHERE session_id=? AND type='agent_run' AND json_valid(text) AND json_extract(text,'$.runId')=? ORDER BY id DESC LIMIT 1",
-      )
-      .get(sessionId, runId) as unknown as StoredEvent | undefined;
+    return this.stmt(
+      "SELECT id,session_id AS sessionId,stage_id AS stageId,type,text,at FROM events WHERE session_id=? AND type='agent_run' AND json_valid(text) AND json_extract(text,'$.runId')=? ORDER BY id DESC LIMIT 1",
+    ).get(sessionId, runId) as unknown as StoredEvent | undefined;
   }
   recordEvents(
     sessionId: string,
@@ -983,30 +1278,24 @@ export class Store {
       query.kind === 'tools'
         ? `WITH latest AS (SELECT id,session_id AS sessionId,type,text,at,row_number() OVER (PARTITION BY json_extract(text,'$.runId'),json_extract(text,'$.id') ORDER BY id DESC) AS rank FROM events WHERE session_id=? AND type='tool' AND json_valid(text) AND json_extract(text,'$.runId') IS NOT NULL AND json_extract(text,'$.id') IS NOT NULL) SELECT id,sessionId,type,text,at FROM latest WHERE rank=1 AND ${filter} ORDER BY id DESC LIMIT ?`
         : `SELECT id,session_id AS sessionId,stage_id AS stageId,type,text,at FROM events WHERE session_id=? AND type='interaction' AND json_valid(text) AND json_extract(text,'$.kind')='approval' AND ${filter} ORDER BY id DESC LIMIT ?`;
-    return this.db
-      .prepare(sql)
-      .all(
-        sessionId,
-        query.before ?? null,
-        query.before ?? null,
-        query.q,
-        query.q,
-        query.limit + 1,
-      ) as unknown as StoredEvent[];
+    return this.stmt(sql).all(
+      sessionId,
+      query.before ?? null,
+      query.before ?? null,
+      query.q,
+      query.q,
+      query.limit + 1,
+    ) as unknown as StoredEvent[];
   }
   interactionEvent(sessionId: string, id: string): StoredEvent | undefined {
-    return this.db
-      .prepare(
-        "SELECT id,session_id AS sessionId,stage_id AS stageId,type,text,at FROM events WHERE session_id=? AND type='interaction' AND json_valid(text) AND json_extract(text,'$.id')=? ORDER BY id DESC LIMIT 1",
-      )
-      .get(sessionId, id) as unknown as StoredEvent | undefined;
+    return this.stmt(
+      "SELECT id,session_id AS sessionId,stage_id AS stageId,type,text,at FROM events WHERE session_id=? AND type='interaction' AND json_valid(text) AND json_extract(text,'$.id')=? ORDER BY id DESC LIMIT 1",
+    ).get(sessionId, id) as unknown as StoredEvent | undefined;
   }
   interactionHistory(sessionId: string, id: string): StoredEvent[] {
-    return this.db
-      .prepare(
-        "SELECT id,session_id AS sessionId,stage_id AS stageId,type,text,at FROM events WHERE session_id=? AND type IN ('decision','interaction_timeout','interaction_closed') AND json_valid(text) AND json_extract(text,'$.id')=? ORDER BY id",
-      )
-      .all(sessionId, id) as unknown as StoredEvent[];
+    return this.stmt(
+      "SELECT id,session_id AS sessionId,stage_id AS stageId,type,text,at FROM events WHERE session_id=? AND type IN ('decision','interaction_timeout','interaction_closed') AND json_valid(text) AND json_extract(text,'$.id')=? ORDER BY id",
+    ).all(sessionId, id) as unknown as StoredEvent[];
   }
   recordGroupMessage(message: Incoming): void {
     const r = message.route;
@@ -1017,73 +1306,67 @@ export class Store {
       .filter(Boolean)
       .join('\n');
     const clipped = text.length > 1000 ? text.slice(0, 1000) + '…[截断]' : text;
-    this.db
-      .prepare(
-        'INSERT OR IGNORE INTO group_messages(account,chat,thread,message_id,sender,text,at) VALUES (?,?,?,?,?,?,?)',
-      )
-      .run(r.account, r.conversation, r.thread, message.id, r.sender, clipped, Date.now());
-    this.db.prepare('DELETE FROM group_messages WHERE at < ?').run(Date.now() - 86400_000);
-    this.db
-      .prepare(
-        'DELETE FROM group_messages WHERE account=? AND chat=? AND id NOT IN (SELECT id FROM group_messages WHERE account=? AND chat=? ORDER BY id DESC LIMIT 100)',
-      )
-      .run(r.account, r.conversation, r.account, r.conversation);
+    this.stmt(
+      'INSERT OR IGNORE INTO group_messages(account,chat,thread,message_id,sender,text,at) VALUES (?,?,?,?,?,?,?)',
+    ).run(r.account, r.conversation, r.thread, message.id, r.sender, clipped, Date.now());
+    this.stmt('DELETE FROM group_messages WHERE at < ?').run(Date.now() - 86400_000);
+    this.stmt(
+      'DELETE FROM group_messages WHERE account=? AND chat=? AND id NOT IN (SELECT id FROM group_messages WHERE account=? AND chat=? ORDER BY id DESC LIMIT 100)',
+    ).run(r.account, r.conversation, r.account, r.conversation);
   }
   groupContext(
     session: Session,
     message: Incoming,
   ): { through: number; records: { sender: string; text: string; at: number }[] } {
     const r = message.route;
-    const current = this.db
-      .prepare(
-        'SELECT id FROM group_messages WHERE account=? AND chat=? AND thread=? AND message_id=?',
-      )
-      .get(r.account, r.conversation, r.thread, message.id);
+    const current = this.stmt(
+      'SELECT id FROM group_messages WHERE account=? AND chat=? AND thread=? AND message_id=?',
+    ).get(r.account, r.conversation, r.thread, message.id);
     if (!current) return { through: 0, records: [] };
     const through = Number(current.id);
-    const last = this.db
-      .prepare('SELECT last_id FROM group_context_cursors WHERE session_id=?')
-      .get(session.id);
-    const records = this.db
-      .prepare(
-        'SELECT sender,text,at FROM (SELECT id,sender,text,at FROM group_messages WHERE account=? AND chat=? AND thread=? AND id>? AND id<? AND at>? ORDER BY id DESC LIMIT 20) ORDER BY id',
-      )
-      .all(
-        r.account,
-        r.conversation,
-        r.thread,
-        Number(last?.last_id ?? 0),
-        through,
-        Date.now() - 86400_000,
-      ) as unknown as { sender: string; text: string; at: number }[];
+    const last = this.stmt('SELECT last_id FROM group_context_cursors WHERE session_id=?').get(
+      session.id,
+    );
+    const records = this.stmt(
+      'SELECT sender,text,at FROM (SELECT id,sender,text,at FROM group_messages WHERE account=? AND chat=? AND thread=? AND id>? AND id<? AND at>? ORDER BY id DESC LIMIT 20) ORDER BY id',
+    ).all(
+      r.account,
+      r.conversation,
+      r.thread,
+      Number(last?.last_id ?? 0),
+      through,
+      Date.now() - 86400_000,
+    ) as unknown as { sender: string; text: string; at: number }[];
     return { through, records };
   }
   markGroupContext(id: string, through: number): void {
     if (through)
-      this.db
-        .prepare(
-          'INSERT INTO group_context_cursors VALUES (?,?) ON CONFLICT(session_id) DO UPDATE SET last_id=MAX(last_id,excluded.last_id)',
-        )
-        .run(id, through);
+      this.stmt(
+        'INSERT INTO group_context_cursors VALUES (?,?) ON CONFLICT(session_id) DO UPDATE SET last_id=MAX(last_id,excluded.last_id)',
+      ).run(id, through);
   }
   clearGroupContext(account: string, chat: string): void {
-    this.db.prepare('DELETE FROM group_messages WHERE account=? AND chat=?').run(account, chat);
+    this.stmt('DELETE FROM group_messages WHERE account=? AND chat=?').run(account, chat);
   }
   close(): void {
     clearInterval(this.receiptCleanup);
-    this.db.close();
+    this.stmts.clear();
+    this.stageIds.clear();
+    super.close();
   }
   card(sessionId: string): SessionCardRecord | undefined {
-    const row = this.db.prepare('SELECT data FROM session_cards WHERE session_id=?').get(sessionId);
+    const row = this.stmt('SELECT data FROM session_cards WHERE session_id=?').get(sessionId);
     return row ? (JSON.parse(String(row.data)) as SessionCardRecord) : undefined;
   }
   cardById(id: string): SessionCardRecord | undefined {
-    const row = this.db.prepare('SELECT data FROM session_cards WHERE id=?').get(id);
+    const row = this.stmt('SELECT data FROM session_cards WHERE id=?').get(id);
     return row ? (JSON.parse(String(row.data)) as SessionCardRecord) : undefined;
   }
   saveCard(card: SessionCardRecord): void {
-    this.db
-      .prepare('INSERT OR REPLACE INTO session_cards VALUES (?, ?, ?)')
-      .run(card.sessionId, card.id, JSON.stringify(card));
+    this.stmt('INSERT OR REPLACE INTO session_cards VALUES (?, ?, ?)').run(
+      card.sessionId,
+      card.id,
+      JSON.stringify(card),
+    );
   }
 }

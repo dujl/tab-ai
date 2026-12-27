@@ -1,3 +1,4 @@
+import type { ChannelState } from './lifecycle.js';
 import { managementView, sessionHomeButtons } from '../core/management-view.js';
 import { normalizeCardCallback } from './lark-menu-layout.js';
 import { updateLarkCard } from './lark-card-update.js';
@@ -11,6 +12,7 @@ import { type ChannelConfig, secret } from '../config.js';
 import {
   type Answer,
   type Channel,
+  type ChannelCapabilities,
   type Incoming,
   type Interaction,
   type InteractionDelivery,
@@ -42,6 +44,23 @@ import type { ManagementHandler, ManagementView } from '../core/types.js';
 export class LarkChannel implements Channel {
   readonly platform = 'lark' as const;
   readonly id: string;
+  readonly capabilities: ChannelCapabilities = {
+    acknowledgeMessage: true,
+    sendDocument: true,
+    checkGroupPermission: true,
+    managementCards: true,
+    managementFallback: true,
+    managementActions: true,
+    downloadAttachments: true,
+    recentAttachments: true,
+    referencedAttachments: false,
+    groupReferences: false,
+    sessionCloseNotice: true,
+    interactions: true,
+    topicEntries: true,
+    sessionCards: true,
+    toolCards: true,
+  };
   private client: Lark.Client;
   private socket: Lark.WSClient;
   private appId: string;
@@ -250,6 +269,7 @@ export class LarkChannel implements Channel {
     }
   }
   private connecting?: AbortController;
+  private onStateChange?: (state: ChannelState) => void;
   private approvalDetails: ApprovalDetailsDelivery;
   private sessionAction?: (click: SessionCardClick) => SessionCardView;
   onSessionAction(handler: (click: SessionCardClick) => SessionCardView): void {
@@ -447,7 +467,29 @@ export class LarkChannel implements Channel {
     };
     this.appId = options.appId;
     this.client = new Lark.Client(options);
-    this.socket = new Lark.WSClient(options);
+    this.socket = new Lark.WSClient({
+      ...options,
+      onReconnecting: () =>
+        this.onStateChange?.({
+          state: 'reconnecting',
+          at: Date.now(),
+          detail: '飞书连接已断开，正在重连',
+        }),
+      onReconnected: () =>
+        this.onStateChange?.({
+          state: 'ready',
+          at: Date.now(),
+          detail: '飞书连接已恢复',
+        }),
+      onError: (error) => {
+        channelError(this.id, error);
+        this.onStateChange?.({
+          state: 'error',
+          at: Date.now(),
+          detail: '飞书连接失败，请检查配置与网络',
+        });
+      },
+    });
   }
   async downloadAttachments(message: Incoming, session: Session) {
     return downloadAttachments(this.dataDir, message, session, async (ref, signal) => {
@@ -543,9 +585,13 @@ export class LarkChannel implements Channel {
       throw await larkResourceError(error, '飞书历史附件读取', this.appId);
     }
   }
-  async start(onMessage: (message: Incoming) => Promise<void>): Promise<void> {
+  async start(
+    onMessage: (message: Incoming) => Promise<void>,
+    onStateChange?: (state: ChannelState) => void,
+  ): Promise<void> {
     const controller = new AbortController();
     this.connecting = controller;
+    this.onStateChange = onStateChange;
     try {
       await this.socket.start({
         eventDispatcher: new Lark.EventDispatcher({}).register({
@@ -558,8 +604,8 @@ export class LarkChannel implements Channel {
                 this.config.groupModes,
               );
               if (message) await onMessage(message);
-            } catch {
-              channelError(this.id);
+            } catch (error) {
+              channelError(this.id, error);
             }
           },
           'card.action.trigger': async (raw: unknown) => {
@@ -567,12 +613,12 @@ export class LarkChannel implements Channel {
             const kind = (raw as { action?: { value?: { kind?: unknown } } })?.action?.value?.kind;
             if (kind === 'management') {
               const result = larkManagementAction(this.managementCards, raw);
-              if (result.run) void result.run().catch(() => channelError(this.id));
+              if (result.run) void result.run().catch((error) => channelError(this.id, error));
               return { toast: { type: result.ok ? 'success' : 'error', content: result.message } };
             }
             if (kind === 'session') return larkSessionAction(raw, this.sessionAction);
             const { details, navigation, ...response } = larkCardAction(this.cards, raw);
-            if (navigation) void navigation.run().catch(() => channelError(this.id));
+            if (navigation) void navigation.run().catch((error) => channelError(this.id, error));
             if (details && !this.approvalDetails.enqueue(details))
               return {
                 toast: {
@@ -591,7 +637,9 @@ export class LarkChannel implements Channel {
           throw new Error('Not connected');
         await delay(100, undefined, { signal: controller.signal });
       }
-    } catch {
+    } catch (error) {
+      this.onStateChange = undefined;
+      if (!controller.signal.aborted) channelError(this.id, error);
       this.socket.close();
       throw new Error(
         '飞书长连接未建立，请检查网络、应用发布状态，以及事件与回调是否配置为长连接。',
@@ -705,6 +753,7 @@ export class LarkChannel implements Channel {
     if (sent.code !== 0) throw Error('飞书交接文档发送未确认；未自动重试。');
   }
   async stop(): Promise<void> {
+    this.onStateChange = undefined;
     this.receiptsStopped = true;
     this.approvalDetails.stop();
     this.connecting?.abort();

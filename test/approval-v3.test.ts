@@ -28,9 +28,9 @@ test('a bound offer cannot be forged, silently extended to another directory, or
   const f = fixture();
   try {
     mkdirSync(join(f.dir, 'src'));
-    for (const name of ['a', 'b', 'src/c']) writeFileSync(join(f.dir, name), 'data');
+    for (const name of ['src/a', 'src/b', 'c']) writeFileSync(join(f.dir, name), 'data');
     f.agent.handler = async ({ hooks, signal }) => {
-      for (const name of ['a', 'b', 'src/c'])
+      for (const name of ['src/a', 'src/b', 'c'])
         await hooks.ask(read(join(f.dir, name), name), signal);
     };
     await f.manager.receive(incoming('go'));
@@ -45,10 +45,15 @@ test('a bound offer cannot be forged, silently extended to another directory, or
       scope: 'class',
       offerId: r.approvalOffer!.id,
     });
-    await until(() => f.manager.interactions().some((q) => q.detail.endsWith('src/c')));
+    await until(() => f.manager.interactions().some((q) => q.detail.endsWith('/c')));
     assert.equal(f.manager.approvalPolicyInfo(r.sessionId).grants.length, 1);
     const next = f.manager.interactions()[0]!;
     assert.match(next.approvalSummary!.caution!, /与已有授权不同/);
+    assert.equal(r.approvalRuleCount, 1);
+    assert.equal(next.approvalRuleCount, 2);
+    assert.deepEqual(f.store.approvals.promptCounts(r.sessionId), [
+      { rule: 'workspace-read', count: 2 },
+    ]);
     f.manager.answer(next.sessionId, next.id, { allow: false });
     await f.manager.idle();
     assert.equal(f.manager.approvalPolicyInfo(r.sessionId).grants.length, 0);
@@ -114,6 +119,10 @@ test('ordinary concurrent prompts share one reminder, urgent ones stay separate 
     await until(() => f.channel.sent.some((x) => x.text.includes('3 项待审批')));
     const pending = f.manager.interactions();
     assert.equal(pending.length, 4);
+    assert.deepEqual(f.store.approvals.promptCounts(pending[0]!.sessionId), [
+      { rule: 'workspace-read', count: 3 },
+      { rule: 'protected-data', count: 1 },
+    ]);
     const summaries = f.channel.sent.filter((x) => x.text.includes('/tab approve'));
     assert.equal(summaries.length, 2);
     await until(() => f.store.approvals.metrics(pending[0]!.sessionId).notices.length === 2);
@@ -136,7 +145,7 @@ test('ordinary concurrent prompts share one reminder, urgent ones stay separate 
   }
 });
 
-test('turn permission subsets preserve original targets, reject stale turns and never persist', async () => {
+test('one turn permission card applies all or none of the original targets, reject stale turns and never persist', async () => {
   const payload = {
     threadId: 't',
     turnId: 'u',
@@ -147,24 +156,36 @@ test('turn permission subsets preserve original targets, reject stale turns and 
       fileSystem: { read: ['/work/a'], write: ['/work/b'] },
     },
   };
-  const hooks = {
-    ask: async (r: any) => ({ allow: r.approvalSummary.operation.includes('读取') }),
-  } as any;
   for (const agent of ['codex', 'traecli'] as const) {
-    const { response, ids } = await requestTurnPermissions(
-      agent,
-      payload,
-      '1',
-      't',
-      'u',
-      hooks,
-      new AbortController().signal,
-    );
-    assert.equal(ids.length, 3);
-    assert.deepEqual(response, {
-      scope: 'turn',
-      permissions: { fileSystem: { read: ['/work/a'] } },
+    let calls = 0;
+    let allow = true;
+    const hooks: Parameters<typeof requestTurnPermissions>[5] = {
+      activity() {},
+      nativeId() {},
+      text() {},
+      async ask(r) {
+        calls++;
+        assert.equal(r.title, '申请本轮权限（共 3 项）');
+        assert.match(
+          r.approvalSummary!.facts[1]!.value,
+          /1. 读取 \/work\/a\n2. 写入 \/work\/b\n3. 通用网络访问/,
+        );
+        assert.ok(r.approvalEvidence?.requireHuman);
+        return { allow };
+      },
+    };
+    const request = (p: unknown) =>
+      requestTurnPermissions(agent, p, '1', 't', 'u', hooks, new AbortController().signal);
+    const { response, ids } = await request(payload);
+    assert.deepEqual(ids, [JSON.stringify(['turn-permissions', '1', 'all'])]);
+    assert.deepEqual(response, { scope: 'turn', permissions: payload.permissions });
+    allow = false;
+    assert.deepEqual((await request(payload)).response.permissions, {});
+    assert.deepEqual(await request({ ...payload, permissions: {} }), {
+      response: { permissions: {}, scope: 'turn' },
+      ids: [],
     });
+    assert.equal(calls, 2);
     for (const p of [
       { ...payload, turnId: 'old' },
       { ...payload, permissions: { network: { future: true } } },
@@ -184,7 +205,7 @@ test('paths must be real regular files and a moved target cannot be approved fro
     writeFileSync(join(f.dir, 'source'), 'data');
     linkSync(join(f.dir, 'source'), join(f.dir, 'linked'));
     symlinkSync(join(f.dir, 'missing'), join(f.dir, 'dangling'));
-    for (const name of ['not-found', 'linked', 'dangling', 'AGENTS.md', 'package.json']) {
+    for (const name of ['not-found', 'linked', 'dangling', '.env', 'auth.json']) {
       const risk = assessApproval(s, read(join(f.dir, name), name).approvalEvidence);
       assert.equal(risk.automatic, false);
       assert.equal(risk.scope, undefined);
@@ -288,9 +309,10 @@ test('grant controls require authentication and a fresh epoch, preserve pending 
   try {
     f.config.interactionTimeoutMs = 30000;
     f.config.approvalBatchMs = 0;
-    for (const name of ['a', 'b']) writeFileSync(join(f.dir, name), 'data');
+    mkdirSync(join(f.dir, 'src'));
+    for (const name of ['src/a', 'b']) writeFileSync(join(f.dir, name), 'data');
     f.agent.handler = async ({ hooks, signal }) => {
-      await Promise.all(['a', 'b'].map((n) => hooks.ask(read(join(f.dir, n), n), signal)));
+      await Promise.all(['src/a', 'b'].map((n) => hooks.ask(read(join(f.dir, n), n), signal)));
     };
     await f.manager.receive(incoming('go'));
     await until(() => f.manager.interactions().length === 2);
@@ -570,7 +592,7 @@ test('Pi denies implicit read access to protected files using the same path poli
     for (const path of ['a.txt', 'id_rsa', 'AGENTS.md', '.envrc', 'package.json', 'mcp.json']) {
       writeFileSync(join(f.dir, path), 'example');
       const result = await call({ input: { path }, toolName: 'read', toolCallId: path }, ctx);
-      assert.equal(!!result?.block, path !== 'a.txt', path);
+      assert.equal(!!result?.block, !['a.txt', 'AGENTS.md', 'package.json'].includes(path), path);
     }
   } finally {
     await f.cleanup();
@@ -629,6 +651,13 @@ test('literal reads require a bounded single file, immutable scope and no shell 
     }
     for (const command of [
       'cat notes.txt',
+      '/bin/cat notes.txt notes.txt',
+      '/usr/bin/head -n 201 notes.txt',
+    ]) {
+      assert.equal(risk(command).rule, 'workspace-read-command');
+      assert.equal(risk(command).automatic, true);
+    }
+    for (const command of [
       '/bin/cat link',
       '/bin/cat big.txt',
       '/bin/cat .env',
@@ -640,10 +669,8 @@ test('literal reads require a bounded single file, immutable scope and no shell 
       '/bin/cat notes.txt; touch p',
       '/bin/cat notes.txt\n',
       '/bin/cat notes.txt > x',
-      '/bin/cat notes.txt notes.txt',
       '/bin/cat -',
       '/bin/cat *',
-      '/usr/bin/head -n 201 notes.txt',
       '/usr/bin/tail -f notes.txt',
       '/usr/bin/wc -l /dev/zero',
       '/bin/cat missing',

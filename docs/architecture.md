@@ -34,7 +34,14 @@ flowchart TD
   REP --> DB
 ```
 
-`runtime.ts` 取得数据目录锁，建立 Store、Manager、适配器、连接器与 SetupService，启动认证网页和各独立 Channel。某连接器初始化失败不关闭网页或其他通道。`ready` 表示启动完成，不是持续健康探测。
+`runtime.ts` 取得数据目录锁，建立 Store、Manager、适配器、连接器与 SetupService，启动认证网页和各独立 Channel。某连接器初始化失败不关闭网页或其他通道。连接器启动成功后继续上报重连、恢复和错误状态。启动超时后丢弃该连接器的迟到回调。
+
+### 核心模块
+
+- `src/web/server.ts` 校验 Host、Origin 和访问令牌，分发健康检查、静态资源和 API 请求。`src/web/routes/*` 按 SSE、接入配置、聊天接续、通道、任务和会话拆分路由。`src/web/http.ts` 统一处理 JSON 请求与响应、`HttpError` 和静态资源。静态资源和 `/api/state` 支持 ETag 条件请求与 gzip 压缩，工作区文件仍按 Range 流式传输。
+- `src/core/manager.ts` 保留 `Manager` 入口。`src/core/manager/` 分别处理 Store 变更与事件订阅、任务节点批量操作、执行策略和交互审批。HTTP 批量接口与单节点操作共用同一套目标校验。
+- `src/core/continuity.ts` 的 `TaskContinuity` 协调聊天接续。`src/core/continuity/` 管理数据结构、授权与可见范围、确认凭据、卡片和通知队列。`ContinuityStore` 复用 Store 的 SQLite 连接与事务。重启时，发送中断的提醒标为未确认，避免重复投递。
+- 四个 IM 适配器通过 `ChannelCapabilities` 声明通道能力。`src/channels/capabilities.ts` 的 `channelCapabilities()` 对未声明能力的通道按方法推断。能力标记描述通道实现，具体请求仍需校验用户和平台权限。
 
 ## 消息与管理路由
 
@@ -87,7 +94,7 @@ Tasks 统一服务聊天、网页和任务工具。持久输入由并发、祖�
 
 SessionReports 在关闭、取消、提交成果时整理交付报告与有来源的经验。报告先持久化，等待源轮收尾后生成；下游依赖已验收成果及匹配报告，固定读取版本。生成失败可降级为明确标注的事实摘要，不重跑工作。
 
-重启将运行中 Session/TaskJob 标为中断或待核对；未开始输入可恢复，原生审批不能恢复成有效许可。待生成报告沿用原 ID/版本恢复。Store 构造执行恢复动作，线上只读检查不得另外实例化 Store。
+服务取得数据目录锁后，以 `{ recover: false }` 打开 Store，随即调用 `store.recover()`，再创建 Manager。恢复将运行中的 Session 和 TaskJob 标为中断或待核对。未开始的输入可恢复，待生成报告沿用原 ID 和版本，旧审批不会重新生效。线上只读检查使用 API 或只读 SQLite 连接。
 
 ## 权限与平台边界
 

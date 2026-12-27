@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { validateAnswer } from './interactions.js';
 import type { Store } from './store.js';
-import { AUTOMATIC_TASK_TURN_LIMIT, type TaskRecord } from './task-model.js';
+import { AUTOMATIC_TASK_TURN_LIMIT, isUserInputJob, type TaskRecord } from './task-model.js';
 import type { Tasks } from './tasks.js';
 import type { Answer, Interaction, Session } from './types.js';
 
@@ -146,8 +146,7 @@ export class TaskQuestions {
       job.questionBatch ||
       job.parentReport ||
       job.entry ||
-      job.key.startsWith(child.id + ':user:') ||
-      job.key.startsWith(child.id + ':resume:')
+      isUserInputJob(job)
     )
       return;
     const first = this.hop(child);
@@ -350,6 +349,7 @@ export class TaskQuestions {
     }
     // Only a reference is durable. Rebuild the prompt from live requests at dispatch.
     this.store.enqueueTask(owner.id, owner.id + ':questions:' + batch, '协调子任务提问', {
+      kind: 'question',
       questionBatch: batch,
     });
     this.tasks.kick();

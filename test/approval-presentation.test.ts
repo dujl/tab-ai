@@ -210,12 +210,13 @@ test('Feishu first card is compact; details callback is owner-bound, exact, and 
   const card = larkCard(p) as any,
     text = JSON.stringify(card);
   assert.match(text, /执行 Python 内联脚本/);
-  assert.ok(!text.includes('urllib.request'));
+  assert.ok(text.includes('urllib.request'));
+  assert.ok(!text.includes('urlopen'));
   assert.equal(card.elements[0].text.tag, 'plain_text');
   const actions = card.elements.find((e: any) => e.tag === 'action').actions;
   assert.deepEqual(
     actions.map((a: any) => a.value.action),
-    ['allow', 'deny', 'details'],
+    ['allow', 'deny'],
   );
   const payload = {
     operator: { open_id: 'alice' },
@@ -259,7 +260,8 @@ test('WeCom card presents operation, directory, target hosts and view-original a
   const p = prompt(request(script)),
     card = wecomCard(p);
   assert.equal(card.quote_area, undefined);
-  assert.match(card.sub_title_text!, /Python 内联脚本/);
+  assert.match(card.main_title!.title!, /Python 内联脚本/);
+  assert.match(card.sub_title_text!, /urllib.request/);
   assert.deepEqual(
     card.button_list!.map((b) => b.key),
     ['allow', 'deny', 'details'],
@@ -268,12 +270,12 @@ test('WeCom card presents operation, directory, target hosts and view-original a
   assert.equal(card.horizontal_content_list![0]!.value, '/work');
   assert.equal(card.horizontal_content_list![1]!.value, '/fallback');
   assert.match(JSON.stringify(card.horizontal_content_list), /api.example.com/);
-  assert.ok(!JSON.stringify(card).includes('urllib.request'));
+  assert.ok(!JSON.stringify(card).includes('urlopen'));
   p.status = '已拒绝本次操作';
   const closed = wecomCard(p);
   assert.equal(closed.card_type, 'text_notice');
   assert.equal(closed.button_list, undefined);
-  assert.match(closed.sub_title_text!, /Python/);
+  assert.match(closed.main_title!.title!, /Python/);
 });
 
 test('long Unicode commands are on demand; details reconstruct exact original with bounded transport chunks', async () => {
@@ -376,8 +378,8 @@ test('Feishu long approval details use original topic and exact text only after 
   assert.equal(sent.length, 1);
   const card = JSON.parse(sent[0].data.content),
     value = card.elements
-      .find((e: any) => e.tag === 'action')
-      .actions.find((a: any) => a.value.action === 'details').value;
+      .flatMap((e: any) => e.actions ?? [])
+      .find((a: any) => a.value.action === 'details').value;
   const response = await dispatcher.invoke(
     {
       schema: '2.0',
@@ -410,10 +412,12 @@ test('compact text/DingTalk summaries provide exact-request lookup; cross-conver
     text = interactionText(r);
   assert.match(text, /Python 内联脚本/);
   assert.match(text, /\/tab inspect/);
-  assert.ok(!text.includes('urllib.request'));
+  assert.ok(text.includes('urllib.request'));
+  assert.ok(!text.includes('urlopen'));
   const data = dingCardData(prompt(r));
   assert.match(data.body, /Python/);
-  assert.ok(!data.body.includes('urllib.request'));
+  assert.ok(data.body.includes('urllib.request'));
+  assert.ok(!data.body.includes('urlopen'));
   assert.match(data.hint, new RegExp(r.id));
   assert.equal(data.detailAction, 'details');
   const f = fixture();
@@ -508,8 +512,8 @@ test('Feishu acknowledges a view-original callback before slow transport complet
   await channel.sendInteraction(message, r, (_sender, a) => answers.push(a));
   const card = JSON.parse(sent[0].data.content),
     value = card.elements
-      .find((e: any) => e.tag === 'action')
-      .actions.find((a: any) => a.value.action === 'details').value;
+      .flatMap((e: any) => e.actions ?? [])
+      .find((a: any) => a.value.action === 'details').value;
   const callback = dispatcher.invoke(
     {
       schema: '2.0',
@@ -745,7 +749,7 @@ test('approval distinguishes native execution cwd from session default across ch
   const r = {
     ...request(),
     ...approvalPresentation(params, '/work/main', true),
-    approvalContext: { label: '按需审批', description: 'test' },
+    approvalContext: { label: '每次申请都问我', description: 'test' },
   };
   assert.deepEqual(params, before);
   assert.equal(r.approvalSections!.find((s) => s.label === '本次执行目录')!.value, params.cwd);

@@ -84,6 +84,7 @@ for (const file of files) {
 }
 const schemaSources = [
   'src/core/store.ts',
+  'src/core/continuity/store.ts',
   'src/core/report-store.ts',
   'src/core/approval-store.ts',
   'src/core/agent-stages.ts',

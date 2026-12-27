@@ -13,9 +13,6 @@ const labels = {
   active: '已启用',
   ended: '已结束',
   preparing: '准备中',
-  active: '已启用',
-  ended: '已结束',
-  preparing: '准备中',
   ready: '已就绪',
   running: '生成中',
   pending: '待生成',
@@ -34,7 +31,36 @@ export function relayKey(crypto = globalThis.crypto) {
   const h = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
 }
-export function showAgentRelay(api, sessionId, agents, onChange = () => {}) {
+export function relayConfirmation(stage, locked, accepted) {
+  if (locked) return { disabled: true, label: '正在接力…' };
+  if (stage.stale) return { disabled: true, label: '预览已过期' };
+  if (stage.report?.state === 'failed') return { disabled: true, label: '报告生成失败' };
+  if (stage.report?.state !== 'ready') return { disabled: true, label: '正在生成交接报告…' };
+  return {
+    disabled: stage.report.quality !== 'generated' && !accepted,
+    label: stage.transition?.continueTask ? '确认接力并继续任务' : '确认接力后等待输入',
+  };
+}
+
+export async function confirmRelay(api, sessionId, stageId, acceptFacts) {
+  const { stage } = await api(`/sessions/${sessionId}/relay`, {
+    action: 'confirm',
+    stageId,
+    acceptFacts,
+  });
+  if (stage?.id !== stageId || stage.sessionId !== sessionId || stage.state !== 'active')
+    throw Error('未能确认接力结果，请刷新查看当前 Agent。');
+  return stage;
+}
+
+export function relayInputHint(session, stages, agentName) {
+  if (session.status !== 'idle' || stages?.some((s) => s.state === 'preparing')) return '';
+  const current = stages?.find((s) => s.id === session.currentStageId && s.state === 'active');
+  if (current?.phase !== 'awaiting_input') return '';
+  return current.error || `已切换到 ${agentName}，发送下一条消息时会附上交接资料。`;
+}
+
+export function showAgentRelay(api, sessionId, agents, onChange = () => {}, currentAgent) {
   const agentNames = Object.fromEntries(agents.map((a) => [a.id, a.name]));
   const dialog = element('dialog'),
     title = element('h2', 'Agent 接力'),
@@ -59,12 +85,11 @@ export function showAgentRelay(api, sessionId, agents, onChange = () => {}) {
   dialog.className = 'relay-dialog';
   error.className = 'form-error';
   approvalNote.className = 'relay-approval-note';
-  approvalNote.className = 'relay-approval-note';
   error.setAttribute('role', 'alert');
   const label = (text, input) => {
     const l = element('label', text);
     if (input === instructions) l.className = 'relay-instructions';
-    if (input === continueTask) l.className = 'relay-check';
+    if (input.type === 'checkbox') l.className = 'relay-check';
     l.append(input);
     return l;
   };
@@ -73,6 +98,8 @@ export function showAgentRelay(api, sessionId, agents, onChange = () => {}) {
     o.value = a.id;
     agent.append(o);
   }
+  const preferred = currentAgent && agents.find((a) => a.id !== currentAgent);
+  if (preferred) agent.value = preferred.id;
   continueTask.type = 'checkbox';
   instructions.maxLength = 8000;
   instructions.rows = 3;
@@ -83,8 +110,12 @@ export function showAgentRelay(api, sessionId, agents, onChange = () => {}) {
     generation = 0,
     busy = false,
     loading = false,
+    confirming = false,
+    hasPreparing = false,
     stateSignature = '',
     timer;
+  const acceptedFacts = new Map();
+  const openQueues = new Set();
   const control = (text, fn, readOnly = false) => {
     const b = element('button', text);
     b.type = 'button';
@@ -104,11 +135,19 @@ export function showAgentRelay(api, sessionId, agents, onChange = () => {}) {
     error.textContent = '';
     prepare.disabled = true;
     try {
-      await fn();
+      const result = await fn();
+      if (result?.state === 'active') {
+        if (dialog.open) {
+          dialog.close();
+          onChange(result);
+        } else onChange();
+        return;
+      }
       await reload();
       onChange();
     } catch (e) {
       error.textContent = e.message;
+      if (dialog.open) error.scrollIntoView({ block: 'nearest' });
     } finally {
       busy = false;
       prepare.disabled = false;
@@ -142,8 +181,18 @@ export function showAgentRelay(api, sessionId, agents, onChange = () => {}) {
       );
       if (current !== generation || !dialog.open) return;
       models = data.models;
-      const inheritPolicy = element('option', '继承本会话执行策略（由目标 Agent 核验）');
+      const inheritPolicy = element(
+        'option',
+        data.carriedExecutionPolicy
+          ? '继承并自动适配本会话执行策略（推荐）'
+          : '使用目标 Agent 默认执行策略',
+      );
       inheritPolicy.value = '';
+      inheritPolicy.dataset.description =
+        data.policyAdjustedNote ||
+        (data.carriedExecutionPolicy
+          ? '将沿用并按目标 Agent 能力核验本会话执行策略；免审批不会自动延续。'
+          : '将使用目标 Agent 的默认审批与执行设置，旧阶段临时授权不继承。');
       approval.replaceChildren(inheritPolicy);
       for (const mode of data.approvalModes || []) {
         const option = element('option', mode.label);
@@ -169,18 +218,21 @@ export function showAgentRelay(api, sessionId, agents, onChange = () => {}) {
         model.replaceChildren(element('option', '模型读取失败'));
       }
     } finally {
-      if (current === generation) prepare.disabled = busy;
+      if (current === generation) prepare.disabled = busy || hasPreparing;
     }
   };
   async function reload() {
-    if (loading || !dialog.open) return;
+    if (loading || confirming || !dialog.open) return;
     loading = true;
     try {
       const data = await api(`/sessions/${sessionId}/relay`);
-      if (!dialog.open) return;
+      if (confirming || !dialog.open) return;
       const signature = JSON.stringify(data);
       if (signature === stateSignature) return;
       stateSignature = signature;
+      hasPreparing = data.stages.some((s) => s.state === 'preparing');
+      prepare.disabled = busy || hasPreparing;
+      prepare.title = hasPreparing ? '当前已有接力预览，请先在下方确认或取消' : '';
       list.replaceChildren();
       for (const stage of data.stages) {
         const section = element('section'),
@@ -199,15 +251,15 @@ export function showAgentRelay(api, sessionId, agents, onChange = () => {}) {
           ),
           element(
             'p',
-            `${labels[t?.phase] || stage.state} · ${stage.nativeId ? '原生上下文 ' + stage.nativeId : '原生上下文尚未启动'}`,
+            `${labels[t?.phase] || labels[stage.state] || stage.state} · ${stage.nativeId ? '原生上下文 ' + stage.nativeId : '原生上下文尚未启动'}`,
           ),
         );
         if (t?.error) section.append(element('p', t.error));
-        if (stage.state === 'preparing' && stage.approval)
+        if (stage.state === 'preparing' && (stage.executionLabel || stage.approval))
           section.append(
             element(
               'p',
-              `目标审批：${stage.approval.label}。${stage.approval.description} 旧阶段授权不继承。`,
+              `目标策略：${stage.executionLabel || stage.approval.label}。${t?.policyAdjustedNote || stage.approval?.description || ''} 旧阶段授权不继承。`,
             ),
           );
         if (t?.inputReceipt)
@@ -252,21 +304,40 @@ export function showAgentRelay(api, sessionId, agents, onChange = () => {}) {
         if (stage.state === 'preparing') {
           const facts = element('input');
           facts.type = 'checkbox';
-          if (stage.report?.quality === 'recorded_facts')
+          facts.checked = !!acceptedFacts.get(stage.id);
+          if (stage.report?.state === 'ready' && stage.report.quality !== 'generated')
             section.append(label('我已核对事实版报告，接受资料缺失与未验证项', facts));
-          const confirm = control(
-            t?.continueTask ? '确认接力并继续任务' : '确认接力后等待输入',
-            async () => {
-              if (stage.report.quality !== 'generated' && !facts.checked)
-                throw Error('请先核对并确认事实版报告');
-              await post({ action: 'confirm', stageId: stage.id, acceptFacts: facts.checked });
-            },
+          const retryReport =
+            stage.report &&
+            (stage.report.state === 'failed' ||
+              (stage.report.state === 'ready' && stage.report.quality !== 'generated'))
+              ? control('重新生成总结', () => post({ action: 'retry-report', stageId: stage.id }))
+              : undefined;
+          const cancel = control('取消接力预览', () =>
+            post({ action: 'cancel', stageId: stage.id }),
           );
-          confirm.disabled = data.locked || stage.stale || stage.report?.state !== 'ready';
-          section.append(
-            confirm,
-            control('取消接力预览', () => post({ action: 'cancel', stageId: stage.id })),
-          );
+          const confirm = control('', async () => {
+            confirming = true;
+            update();
+            try {
+              return await confirmRelay(api, sessionId, stage.id, facts.checked);
+            } finally {
+              confirming = false;
+              update();
+            }
+          });
+          confirm.className = 'primary';
+          const update = () => {
+            acceptedFacts.set(stage.id, facts.checked);
+            const state = relayConfirmation(stage, data.locked || confirming, facts.checked);
+            confirm.disabled = state.disabled;
+            confirm.textContent = state.label;
+            cancel.disabled = facts.disabled = data.locked || confirming;
+            if (retryReport) retryReport.disabled = data.locked || confirming;
+          };
+          facts.onchange = update;
+          update();
+          section.append(confirm, ...(retryReport ? [retryReport] : []), cancel);
         }
         if (stage.id === data.currentStageId && t?.phase === 'unconfirmed') {
           section.append(
@@ -284,6 +355,11 @@ export function showAgentRelay(api, sessionId, agents, onChange = () => {}) {
         }
         if (t?.queue?.length) {
           const q = element('details');
+          q.open = openQueues.has(stage.id);
+          q.ontoggle = () => {
+            if (q.open) openQueues.add(stage.id);
+            else openQueues.delete(stage.id);
+          };
           q.append(
             element(
               'summary',

@@ -1,3 +1,10 @@
+import {
+  detectWorkspaceConflicts,
+  groupNodesByWorkspace,
+  shiftSelectRange,
+  formatElapsed,
+} from './workbench-extras.js';
+import { confirmAction } from './action-dialog.js';
 import { taskPath } from './task-structure.js';
 import { appendMatch, compareMatches, matchGroup } from './history-search.js';
 
@@ -103,6 +110,8 @@ export function timeGroup(stamp, now = new Date()) {
   return day.toLocaleDateString('zh-CN', { year: 'numeric', month: 'long' });
 }
 export function createWorkNavigation({
+  api,
+  refresh,
   el,
   button,
   filter,
@@ -187,6 +196,127 @@ export function createWorkNavigation({
   }
   filter.before(tabs, tools);
   tools.append(pending, caption, foldHistory, clear, filter);
+  const unread = new Set(),
+    folded = new Set(),
+    selectedKeys = new Set();
+  let grouped = read('grouped') === 'true',
+    multi = false,
+    submitting = false,
+    anchor,
+    visible = [];
+  const group = button('按目录分组', () => {
+    grouped = !grouped;
+    save('grouped', String(grouped));
+    draw();
+  });
+  const selectMany = button('多选', () => setMulti(!multi));
+  const quick = button('一键归档已完成', () => submit('archive', completed()));
+  const actions = el('div', 'work-tools work-batch-tools');
+  actions.append(group, selectMany, quick);
+  tools.after(actions);
+  const batch = el('div', 'work-tools work-batch'),
+    summary = el('strong'),
+    feedback = el('div', 'work-batch-result');
+  feedback.setAttribute('role', 'status');
+  batch.hidden = true;
+  list.after(batch, feedback);
+  function completed() {
+    return [...current.tree.nodes.values()].filter(
+      (n) =>
+        n.session &&
+        !isArchived(n) &&
+        isHistory(n) &&
+        n.record.goalState !== 'user_review' &&
+        !['running', 'waiting', 'detached'].includes(n.session.status) &&
+        (n.task?.state === 'completed' || n.record.goalState === 'completed'),
+    );
+  }
+  function setMulti(value) {
+    multi = value;
+    anchor = undefined;
+    selectedKeys.clear();
+    feedback.textContent = '';
+    draw();
+  }
+  function updateBatch() {
+    selectMany.setAttribute('aria-pressed', String(multi));
+    selectMany.disabled = submitting;
+    quick.disabled = submitting || !completed().length;
+    batch.hidden = !multi;
+    summary.textContent = '已选 ' + selectedKeys.size + ' 项';
+    for (const b of batch.querySelectorAll('button'))
+      b.disabled = submitting || (!!b.dataset.action && !selectedKeys.size);
+  }
+  async function submit(action, nodes) {
+    if (submitting || !nodes.length) return;
+    if (
+      action === 'cancel' &&
+      !(await confirmAction(
+        '取消 ' + nodes.length + ' 项',
+        '编排任务及其下级将被取消，普通会话将关闭。',
+      ))
+    )
+      return;
+    submitting = true;
+    feedback.textContent = '处理中…';
+    draw();
+    const failures = [];
+    let sent = 0;
+    try {
+      while (sent < nodes.length) {
+        const chunk = nodes.slice(sent, sent + 100);
+        const targets = chunk.map((n) => ({ sessionId: n.session?.id, taskId: n.task?.id }));
+        const { results } = await api('/task-nodes/batch', { action, targets });
+        results.forEach((result, i) => {
+          if (result.ok) selectedKeys.delete(chunk[i].key);
+          else failures.push(chunk[i].title + ' · ' + result.error);
+        });
+        sent += chunk.length;
+      }
+      if (!failures.length) setMulti(false);
+      feedback.textContent = failures.length
+        ? '成功 ' +
+          (sent - failures.length) +
+          ' 项，失败 ' +
+          failures.length +
+          ' 项\n' +
+          failures.join('\n')
+        : '已处理 ' + sent + ' 项';
+    } catch (error) {
+      feedback.textContent = [...failures, error.message].join('\n');
+    } finally {
+      submitting = false;
+      draw();
+      await refresh();
+    }
+  }
+  batch.append(
+    summary,
+    button('全选当前', () => {
+      for (const n of visible) selectedKeys.add(n.key);
+      draw();
+    }),
+    button('退出多选', () => setMulti(false)),
+  );
+  for (const [action, label] of Object.entries({
+    archive: '归档',
+    pause: '暂停',
+    resume: '恢复',
+    cancel: '取消',
+  })) {
+    const b = button(label, () =>
+      submit(action, [...selectedKeys].map((key) => current.tree.nodes.get(key)).filter(Boolean)),
+    );
+    b.dataset.action = action;
+    batch.append(b);
+  }
+  function updateElapsed() {
+    for (const pill of list.querySelectorAll('[data-started-at]'))
+      pill.textContent = pill.dataset.tool + ' · ' + formatElapsed(Number(pill.dataset.startedAt));
+  }
+  window.setInterval(() => {
+    if (!document.hidden) updateElapsed();
+  }, 1000);
   function toggle(set, key, storage) {
     if (set.has(key)) set.delete(key);
     else set.add(key);
@@ -280,6 +410,12 @@ export function createWorkNavigation({
     }
     const hidden = new Set();
     const workChildren = (n) => n.children.filter((c) => !hidden.has(c.key));
+    visible = [];
+    const selectedSession = tree.nodes.get(selectedKey)?.session?.id;
+    unread.delete(selectedSession);
+    for (const key of selectedKeys) if (!tree.nodes.has(key)) selectedKeys.delete(key);
+    group.hidden = flat || !!archive;
+    group.setAttribute('aria-pressed', String(grouped));
     const out = [];
     if (error) out.push(el('p', 'empty-inline', error));
     let active,
@@ -295,6 +431,32 @@ export function createWorkNavigation({
       wrap.style.setProperty('--level', String(Math.min(depth, 5)));
       if (depth) wrap.classList.add('nested');
       if (selected) wrap.classList.add('selected');
+      if (!entry || entry.included) {
+        visible.push(n);
+        if (multi) {
+          const checkbox = el('input', 'work-check');
+          checkbox.type = 'checkbox';
+          checkbox.checked = selectedKeys.has(n.key);
+          checkbox.disabled = submitting;
+          checkbox.setAttribute('aria-label', '选择 ' + n.title);
+          checkbox.onclick = (e) => {
+            const range = e.shiftKey
+              ? shiftSelectRange(
+                  visible.map((item) => item.key),
+                  anchor,
+                  n.key,
+                )
+              : [n.key];
+            for (const key of range) {
+              if (checkbox.checked) selectedKeys.add(key);
+              else selectedKeys.delete(key);
+            }
+            if (!e.shiftKey || !anchor) anchor = n.key;
+            draw();
+          };
+          wrap.append(checkbox);
+        }
+      }
       if (isBranch) {
         const open = entry ? !collapsed.has(n.key) : expanded.has(n.key);
         const arrow = button(
@@ -351,8 +513,20 @@ export function createWorkNavigation({
       const suffix = el('span', 'work-time', tag);
       if (flat) suffix.title = new Date(recentAt(n)).toLocaleString('zh-CN');
       if (entry?.included && tag) suffix.title = new Date(historyAt(n)).toLocaleString('zh-CN');
+      if (unread.has(n.session?.id)) {
+        const dot = el('span', 'unread-dot');
+        dot.title = '有新进展';
+        top.append(dot);
+      }
       top.append(label, suffix);
       pick.append(top);
+      const run = n.session?.activeRun;
+      if (run && n.session.status === 'running') {
+        const pill = el('small', 'work-run');
+        pill.dataset.startedAt = run.startedAt;
+        pill.dataset.tool = run.tool || '运行中';
+        pick.append(pill);
+      }
       const queued = n.record.presentation?.queuedMessages;
       const detail = isArchived(n) ? '' : n.record.presentation?.detail;
       if (flat && isArchived(n)) pick.append(el('small', 'work-history-meta', status));
@@ -444,7 +618,37 @@ export function createWorkNavigation({
         row(n, d);
         if (expanded.has(n.key)) for (const c of workChildren(n)) walk(c, d + 1);
       }
-      for (const n of workRoots(tree, pins, selectedKey, hidden)) walk(n, 0);
+      const roots = workRoots(tree, pins, selectedKey, hidden).filter(
+        (n) => !attention || counts.has(n.key),
+      );
+      if (!grouped) for (const n of roots) walk(n, 0);
+      else {
+        const conflicts = detectWorkspaceConflicts(
+          [...tree.nodes.values()].map((n) => n.session).filter(Boolean),
+        );
+        for (const { workspace, nodes } of groupNodesByWorkspace(roots)) {
+          if (jump && nodes.includes(root)) folded.delete(workspace);
+          const closed = folded.has(workspace);
+          const header = button(
+            '',
+            () => {
+              toggle(folded, workspace);
+              draw();
+            },
+            'work-group',
+          );
+          header.title = workspace;
+          header.setAttribute('aria-expanded', String(!closed));
+          header.append(
+            el('span', '', (closed ? '› ' : '⌄ ') + workspace),
+            el('span', '', String(nodes.length)),
+          );
+          const writers = conflicts.get(workspace);
+          if (writers) header.append(el('span', 'work-conflict', '⚠ ' + writers + ' 个并发写入'));
+          out.push(header);
+          if (!closed) for (const n of nodes) walk(n, 0);
+        }
+      }
     }
     list.replaceChildren(
       ...(out.length
@@ -467,6 +671,8 @@ export function createWorkNavigation({
             ),
           ]),
     );
+    updateElapsed();
+    updateBatch();
     $('count').textContent = String(archive?.count ?? count);
     list.scrollTop = positions.get(scope) || 0;
     if (jump && active) {
@@ -484,6 +690,17 @@ export function createWorkNavigation({
     pin,
     locate,
     inTree: () => view === 'tree' && !current?.filtering && !attention,
+    jump(index) {
+      const node = visible.filter((n) => n.session)[index];
+      if (!node) return false;
+      choose(node);
+      return true;
+    },
+    markUnread(id) {
+      if (unread.has(id)) return;
+      unread.add(id);
+      draw();
+    },
     sidebar(data) {
       const previous = current?.tree.nodes.get(data.selectedKey);
       const next = data.tree.nodes.get(data.selectedKey);

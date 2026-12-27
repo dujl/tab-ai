@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
+import { assessApproval } from '../src/core/approval-risk.js';
 import { OpenCodeAdapter } from '../src/agents/opencode.js';
 import { OpenCodeServer } from '../src/agents/opencode-server.js';
 import { type AgentRun, type Interaction, type Session } from '../src/core/types.js';
@@ -137,6 +138,7 @@ test('OpenCode bridges native approvals/questions, deduplicates requests, handle
   try {
     await f.adapter.run(f.run);
     assert.equal(f.asks.length, 2);
+    assert.ok(f.asks.find((q) => q.kind === 'approval')?.approvalEvidence?.requireHuman);
     assert.deepEqual(f.texts, ['OpenCode answer']);
     const q = f.asks.find((q) => q.kind === 'question')!;
     assert.equal(q.questions![0]!.multiSelect, true);
@@ -362,4 +364,20 @@ test('OpenCode remembers only exact ranges inside one framework session and neve
     await f.adapter.close();
     f.cleanup();
   }
+});
+
+test('OpenCode replies once to a configured task bridge and evaluates bash patterns in the actual workspace', async (t) => {
+  const f = fixture('bridge');
+  t.after(f.cleanup);
+  await f.adapter.run({ ...f.run, taskBridge: { url: 'http://127.0.0.1:1234', token: 'test' } });
+  assert.equal(f.asks.length, 1);
+  const r = f.asks[0]!;
+  assert.equal(r.approvalEvidence?.command, 'git status');
+  assert.equal(r.approvalEvidence?.cwd, f.session.workspace);
+  assert.equal(r.approvalEvidence?.requireHuman, undefined);
+  assert.equal(assessApproval(f.session, r.approvalEvidence).automatic, true);
+  assert.match(r.detail, /git status/);
+  assert.deepEqual(f.requests().find((r) => r.path === '/permission/bridge/reply').body, {
+    reply: 'once',
+  });
 });

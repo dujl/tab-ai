@@ -586,3 +586,255 @@ test('recovery never replays a submission or a processing queue message without 
     await f.cleanup();
   }
 });
+
+test('relay controls wait for the report and require explicit consent for facts-only handoffs', async () => {
+  const { relayConfirmation } = await import('../src/web/public/agent-relay.js');
+  const t = {
+    report: { state: 'ready', quality: 'recorded_facts' },
+    transition: { continueTask: false },
+  };
+  assert.equal(relayConfirmation(t, false, false).disabled, true);
+  assert.deepEqual(relayConfirmation(t, false, true), {
+    disabled: false,
+    label: '确认接力后等待输入',
+  });
+  assert.deepEqual(relayConfirmation(t, true, true), { disabled: true, label: '正在接力…' });
+  assert.equal(relayConfirmation({ ...t, stale: true }, false, true).disabled, true);
+  assert.equal(relayConfirmation({ report: { state: 'pending' } }, false, true).disabled, true);
+  assert.deepEqual(
+    relayConfirmation(
+      { report: { state: 'ready', quality: 'generated' }, transition: { continueTask: true } },
+      false,
+      false,
+    ),
+    { disabled: false, label: '确认接力并继续任务' },
+  );
+});
+
+test('web relay returns an active stage, waits for input and attaches the report only to the first new message', async () => {
+  const { confirmRelay, relayInputHint } = await import('../src/web/public/agent-relay.js');
+  const f = setup(),
+    server = createDashboard(f.manager, 'test-token');
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  const base = 'http://127.0.0.1:' + (server.address() as any).port;
+  const api = async (path: string, body?: unknown) => {
+    const response = await fetch(base + '/api' + path, {
+      method: body ? 'POST' : 'GET',
+      headers: { Authorization: 'Bearer test-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  try {
+    const s = f.store.create(incoming('').route, 'agy', f.dir);
+    const preview = await f.manager.relay.prepare(s.id, {
+      agent: 'codex',
+      key: 'relay-idle',
+      continueTask: false,
+    });
+    await ready(f, preview.id);
+    const stage = await confirmRelay(api, s.id, preview.id, false);
+    assert.equal(stage.transition.phase, 'awaiting_input');
+    await assert.rejects(
+      confirmRelay(async () => ({ stage }), s.id, randomUUID(), false),
+      /未能确认/,
+    );
+    const hint = async () => {
+      const data = await api('/state');
+      return relayInputHint(
+        data.sessions.find((v: Session) => v.id === s.id),
+        data.agentStageStates[s.id],
+        'Codex',
+      );
+    };
+    assert.match(await hint(), /已切换到 Codex.*交接资料/);
+    assert.equal(f.agent.inputs.length, 0);
+    f.manager.submit(s.id, '核对上一轮');
+    await f.manager.idle();
+    assert.equal(await hint(), '');
+    assert.equal(f.agent.inputs[0]!.session.agent, 'codex');
+    assert.ok(f.agent.inputs[0]!.text.includes(stage.inputReportId));
+    f.manager.submit(s.id, '继续');
+    await f.manager.idle();
+    assert.ok(!f.agent.inputs[1]!.text.includes(stage.inputReportId));
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    await f.cleanup();
+  }
+});
+
+test('relay translates incompatible execution policies across agents, surfaces notes, and lets drafts switch cleanly', async () => {
+  const f = setup();
+  const capsByAgent = {
+    claude: {
+      presets: ['inherit', 'ask', 'risk', 'quiet'] as const,
+      boundaries: ['inherit', 'sandbox', 'unrestricted'] as const,
+      source: 'test',
+      detail: '',
+    },
+    pi: {
+      presets: ['ask'] as const,
+      boundaries: ['inherit'] as const,
+      source: 'test',
+      detail: '',
+    },
+  };
+  let capsCalls = 0;
+  let modelCalls = 0;
+  Object.assign(f.agent, {
+    async executionCapabilities(session: { agent: string }) {
+      capsCalls++;
+      return (capsByAgent as any)[session.agent] ?? capsByAgent.claude;
+    },
+    async models() {
+      modelCalls++;
+      return [{ id: 'm1', label: 'M1', efforts: [] }];
+    },
+  });
+  try {
+    // 1. Draft switch from default TRAE ({ risk, workspace }) to Claude and Pi
+    const draftTask = await f.manager.createDashboardTask({
+      key: 'trae-draft',
+      title: '草稿切换',
+      agent: 'traecli',
+    });
+    const draftId = draftTask.sessionId!;
+    assert.deepEqual(f.store.get(draftId)!.executionPolicy, {
+      version: 1,
+      preset: 'risk',
+      boundary: 'workspace',
+    });
+    const stageId = f.store.get(draftId)!.currentStageId!;
+    await f.manager.relay.switchDraft(draftId, 'claude', stageId, 0);
+    assert.equal(f.store.get(draftId)!.agent, 'claude');
+    assert.deepEqual(f.store.get(draftId)!.executionPolicy, {
+      version: 1,
+      preset: 'risk',
+      boundary: 'inherit',
+    });
+    await f.manager.relay.switchDraft(draftId, 'pi', stageId, 1);
+    assert.equal(f.store.get(draftId)!.agent, 'pi');
+    assert.deepEqual(f.store.get(draftId)!.executionPolicy, {
+      version: 1,
+      preset: 'ask',
+      boundary: 'inherit',
+    });
+
+    // 2. Active session relay from default TRAE -> Claude and Pi translates policy & populates note
+    const s = f.manager.createSession(incoming('', 'alice', 'relay-x'), 'traecli', f.dir);
+    s.nativeId = 'trae-native';
+    f.store.save(s);
+    const previewInfo = await f.manager.relay.targetPreview(s.id, 'pi');
+    assert.deepEqual(previewInfo.carriedExecutionPolicy, {
+      version: 1,
+      preset: 'ask',
+      boundary: 'inherit',
+    });
+    assert.match(previewInfo.policyAdjustedNote ?? '', /每次申请都问我/);
+    assert.match(previewInfo.policyAdjustedNote ?? '', /沿用默认范围/);
+
+    const beforeCaps = capsCalls;
+    const beforeModels = modelCalls;
+    const stage = await f.manager.relay.prepare(s.id, { agent: 'pi', key: 'trae-to-pi' });
+    await ready(f, stage.id);
+    await f.manager.relay.confirm(s.id, stage.id);
+    // Probe cache avoided re-invoking capabilities/models during prepare & confirm
+    assert.equal(capsCalls, beforeCaps);
+    assert.equal(modelCalls, beforeModels);
+    const active = f.store.get(s.id)!;
+    assert.equal(active.agent, 'pi');
+    assert.deepEqual(active.executionPolicy, { version: 1, preset: 'ask', boundary: 'inherit' });
+    assert.match(
+      f.store.stages.get(stage.id)!.transition!.policyAdjustedNote ?? '',
+      /每次申请都问我/,
+    );
+
+    // 3. First Pi turn uses mcp__tab_ai_tasks__task_report_read and includes richer inline brief
+    f.manager.submit(s.id, '继续处理');
+    await f.manager.idle();
+    const sent = f.agent.inputs.at(-1)!.text;
+    assert.match(sent, /mcp__tab_ai_tasks__task_report_read/);
+    assert.match(sent, /遗留事项：验证接口/);
+    assert.match(sent, /下一步：先读取规格，再核对产物/);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('relay report retry recovers from facts-only or failed reports and is not starved by busy runs', async () => {
+  const f = setup();
+  let failWriter = true;
+  (f.manager.reports as any).writer = {
+    async generate() {
+      if (failWriter) throw Error('writer temporarily down');
+      return draft('重试后生成的完整总结。');
+    },
+  };
+  try {
+    // Simulate maxConcurrentRuns unrelated active sessions occupying work slots
+    const limit = f.config.maxConcurrentRuns;
+    assert.ok(limit !== null);
+    const busy = (f.manager as any).active as Map<string, unknown>;
+    for (let i = 0; i < limit; i++) busy.set(`busy-${i}`, {});
+
+    const s = f.store.create(incoming('').route, 'codex', f.dir);
+    s.approvalControl = { mode: 'risk-based', revision: 1 };
+    f.store.save(s);
+
+    const stage = await f.manager.relay.prepare(s.id, { agent: 'claude', key: 'retry-report-key' });
+    await ready(f, stage.id);
+    const initialReport = f.store.reports.get(f.store.stages.get(stage.id)!.inputReportId!)!;
+    assert.equal(initialReport.quality, 'recorded_facts');
+
+    // Recover writer and retry report on the same preparing stage
+    failWriter = false;
+    f.manager.relay.retryReport(s.id, stage.id);
+    await until(() => {
+      const r = f.store.reports.get(initialReport.id);
+      return r?.state === 'ready' && r.quality === 'generated';
+    });
+    const regenerated = f.store.reports.get(initialReport.id)!;
+    assert.equal(regenerated.body?.summary, '重试后生成的完整总结。');
+
+    await f.manager.relay.confirm(s.id, stage.id);
+    // bindStage clears stale approvalControl mode when switching to native defaults
+    assert.equal(f.store.get(s.id)!.approvalControl?.mode, 'native');
+
+    // Clear fake busy slots so cleanup is smooth
+    for (let i = 0; i < limit; i++) busy.delete(`busy-${i}`);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('pre-submission preflight errors keep relay stage awaiting_input instead of locking unconfirmed', async () => {
+  const { AgentPreflightError } = await import('../src/core/types.js');
+  const f = setup();
+  try {
+    const s = f.store.create(incoming('').route, 'codex', f.dir);
+    const stage = await f.manager.relay.prepare(s.id, { agent: 'claude', key: 'preflight-safe' });
+    await ready(f, stage.id);
+    await f.manager.relay.confirm(s.id, stage.id);
+
+    f.agent.handler = async () => {
+      throw new AgentPreflightError('目标模型不可用；本轮未发送。');
+    };
+    f.manager.submit(s.id, '第一次尝试');
+    await f.manager.idle();
+    assert.equal(f.store.stages.get(stage.id)!.transition!.phase, 'awaiting_input');
+
+    // User can retry immediately without manual unconfirmed override
+    f.agent.handler = async (r) => {
+      r.hooks.nativeId('claude-ok');
+      r.hooks.input?.({ text: r.text, nativeId: 'claude-ok' });
+      r.hooks.inputAccepted?.({ nativeId: 'claude-ok', evidence: 'ok' });
+      r.hooks.text('执行成功');
+    };
+    f.manager.submit(s.id, '第二次尝试');
+    await f.manager.idle();
+    assert.equal(f.store.stages.get(stage.id)!.transition!.phase, 'submitted');
+  } finally {
+    await f.cleanup();
+  }
+});

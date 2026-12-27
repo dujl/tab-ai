@@ -273,7 +273,13 @@ export class TaskRecovery {
     } else {
       if (input.action === 'reconcile' && !input.text?.trim())
         throw Error('请提供已核对的执行结果和恢复位置，再继续任务。');
-      if (failure.kind === 'model' && taskExecutionKey(initial.s) === failure.executionKey) {
+      if (failure.kind === 'model' && initial.s.settings) {
+        // The composer has already saved the user's model and effort. Check
+        // the live catalog without replacing those settings or bumping revision.
+        const models = await this.settings.draftModels(initial.s.agent, initial.s.workspace);
+        check();
+        resolveAgentSettings(initial.s.settings, models);
+      } else if (failure.kind === 'model' && taskExecutionKey(initial.s) === failure.executionKey) {
         const diagnosis = await this.diagnose(caller, taskId);
         check();
         if (
@@ -336,6 +342,9 @@ export class TaskRecovery {
     return record;
   }
   private automaticFailures = new Set<string>();
+  retryingIds() {
+    return [...this.automaticFailures];
+  }
   retrying(failureId: string) {
     return this.automaticFailures.has(failureId);
   }

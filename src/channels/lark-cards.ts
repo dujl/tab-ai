@@ -1,5 +1,5 @@
 import { safeElicitationUrl } from '../core/mcp-elicitation.js';
-import { approvalOptions } from '../core/approval-decisions.js';
+import { primaryApprovalOptions, isTurnScope } from '../core/approval-decisions.js';
 import { z } from 'zod';
 import {
   cardBody,
@@ -19,7 +19,7 @@ export function larkCard(prompt: CardPrompt) {
   const expiry =
     prompt.request.expiresAt === undefined || prompt.status
       ? ''
-      : `\n有效期至 ${new Date(prompt.request.expiresAt).toLocaleTimeString('zh-CN', { timeZoneName: 'short' })}`;
+      : ` · 有效期至 ${new Date(prompt.request.expiresAt).toLocaleTimeString('zh-CN', { timeZoneName: 'short' })}`;
   const elements: object[] = [
     { tag: 'div', text: plain(prompt.question ? cardBody(prompt) : approvalCardText(prompt)) },
   ];
@@ -33,16 +33,16 @@ export function larkCard(prompt: CardPrompt) {
     });
   if (prompt.status) elements.push({ tag: 'div', text: plain(prompt.status) });
   else if (!prompt.question) {
-    const actions = [
-      ...approvalOptions(prompt.request).map((o) => ({
-        tag: 'button',
-        text: plain(o.label),
-        type: o.id === 'allow' ? 'primary' : o.id === 'deny' ? 'danger' : 'default',
-        value: { id: prompt.id, action: o.id },
-        ...(o.id === 'class' || o.id === 'session'
-          ? { confirm: { title: plain('确认授权范围？'), text: plain(o.description ?? '') } }
-          : {}),
-      })),
+    const decisions = primaryApprovalOptions(prompt.request).map((o) => ({
+      tag: 'button',
+      text: plain(o.label),
+      type: o.id === 'allow' ? 'primary' : o.id === 'deny' ? 'danger' : 'default',
+      value: { id: prompt.id, action: o.id },
+      ...(isTurnScope(o.id) || o.id === 'session'
+        ? { confirm: { title: plain('确认授权范围？'), text: plain(o.description ?? '') } }
+        : {}),
+    }));
+    const utilities = [
       { tag: 'button', text: plain('查看完整请求'), value: { id: prompt.id, action: 'details' } },
       ...(prompt.canOpenExecutionPolicy
         ? [
@@ -55,8 +55,7 @@ export function larkCard(prompt: CardPrompt) {
           ]
         : []),
     ];
-    for (let i = 0; i < actions.length; i += 3)
-      elements.push({ tag: 'action', actions: actions.slice(i, i + 3) });
+    elements.push({ tag: 'action', actions: decisions }, { tag: 'action', actions: utilities });
   } else {
     const q = prompt.question,
       fields: object[] = [];
@@ -112,7 +111,7 @@ export function larkCard(prompt: CardPrompt) {
       plain(
         prompt.question
           ? `${cardHint}\n仅任务发起人可操作；${questionHint}${expiry}`
-          : `tab-ai 审批 · ${approvalReference(prompt)}\n授权范围以所选选项为准，仅此会话；超时不批准。摘要由程序提取，不是完整影响分析。完整原文：/tab inspect ${prompt.request.id}${expiry}`,
+          : `tab-ai 审批 · ${approvalReference(prompt)} · 超时不批准 · 完整原文：/tab inspect ${prompt.request.id}${expiry}`,
       ),
     ],
   });
@@ -146,6 +145,7 @@ const actionSchema = z.object({
         'session',
         'auto',
         'class',
+        'directory',
         'deny',
         'cancel',
         'submit',

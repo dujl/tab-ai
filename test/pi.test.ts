@@ -211,11 +211,16 @@ test('Pi approves the exact call once and keeps blocked tools and missing MCP di
       approvalResult: (_id, state) => receipts.push(state),
       async ask(request) {
         assert.equal(request.kind, 'approval');
-        assert.equal(request.approvalEvidence?.command, 'printf ok');
+        assert.equal(
+          request.approvalEvidence?.command,
+          mode === 'deny tool' ? 'rm -rf output' : 'printf ok',
+        );
+        if (mode === 'deny tool')
+          assert.match(request.approvalSummary!.operation, /删除文件或目录/);
         assert.equal(request.approvalEvidence?.toolId, 'shell');
         assert.deepEqual(
           request.approvalOptions?.map(({ id }) => id),
-          ['allow', 'deny', 'cancel'],
+          ['allow', 'deny'],
         );
         assert.doesNotMatch(request.detail, /TEST_SENSITIVE_VALUE/);
         if (mode === 'timeout tool') throw new Error('approval deadline');

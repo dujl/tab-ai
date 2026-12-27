@@ -49,6 +49,18 @@
         </button>
       </nav>
       <div class="app-tools">
+        <button
+          id="global-inbox-launch"
+          type="button"
+          title="全局审批与待办 (⌘.)"
+          aria-controls="global-inbox-drawer"
+          aria-expanded="false"
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M18 9a6 6 0 0 0-12 0c0 6-3 6-3 8h18c0-2-3-2-3-8M10 20a2 2 0 0 0 4 0" />
+          </svg>
+          <span class="inbox-label">待处理</span><span id="global-inbox-count" hidden></span>
+        </button>
         <label class="work-lookup work-only" title="搜索任务或对话">
           <svg viewBox="0 0 24 24" aria-hidden="true">
             <circle cx="10" cy="10" r="7" />
@@ -94,6 +106,24 @@
         </a>
       </div>
     </div>
+    <aside id="global-inbox-drawer" class="global-inbox-drawer" aria-label="全局审批与待办" hidden>
+      <div class="inbox-header">
+        <div class="inbox-title">
+          <h2>待处理中心</h2>
+          <span id="global-inbox-summary" role="status"></span>
+          <button id="global-inbox-close" type="button" aria-label="关闭待处理中心">×</button>
+        </div>
+        <p>J/K 切换 · A 允许 · D 拒绝 · Enter 跳转 · Esc 关闭</p>
+        <div id="global-inbox-filters" role="group" aria-label="筛选待处理事项">
+          <button type="button" data-kind="all" aria-pressed="true">全部</button>
+          <button type="button" data-kind="approval" aria-pressed="false">审批</button>
+          <button type="button" data-kind="question" aria-pressed="false">提问</button>
+          <button type="button" data-kind="review" aria-pressed="false">待验收</button>
+        </div>
+      </div>
+      <div id="global-inbox-list" role="list" aria-label="待处理事项"></div>
+      <p id="global-inbox-empty" tabindex="-1">暂无待处理事项</p>
+    </aside>
     <div class="shell">
       <aside id="work-sidebar">
         <div class="new-actions"><button id="new" class="primary wide">＋ 新建任务</button></div>
@@ -231,7 +261,7 @@
               type="search"
               maxlength="200"
               placeholder="审批 ID、轮次 ID、工具 ID 或关键词"
-            /><button id="approval-policy-open" type="button">审批策略 / 清除授权</button
+            /><button id="approval-policy-open" type="button">任务权限</button
             ><button id="records-refresh" type="button">刷新记录</button>
           </div>
           <p id="records-usage" class="footnote"></p>
@@ -282,8 +312,8 @@
             hidden
           >
             <span id="approval-policy-feedback-text"></span>
-            <button id="approval-policy-feedback-open" type="button">查看策略</button>
-            <button id="approval-policy-feedback-close" type="button" aria-label="关闭审批策略提示">
+            <button id="approval-policy-feedback-open" type="button">查看任务权限</button>
+            <button id="approval-policy-feedback-close" type="button" aria-label="关闭任务权限提示">
               关闭提示
             </button>
           </div>
@@ -301,9 +331,9 @@
             </div>
           </div>
           <details class="session-tools">
-            <summary>任务设置 · 目录、审批、上下文与终端</summary>
+            <summary>任务设置 · 目录、权限、上下文与终端</summary>
             <div class="actions">
-              <button id="approval-policy-quick">审批策略</button>
+              <button id="approval-policy-quick">任务权限</button>
               <button id="workspace-settings">切换工作目录</button>
               <button id="reset-session">重置上下文</button>
               <button id="compact-session">压缩会话</button>
@@ -343,13 +373,14 @@
           <div id="task-recovery" class="task-recovery" role="status" hidden>
             <p id="task-recovery-text"></p>
             <button id="task-diagnose" type="button">查看诊断</button>
-            <select id="task-recovery-model" aria-label="修正任务模型" hidden></select>
-            <label id="task-recovery-label" for="task-recovery-evidence" hidden></label>
+            <label id="task-recovery-label" for="task-recovery-evidence" hidden
+              >登录或授权变更说明（必填）</label
+            >
             <textarea
               id="task-recovery-evidence"
-              placeholder="已核对的结果、产物与恢复位置"
+              placeholder="说明已完成的登录或授权配置变更，再检查并继续"
               maxlength="16000"
-              aria-describedby="task-recovery-validation"
+              aria-describedby="task-recovery-text task-recovery-validation"
               hidden
             ></textarea>
             <p id="task-recovery-validation" role="alert" hidden></p>
@@ -366,6 +397,17 @@
           </section>
           <section id="message-queue" aria-label="排队中的消息" hidden></section>
           <form id="composer">
+            <div id="child-created" role="status" hidden>
+              已创建子任务 <button type="button" id="child-open"></button>
+              <button id="child-dismiss" type="button" aria-label="关闭创建提示">×</button>
+            </div>
+            <div id="child-heading" hidden>
+              <strong>新建子任务</strong>
+              <span id="child-parent"></span>
+              <button id="child-back" type="button" title="返回当前对话，保留输入内容（Esc）">
+                返回对话 ×
+              </button>
+            </div>
             <div class="compose-info">
               <div id="compose-target" class="compose-target"></div>
               <span id="compose-hint" role="status">原文发送 · 不附加管理提示词</span>
@@ -377,57 +419,125 @@
               <button id="session-settings" type="button">
                 模型 / 思考 <span id="session-settings-summary">沿用原生配置</span>
               </button>
-              <button id="send" class="primary" type="submit">发送</button>
+              <div id="compose-actions">
+                <button
+                  id="child-new"
+                  type="button"
+                  aria-controls="child-tools"
+                  aria-expanded="false"
+                  hidden
+                >
+                  ＋ 子任务
+                </button>
+                <button
+                  id="queue-send"
+                  type="submit"
+                  title="当前轮结束后发送，可在队列中编辑或撤回（Tab）"
+                  hidden
+                >
+                  排队
+                </button>
+                <button id="send" class="primary" type="submit">发送</button>
+              </div>
             </div>
+            <div id="child-tools" hidden>
+              <button id="child-settings" type="button" aria-haspopup="dialog">更多设置</button>
+              <span id="child-defaults"></span>
+              <button id="child-queued" type="button" title="等已有工作结束后再开始">
+                排队执行
+              </button>
+              <button
+                id="child-parallel"
+                type="button"
+                class="primary"
+                title="有空闲名额即可开始（Enter）"
+              >
+                并行执行 ↗
+              </button>
+            </div>
+            <p id="child-error" class="form-error" role="alert" hidden></p>
           </form>
         </section>
       </main>
     </div>
-    <dialog id="approval-policy-dialog">
+    <dialog id="approval-policy-dialog" aria-labelledby="permission-title">
       <form id="approval-policy-form">
-        <h2>本会话执行与审批</h2>
-        <p id="approval-policy-target"></p>
-        <label>执行策略<select id="execution-preset"></select></label>
-        <p id="execution-description" role="status"></p>
-        <label id="execution-boundary-label"
-          >执行范围<select id="execution-boundary"></select
-        ></label>
-        <p id="execution-capabilities" class="footnote"></p>
-        <button id="execution-load" type="button">读取 / 刷新 Agent 能力</button>
-        <p id="execution-current" class="footnote"></p>
-        <details id="approval-advanced">
-          <summary>原生细项与现有审批设置</summary>
-          <label>审批方式<select id="approval-framework-mode"></select></label>
-          <p id="approval-policy-description" role="status"></p>
-          <p id="approval-policy-coverage" class="footnote"></p>
-          <section id="approval-native-settings">
-            <label
-              >配置来源<select id="approval-native-source">
-                <option value="inherit">沿用原生配置</option>
-                <option value="session">本会话指定</option>
-              </select></label
+        <div class="permission-title">
+          <h2 id="permission-title">任务权限</h2>
+          <span id="approval-policy-target"></span>
+        </div>
+        <div class="permission-body">
+          <div>
+            <fieldset id="permission-choices">
+              <legend>谁来决定？</legend>
+              <p>仅影响当前会话，已在等待的申请仍需单独处理。</p>
+              <div id="execution-preset"></div>
+            </fieldset>
+            <label id="execution-boundary-label"
+              >允许操作范围<select
+                id="execution-boundary"
+                aria-describedby="execution-description"
+              ></select
+            ></label>
+            <p id="execution-description"></p>
+            <div id="permission-summary"></div>
+            <details id="permission-advanced">
+              <summary>高级诊断与旧版兼容设置</summary>
+              <div id="permission-other"></div>
+              <section id="approval-advanced">
+                <label>审批方式<select id="approval-framework-mode"></select></label>
+                <p id="approval-policy-description" role="status"></p>
+                <p id="approval-policy-coverage" class="footnote"></p>
+                <section id="approval-native-settings">
+                  <label
+                    >配置来源<select id="approval-native-source">
+                      <option value="inherit">使用 Agent 默认设置</option>
+                      <option value="session">本会话指定</option>
+                    </select></label
+                  >
+                  <p id="approval-native-inherit" class="footnote">
+                    直接沿用，不需要再次选择；不会修改全局或项目设置。
+                  </p>
+                  <section id="approval-native-custom" hidden>
+                    <button id="approval-native-load" type="button">读取支持的原生选项</button>
+                    <label>本会话原生策略<select id="approval-policy-mode"></select></label>
+                    <p id="approval-native-description" class="footnote"></p>
+                  </section>
+                </section>
+              </section>
+              <p id="approval-native-effective"></p>
+              <p id="execution-capabilities"></p>
+              <button id="execution-load" type="button">重新检测 Agent 能力</button>
+            </details>
+            <p id="permission-preview" role="status"></p>
+            <label id="permission-warning" hidden
+              ><input type="checkbox" id="permission-ack" />我已了解权限变化及其风险</label
             >
-            <p id="approval-native-inherit" class="footnote">
-              直接沿用，不需要再次选择；不会修改全局或项目设置。
-            </p>
-            <section id="approval-native-custom" hidden>
-              <button id="approval-native-load" type="button">读取支持的原生选项</button>
-              <label>本会话原生策略<select id="approval-policy-mode"></select></label>
-              <p id="approval-native-description" class="footnote"></p>
+          </div>
+          <div class="permission-context">
+            <section>
+              <h3>当前会话</h3>
+              <p>工作目录</p>
+              <code id="permission-workspace"></code>
+              <p id="execution-current"></p>
+              <p id="permission-pending"></p>
+              <p id="permission-actual"></p>
+              <p id="permission-native-review" hidden></p>
+              <button type="button" id="permission-switch">切换工作目录</button>
             </section>
-          </section>
-        </details>
-        <section id="approval-grants" aria-live="polite"></section>
-        <p id="approval-native-effective" class="footnote"></p>
-        <p class="footnote">
-          仅影响本
-          Session。原生已放行的动作可能不经过框架；批准与执行成功分别记录。临时授权绑定执行阶段及工作区，可随时撤销，不写入共享配置。
-        </p>
+            <section aria-label="临时授权">
+              <div id="approval-grants" aria-live="polite"></div>
+              <button id="approval-policy-revoke" type="button">清除临时授权（保留策略）</button>
+            </section>
+            <section id="permission-directory-grants" aria-live="polite" hidden></section>
+            <section id="permission-history" hidden></section>
+          </div>
+        </div>
         <p id="approval-policy-error" class="form-error" role="alert"></p>
         <div class="dialog-actions">
-          <button id="approval-policy-cancel" type="button">关闭</button
-          ><button id="approval-policy-revoke" type="button">清除临时授权（保留策略）</button
-          ><button id="approval-policy-save" class="primary" type="submit">保存策略</button>
+          <span id="permission-timing"></span>
+          <button id="approval-policy-cancel" type="button">关闭</button>
+          <button id="approval-policy-save" class="primary" type="submit">保存设置</button>
         </div>
       </form>
     </dialog>
@@ -527,6 +637,21 @@
           <button type="button" id="work-cancel" aria-label="关闭新建任务">关闭</button>
         </div>
         <p id="work-context" class="footnote"></p>
+        <div class="work-template-bar">
+          <select id="work-create-template" aria-label="任务模板">
+            <option value="">选择模板…</option>
+          </select>
+          <input
+            id="work-template-name"
+            aria-label="模板名称"
+            maxlength="80"
+            placeholder="模板名称"
+          />
+          <button type="button" id="work-template-save">保存为模板</button>
+          <button type="button" id="work-template-update" disabled>更新模板</button>
+          <button type="button" id="work-template-delete" disabled>删除模板</button>
+        </div>
+        <p id="work-template-status" class="work-note" role="status"></p>
         <div class="work-fields">
           <label
             >工作目录或别名<input
@@ -565,8 +690,20 @@
           </div>
         </div>
         <p class="work-note" id="work-model-info" role="status"></p>
+        <label
+          >附加指令（可选）<textarea
+            id="work-create-instructions"
+            rows="2"
+            maxlength="4000"
+            placeholder="例如：请使用中文说明变更与验证结果"
+          ></textarea>
+        </label>
         <details id="work-extra">
-          <summary>标题与验收条件</summary>
+          <summary>标题、验收条件与执行策略</summary>
+          <div class="work-fields">
+            <label>执行策略<select id="work-policy"></select></label>
+            <label>执行范围<select id="work-boundary"></select></label>
+          </div>
           <label
             >任务标题（可选）<input
               id="work-name"
@@ -586,7 +723,29 @@
         <div class="dialog-actions">
           <button id="work-save" type="submit" value="defer">仅创建</button>
           <button id="work-next" type="submit" value="next">发送并新建</button>
+          <button
+            id="work-queue"
+            type="submit"
+            value="queued"
+            title="等父任务当前轮和已有子任务的排队、执行工作结束后启动"
+            hidden
+          >
+            排队执行
+          </button>
           <button id="work-start" class="primary" type="submit" value="start">创建并发送 ↗</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="queue-edit" aria-labelledby="queue-edit-title">
+      <form id="queue-edit-form">
+        <h2 id="queue-edit-title">编辑排队消息</h2>
+        <p class="footnote">保存后沿用原来的排队位置。编辑期间队列照常执行。</p>
+        <label for="queue-edit-text" class="sr-only">消息内容</label>
+        <textarea id="queue-edit-text" rows="6" required></textarea>
+        <p id="queue-edit-error" class="form-error" role="alert"></p>
+        <div class="dialog-actions">
+          <button id="queue-edit-cancel" type="button">取消</button>
+          <button id="queue-edit-save" class="primary" type="submit">保存修改</button>
         </div>
       </form>
     </dialog>

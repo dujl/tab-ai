@@ -43,8 +43,7 @@ const proposal = z
   })
   .strict();
 
-// A whole-turn grant is never represented as a one-command decision. Each
-// individually approved resource comes verbatim from the parsed native request.
+// Native permissions apply together for the remainder of this turn.
 export async function requestTurnPermissions(
   agent: Session['agent'],
   raw: unknown,
@@ -90,47 +89,44 @@ export async function requestTurnPermissions(
       },
     });
   if (parts.length > 12) throw Error('授权范围过大，请在原生终端核对');
-  const ids: string[] = [];
-  const choices = await Promise.all(
-    parts.map(async (part, i) => {
-      const id = JSON.stringify(['turn-permissions', rpcId, i]);
-      ids.push(id);
-      const answer = await hooks.ask(
-        {
-          kind: 'approval',
-          title: '申请本轮权限',
-          detail: JSON.stringify(p, null, 2),
-          approvalSummary: {
-            operation: '申请本轮权限 · ' + part.label,
-            facts: [
-              { label: '环境', value: p.environmentId ?? '当前原生环境' },
-              { label: '工作目录', value: p.cwd },
-            ],
-            caution: '授权会影响本轮后续操作。多项申请逐项决定，全部处理后统一提交。',
-          },
-          approvalOptions: [
-            { id: 'allow', label: '允许本轮此项' },
-            { id: 'deny', label: '拒绝此项' },
-          ],
-          approvalEvidence: {
-            ...approvalEvidence(agent, id, 'unknown', { ...p, index: i }, p.itemId),
-            requireHuman: '本轮新增权限，需本人逐项确认。',
-          },
-        },
-        signal,
-      );
-      return (
-        'allow' in answer &&
-        answer.allow &&
-        (!answer.scope || answer.scope === 'once') &&
-        !answer.cancel
-      );
-    }),
+  if (!parts.length) return { response: { permissions, scope: 'turn' as const }, ids: [] };
+  const id = JSON.stringify(['turn-permissions', rpcId, 'all']);
+  const single = parts.length === 1;
+  const answer = await hooks.ask(
+    {
+      kind: 'approval',
+      title: single ? '申请本轮权限' : `申请本轮权限（共 ${parts.length} 项）`,
+      detail: JSON.stringify(p, null, 2),
+      approvalSummary: {
+        operation: single ? '申请本轮权限 · ' + parts[0]!.label : `申请本轮 ${parts.length} 项权限`,
+        facts: [
+          { label: '工作目录', value: p.cwd },
+          { label: '申请项', value: parts.map((part, i) => `${i + 1}. ${part.label}`).join('\n') },
+          ...(p.environmentId && p.environmentId !== 'local'
+            ? [{ label: '环境', value: p.environmentId }]
+            : []),
+        ],
+        caution: '批准后，所有列出的权限将对本轮后续操作生效。',
+      },
+      approvalOptions: [
+        { id: 'allow', label: single ? '允许本轮此项' : '允许本轮全部' },
+        { id: 'deny', label: '拒绝' },
+      ],
+      approvalEvidence: {
+        ...approvalEvidence(agent, id, 'unknown', p, p.itemId),
+        requireHuman: '本轮新增权限，需本人确认。',
+      },
+    },
+    signal,
   );
   signal.throwIfAborted();
-  choices.forEach((yes, i) => {
-    if (yes) parts[i]!.apply();
-  });
+  if (
+    'allow' in answer &&
+    answer.allow &&
+    !answer.cancel &&
+    (!answer.scope || answer.scope === 'once')
+  )
+    for (const part of parts) part.apply();
   if (Object.keys(files).length) permissions.fileSystem = files;
-  return { response: { permissions, scope: 'turn' as const }, ids };
+  return { response: { permissions, scope: 'turn' as const }, ids: [id] };
 }

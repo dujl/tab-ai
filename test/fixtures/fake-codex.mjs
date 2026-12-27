@@ -159,7 +159,20 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     const text = message.params.input[0].text;
     mode = text;
     send({ method: 'turn/started', params: { turn: { id: 'turn-1', status: 'inProgress' } } });
-    if (text === 'file-approval-fixture') {
+    if (text.startsWith('command-context:')) {
+      send({
+        id: 'approval-1',
+        method: 'item/commandExecution/requestApproval',
+        params: {
+          threadId: 'native-test-1',
+          turnId: 'turn-1',
+          itemId: 'cmd-1',
+          cwd: process.cwd(),
+          command: '/bin/pwd',
+          ...JSON.parse(text.slice('command-context:'.length)),
+        },
+      });
+    } else if (text === 'file-approval-fixture') {
       const context = { threadId: 'native-test-1', turnId: 'turn-1' };
       send({
         method: 'item/started',

@@ -1,9 +1,13 @@
+import { AGENT_DESCRIPTORS } from './registry.js';
+import { isTaskBridgeToolName } from '../core/task-bridge.js';
+import { APP_VERSION } from '../version.js';
+import { stat } from 'node:fs/promises';
 import { nativeHelp } from './approval-capabilities.js';
 import type { ExecutionCapabilities } from '../core/execution-policy.js';
 import { approvalEvidence } from './approval-evidence.js';
 import { z } from 'zod';
 import { TASK_MCP_SERVER } from '../brand.js';
-import { approvalAction, approvalChoices } from '../core/approval-decisions.js';
+import { approvalAction, approvalChoices, isTurnScope } from '../core/approval-decisions.js';
 import {
   approvalPolicyContext,
   selectedApprovalPolicy,
@@ -12,7 +16,13 @@ import {
 import { agentPlanSchema } from '../core/agent-plans.js';
 import { validateValues } from '../core/interactions.js';
 import { agentInstructions } from '../core/channel-instructions.js';
-import { type AgentAdapter, type AgentModel, type AgentRun, type Session } from '../core/types.js';
+import {
+  AgentPreflightError,
+  type AgentAdapter,
+  type AgentModel,
+  type AgentRun,
+  type Session,
+} from '../core/types.js';
 import { approvalPresentation } from './approval.js';
 import { agentEnvironment } from './environment.js';
 import { RpcProcess, type RpcMessage } from './rpc.js';
@@ -213,10 +223,6 @@ function pendingQuestions(calls: Map<string, unknown>) {
   }));
 }
 
-const TASK_TOOL_PATTERN = new RegExp(
-  `^(?:Run\\s+)?(?:mcp_{1,2})?${TASK_MCP_SERVER}(?:_{1,2}|\\/|:|\\.)(?:task_(?:list|create|report|review|cancel|answer|escalate|progress|report_read|experience|diagnose|recover)|topic_report)$`,
-);
-
 function flattenSelectOptions(
   option?: ConfigOption,
 ): { value: string; name: string; description?: string | null }[] {
@@ -244,6 +250,19 @@ function findConfigOption(
     options.find((opt) => opt.category && categories.includes(opt.category)) ??
     options.find((opt) => ids.includes(opt.id))
   );
+}
+
+function availableModes(session: z.infer<typeof sessionResponseSchema>): string[] {
+  const option = findConfigOption(session.configOptions, ['mode'], ['mode']);
+  return option?.options
+    ? flattenSelectOptions(option).map(({ value }) => value)
+    : (session.modes?.availableModes?.map((m) => m.id) ?? []);
+}
+
+function agyMode(session: Session, modes: string[] = []) {
+  return session.executionPolicy?.preset === 'risk' && modes.includes('accept-edits')
+    ? 'accept-edits'
+    : nativeApprovalPolicy(session);
 }
 
 function extractModels(result: z.infer<typeof sessionResponseSchema>): AgentModel[] {
@@ -319,14 +338,16 @@ function requireAvailableModel(
   if (modelOption?.options === undefined && loaded.models?.availableModels === undefined) return;
   const catalogue = extractModels({ ...loaded, configOptions: options });
   if (!catalogue.length || loaded.models?.availableModels?.length === 0)
-    throw new Error('Antigravity CLI 未加载可用模型目录；本轮未发送。请刷新模型列表后重试。');
+    throw new AgentPreflightError(
+      'Antigravity CLI 未加载可用模型目录；本轮未发送。请刷新模型列表后重试。',
+    );
   const current =
     selected ??
     (typeof modelOption?.currentValue === 'string'
       ? modelOption.currentValue
       : loaded.models?.currentModelId);
   if (current && !catalogue.some((model) => model.id === current))
-    throw new Error(
+    throw new AgentPreflightError(
       'Antigravity CLI 当前模型不在可用模型目录中；本轮未发送。请在本会话模型设置中重新选择模型。',
     );
 }
@@ -350,9 +371,7 @@ function isTaskBridgeTool(toolCall: z.infer<typeof permissionRequestSchema>['too
     // over a task-looking display title.
     if (server !== undefined || tool !== undefined)
       return (
-        server === TASK_MCP_SERVER &&
-        typeof tool === 'string' &&
-        TASK_TOOL_PATTERN.test(`${server}__${tool}`)
+        server === TASK_MCP_SERVER && typeof tool === 'string' && isTaskBridgeToolName(tool, '')
       );
   }
   return false;
@@ -422,8 +441,13 @@ function permissionPayload(
 }
 
 export class AgyAdapter implements AgentAdapter {
-  readonly supportsPlans = true;
+  readonly supportsPlans = AGENT_DESCRIPTORS.agy.supports.plans;
   private grants = new ScopedGrants();
+  private discoverCache = new Map<
+    string,
+    { value: { models: AgentModel[]; modes: string[] }; at: number }
+  >();
+  private discoverInflight = new Map<string, Promise<{ models: AgentModel[]; modes: string[] }>>();
   constructor(
     private command = 'agy',
     private secretKeys: string[] = [],
@@ -446,7 +470,8 @@ export class AgyAdapter implements AgentAdapter {
     return {
       presets: [
         'inherit',
-        ...(modes.includes('default') ? (['ask', 'risk'] as const) : []),
+        ...(modes.includes('default') ? (['ask'] as const) : []),
+        ...(modes.includes('default') || modes.includes('accept-edits') ? (['risk'] as const) : []),
         ...(modes.includes('auto') ? (['native-auto'] as const) : []),
         ...(help.includes('--dangerously-skip-permissions') ? (['quiet'] as const) : []),
       ],
@@ -454,10 +479,7 @@ export class AgyAdapter implements AgentAdapter {
         'inherit',
         ...(help.includes('--sandbox') ? (['sandbox', 'unrestricted'] as const) : []),
       ],
-      unsupported: [
-        { preset: 'quiet', boundary: 'sandbox' },
-        { preset: 'native-auto', boundary: 'unrestricted' },
-      ],
+      unsupported: [{ preset: 'native-auto', boundary: 'unrestricted' }],
       source: 'AGY ACP help + session options',
       detail:
         'ACP 启动参数可跳过权限询问；原生沙箱提供终端限制。启动参数已设置不等于原生报告了完整执行边界。',
@@ -465,6 +487,7 @@ export class AgyAdapter implements AgentAdapter {
   }
   resumeCommand(session: Session): string[] {
     verifyAgyPolicy(session);
+    const policy = agyMode(session, session.nativeApprovalState?.modes);
     return [
       this.command,
       ...(session.nativeId ? ['--resume', session.nativeId] : []),
@@ -476,10 +499,7 @@ export class AgyAdapter implements AgentAdapter {
           : []),
       ...(session.settings ? ['--model', session.settings.model] : []),
       ...(session.settings?.effort ? ['--effort', session.settings.effort] : []),
-      ...(nativeApprovalPolicy(session) &&
-      ['accept-edits', 'auto', 'plan'].includes(nativeApprovalPolicy(session)!)
-        ? ['--mode', nativeApprovalPolicy(session)!]
-        : []),
+      ...(policy && ['accept-edits', 'auto', 'plan'].includes(policy) ? ['--mode', policy] : []),
     ];
   }
   private startRpc(cwd: string, session?: Session) {
@@ -508,7 +528,7 @@ export class AgyAdapter implements AgentAdapter {
     const raw = await rpc.request('initialize', {
       protocolVersion: 1,
       clientCapabilities: {},
-      clientInfo: { name: clientName, title: 'tab-ai', version: '0.4.0' },
+      clientInfo: { name: clientName, title: 'tab-ai', version: APP_VERSION },
     });
     const parsed = initializeResult.parse(raw);
     const caps = parsed.agentCapabilities;
@@ -526,48 +546,64 @@ export class AgyAdapter implements AgentAdapter {
   async models(session: Session, signal: AbortSignal): Promise<AgentModel[]> {
     return (await this.discover(session, signal)).models;
   }
+  private async discoverKey(workspace: string): Promise<string> {
+    try {
+      const info = await stat(this.command);
+      return JSON.stringify([workspace, this.command, info.ino, info.mtimeMs, info.size]);
+    } catch {
+      return JSON.stringify([workspace, this.command]);
+    }
+  }
   private async discover(session: Session, signal: AbortSignal) {
     signal.throwIfAborted();
-    const { rpc, diagnostics } = this.startRpc(session.workspace);
-    const abort = () => {
-      void rpc.close();
-    };
-    signal.addEventListener('abort', abort, { once: true });
-    let createdSessionId: string | undefined;
-    let supportsClose = false;
-    try {
-      const caps = await this.initialize(rpc, 'tab-ai-settings');
-      supportsClose = caps.supportsClose;
-      signal.throwIfAborted();
-      const created = sessionResponseSchema.parse(
-        await rpc.request('session/new', { cwd: session.workspace, mcpServers: [] }),
-      );
-      createdSessionId = created.sessionId;
-      const modes =
-        findConfigOption(created.configOptions, ['mode'], ['mode'])?.options?.flatMap((o) =>
-          'value' in o ? [String(o.value)] : [],
-        ) ??
-        created.modes?.availableModes?.map((m) => m.id) ??
-        [];
-      signal.throwIfAborted();
-      const catalog = extractModels(created);
-      if (!catalog.length)
-        throw new Error(diagnostics.failure()?.message ?? 'Antigravity CLI 未返回可用模型列表。');
-      return { models: catalog, modes };
-    } catch (error) {
-      const diagnostic = diagnostics.failure();
-      const failure = diagnostic?.terminal
-        ? diagnostic
-        : (agyFailure(error instanceof Error ? error.message : '') ?? diagnostic);
-      if (failure) throw new Error(failure.message);
-      throw error;
-    } finally {
-      signal.removeEventListener('abort', abort);
-      if (supportsClose && createdSessionId && !signal.aborted)
-        await rpc.request('session/close', { sessionId: createdSessionId }, 2000).catch(() => {});
-      await rpc.close();
-      diagnostics.close();
-    }
+    const key = await this.discoverKey(session.workspace);
+    const cached = this.discoverCache.get(key);
+    if (cached && Date.now() - cached.at < 5 * 60_000) return structuredClone(cached.value);
+    const existing = this.discoverInflight.get(key);
+    if (existing) return existing.then((value) => structuredClone(value));
+    const job = (async () => {
+      const { rpc, diagnostics } = this.startRpc(session.workspace);
+      const abort = () => {
+        void rpc.close();
+      };
+      signal.addEventListener('abort', abort, { once: true });
+      let createdSessionId: string | undefined;
+      let supportsClose = false;
+      try {
+        const caps = await this.initialize(rpc, 'tab-ai-settings');
+        supportsClose = caps.supportsClose;
+        signal.throwIfAborted();
+        const created = sessionResponseSchema.parse(
+          await rpc.request('session/new', { cwd: session.workspace, mcpServers: [] }),
+        );
+        createdSessionId = created.sessionId;
+        const modes = availableModes(created);
+        signal.throwIfAborted();
+        const catalog = extractModels(created);
+        if (!catalog.length)
+          throw new Error(diagnostics.failure()?.message ?? 'Antigravity CLI 未返回可用模型列表。');
+        const value = { models: catalog, modes };
+        this.discoverCache.set(key, { value, at: Date.now() });
+        return structuredClone(value);
+      } catch (error) {
+        const diagnostic = diagnostics.failure();
+        const failure = diagnostic?.terminal
+          ? diagnostic
+          : (agyFailure(error instanceof Error ? error.message : '') ?? diagnostic);
+        if (failure) throw new Error(failure.message);
+        throw error;
+      } finally {
+        signal.removeEventListener('abort', abort);
+        if (supportsClose && createdSessionId && !signal.aborted)
+          await rpc.request('session/close', { sessionId: createdSessionId }, 2000).catch(() => {});
+        await rpc.close();
+        diagnostics.close();
+      }
+    })().finally(() => {
+      if (this.discoverInflight.get(key) === job) this.discoverInflight.delete(key);
+    });
+    this.discoverInflight.set(key, job);
+    return job;
   }
   async run({ session, text, hooks, signal, taskBridge }: AgentRun): Promise<void> {
     signal.throwIfAborted();
@@ -702,6 +738,7 @@ export class AgyAdapter implements AgentAdapter {
         );
       const payload = permissionPayload(toolCall);
       const toolLabel = toolCall?.title || toolCall?.kind || '工具操作';
+      const preview = toolLabel.replace(/\s+/g, ' ').trim();
       const presentation = approvalPresentation(
         payload,
         session.workspace,
@@ -728,7 +765,13 @@ export class AgyAdapter implements AgentAdapter {
                     : toolCall?.kind === 'read'
                       ? 'read'
                       : 'unknown',
-                { ...payload, locations: toolCall?.locations },
+                {
+                  ...payload,
+                  locations: toolCall?.locations,
+                  ...(toolCall?.kind === 'execute' && !payload.cwd
+                    ? { cwd: session.workspace }
+                    : {}),
+                },
                 toolCall?.toolCallId,
                 toolLabel,
               ),
@@ -740,12 +783,12 @@ export class AgyAdapter implements AgentAdapter {
                 : {}),
               nativeGrantMatched: this.grants.has(session, range),
             },
-            title: `Antigravity CLI 请求：${toolLabel}`,
+            title: `Antigravity CLI 请求：${preview.length > 80 ? preview.slice(0, 79) + '…' : preview}`,
             ...presentation,
             approvalOptions: choices,
             approvalContext,
             ...(allowOnce && ['execute', 'edit'].includes(toolCall?.kind ?? '')
-              ? { approvalAutomation: 'agy-command-file' as const }
+              ? { approvalAutomation: AGENT_DESCRIPTORS.agy.approvalAutomationTag }
               : {}),
           },
           combined,
@@ -760,7 +803,7 @@ export class AgyAdapter implements AgentAdapter {
       }
       combined.throwIfAborted();
       const action = approvalAction(answer);
-      if (action === 'auto' || action === 'class' || !choices.some((c) => c.id === action))
+      if (action === 'auto' || isTurnScope(action) || !choices.some((c) => c.id === action))
         throw new Error('原生请求不支持此审批范围');
       if (action === 'session') this.grants.add(session, range);
       if (action === 'allow' || action === 'session') {
@@ -967,7 +1010,7 @@ export class AgyAdapter implements AgentAdapter {
 
       let currentConfigOptions = loaded.configOptions;
       requireAvailableModel(loaded, currentConfigOptions, session.settings?.model);
-      const policy = nativeApprovalPolicy(session);
+      const policy = agyMode(session, availableModes(loaded));
       if (policy) {
         const modeOption = findConfigOption(currentConfigOptions, ['mode'], ['mode']);
         if (modeOption) {
@@ -1033,13 +1076,13 @@ export class AgyAdapter implements AgentAdapter {
         modeOption &&
         modeOption.currentValue !== policy
       )
-        throw Error('AGY 未确认所选原生模式；未提交任务。');
+        throw new AgentPreflightError('AGY 未确认所选原生模式；未提交任务。');
       hooks.approvalState?.({
         agent: 'agy',
         ...(session.executionPolicy ? { verification: 'launch-configured' as const } : {}),
         nativeId: activeSessionId,
         policy: typeof modeOption?.currentValue === 'string' ? modeOption.currentValue : undefined,
-        modes: modeOption?.options?.flatMap((o) => ('value' in o ? [String(o.value)] : [])),
+        modes: availableModes({ ...loaded, configOptions: currentConfigOptions }),
       });
       hooks.input?.({
         text,
@@ -1171,9 +1214,6 @@ export class AgyAdapter implements AgentAdapter {
 
 function verifyAgyPolicy(session: Session) {
   const p = session.executionPolicy;
-  if (
-    (p?.preset === 'quiet' && p.boundary === 'sandbox') ||
-    (p?.preset === 'native-auto' && p.boundary === 'unrestricted')
-  )
-    throw Error('AGY 无法核验此审批与沙箱组合，未启动。');
+  if (p?.preset === 'native-auto' && p.boundary === 'unrestricted')
+    throw new AgentPreflightError('AGY 无法核验此审批与沙箱组合，未启动。');
 }

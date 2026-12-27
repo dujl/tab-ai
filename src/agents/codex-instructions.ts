@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { Session } from '../core/types.js';
+import { getAdapterState, setAdapterState, type Session } from '../core/types.js';
 import { agentInstructions } from '../core/channel-instructions.js';
 import type { RpcProcess } from './rpc.js';
 
@@ -12,14 +12,16 @@ export async function prepareAppServerInstructions(
   rpc: RpcProcess,
   provider: 'codex' | 'traecli',
 ): Promise<void> {
-  const key =
-    provider === 'traecli' ? 'traecliDeveloperInstructions' : 'codexDeveloperInstructions';
-  if (!agentInstructions(session) || session[key] !== undefined) return;
+  const key = 'developerInstructions';
+  if (!agentInstructions(session) || getAdapterState(session, provider, key) !== undefined) return;
   const loaded = z
     .object({ config: z.object({ developer_instructions: z.string().nullable().optional() }) })
     .parse(await rpc.request('config/read', { cwd: session.workspace, includeLayers: false }));
   // Existing snapshots are never rewritten or repeatedly appended to.
-  session[key] = [loaded.config.developer_instructions, session.instructions]
-    .filter(Boolean)
-    .join('\n\n');
+  setAdapterState(
+    session,
+    provider,
+    key,
+    [loaded.config.developer_instructions, session.instructions].filter(Boolean).join('\n\n'),
+  );
 }

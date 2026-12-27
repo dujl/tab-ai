@@ -220,7 +220,7 @@ test('relay validates and previews the target policy without inheriting source g
     await until(() => f.store.reports.get(stage.inputReportId!)?.state === 'ready');
     assert.match(
       f.manager.relay.view(source.id).stages.find((s) => s.id === stage.id)!.approval.label,
-      /原生自动/,
+      /交给 Agent 审查/,
     );
     await assert.rejects(
       f.manager.relay.prepare(source.id, {

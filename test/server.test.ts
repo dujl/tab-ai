@@ -135,7 +135,10 @@ test('dashboard session creation and message submission execute the selected nat
       headers: { Authorization: 'Bearer token' },
     }).then((r) => r.json())) as { type: string; text: string }[];
     assert.ok(events.some((e) => e.type === 'assistant' && e.text === `Answer: ${text}`));
-    assert.equal((await request('/sessions', { agent: 'codex', workspace: '/etc' })).status, 400);
+    assert.equal(
+      (await request('/sessions', { agent: 'codex', workspace: f.dir + '/missing' })).status,
+      400,
+    );
     assert.equal(
       (await request('/sessions', { agent: 'arbitrary-executable', workspace: 'default' })).status,
       400,

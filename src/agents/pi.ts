@@ -1,3 +1,4 @@
+import { AGENT_DESCRIPTORS } from './registry.js';
 import { existsSync } from 'node:fs';
 import { chown, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -172,15 +173,17 @@ export class PiAdapter implements AgentAdapter {
 
   async executionCapabilities() {
     return {
-      presets: ['ask'] as ['ask'],
+      presets: ['inherit', 'ask', 'risk'] as ['inherit', 'ask', 'risk'],
       boundaries: ['inherit'] as ['inherit'],
       source: 'Pi 执行前审批扩展',
-      detail: '命令、写入和其他有副作用或未知工具逐次确认。沙箱沿用运行环境。',
+      detail:
+        '支持人工确认和风险分级，沙箱沿用运行环境。' +
+        (this.runAs ? `使用独立系统账号 UID ${this.runAs.uid} 隔离执行。` : ''),
     };
   }
 
   async approvalModes() {
-    return ['on-request'];
+    return AGENT_DESCRIPTORS.pi.approvalModes().map((m) => m.id);
   }
 
   private async withRpc<T>(
@@ -274,7 +277,9 @@ export class PiAdapter implements AgentAdapter {
     const rpc = this.active.get(session.id);
     if (!rpc) return false;
     const result = await rpc.request('steer', { message: text });
-    return z.object({ disposition: z.literal('queued') }).safeParse(result).success;
+    // An unexpected response is not proof that the message was rejected.
+    z.object({ disposition: z.literal('queued') }).parse(result);
+    return true;
   }
 
   async run({ session, text, signal, hooks, taskBridge }: AgentRun): Promise<void> {
@@ -292,7 +297,7 @@ export class PiAdapter implements AgentAdapter {
       if (taskBridge) {
         instructions = [
           instructions,
-          'Pi 中 tab-ai 任务和话题工具以 mcp__tab_ai_tasks__ 为前缀，例如 task_report_read 对应 mcp__tab_ai_tasks__task_report_read。',
+          `Pi 中 tab-ai 任务和话题工具以 ${AGENT_DESCRIPTORS.pi.taskToolName('')} 为前缀，例如 task_report_read 对应 ${AGENT_DESCRIPTORS.pi.taskToolName('task_report_read')}。`,
         ]
           .filter(Boolean)
           .join('\n\n');

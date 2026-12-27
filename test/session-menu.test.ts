@@ -363,7 +363,7 @@ test('session information uses compact rows with native token placeholders, pres
     assert.ok(JSON.stringify(column.elements).includes('上下文：未上报'));
     assert.ok(JSON.stringify(column.elements).includes('状态：空闲'));
     assert.ok(JSON.stringify(column.elements).includes('Agent：Codex'));
-    assert.ok(JSON.stringify(column.elements).includes('审批：人工确认'));
+    assert.ok(JSON.stringify(column.elements).includes('审批：每次申请都问我'));
     assert.ok(!JSON.stringify(column.elements).includes('紧凑信息测试'));
     const detail = es.find(
       (e) => e.tag === 'collapsible_panel' && e.header?.title?.content.includes('更多信息'),

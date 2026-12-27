@@ -1,3 +1,4 @@
+import type { ChannelState } from './lifecycle.js';
 import { WecomMedia } from './wecom-media.js';
 import { WecomHistory } from './wecom-history.js';
 import { WSClient } from '@wecom/aibot-node-sdk';
@@ -5,6 +6,7 @@ import { type ChannelConfig, secret } from '../config.js';
 import {
   type Answer,
   type Channel,
+  type ChannelCapabilities,
   type Incoming,
   type Interaction,
   type InteractionDelivery,
@@ -42,7 +44,25 @@ export function wecomDiagnostic(message: unknown): string {
 export class WecomChannel implements Channel {
   readonly platform = 'wecom' as const;
   readonly id: string;
+  readonly capabilities: ChannelCapabilities = {
+    acknowledgeMessage: false,
+    sendDocument: false,
+    checkGroupPermission: false,
+    managementCards: true,
+    managementFallback: false,
+    managementActions: true,
+    downloadAttachments: true,
+    recentAttachments: true,
+    referencedAttachments: true,
+    groupReferences: true,
+    sessionCloseNotice: false,
+    interactions: true,
+    topicEntries: false,
+    sessionCards: false,
+    toolCards: false,
+  };
   private client: WSClient;
+  private stopped = false;
   private cards = new CardRegistry();
   private managementCards = new ManagementCards();
   onManagementAction(
@@ -117,13 +137,16 @@ export class WecomChannel implements Channel {
       logger: { debug() {}, info() {}, warn: diagnostic, error: diagnostic },
     });
   }
-  async start(onMessage: (message: Incoming) => Promise<void>): Promise<void> {
+  async start(
+    onMessage: (message: Incoming) => Promise<void>,
+    onStateChange?: (state: ChannelState) => void,
+  ): Promise<void> {
     for (const event of ['message.text', 'message.image', 'message.file', 'message.mixed'] as const)
       this.client.on(event, (frame) => {
         const message = normalizeWecom(frame.body, this.id, (route, value, type) =>
           this.media.register(route, value, type),
         );
-        if (message) void onMessage(message).catch(() => channelError(this.id));
+        if (message) void onMessage(message).catch((error) => channelError(this.id, error));
       });
     this.client.on('event.template_card_event', (frame) => {
       void (async () => {
@@ -197,9 +220,33 @@ export class WecomChannel implements Channel {
           });
           if (sent.errcode) throw Error('Callback notice rejected');
         }
-      })().catch(() => channelError(this.id));
+      })().catch((error) => channelError(this.id, error));
     });
-    this.client.on('error', () => channelError(this.id));
+    const reconnecting = () => {
+      if (!this.stopped)
+        onStateChange?.({
+          state: 'reconnecting',
+          at: Date.now(),
+          detail: '企业微信连接已断开，正在重连',
+        });
+    };
+    this.client.on('disconnected', reconnecting);
+    this.client.on('authenticated', () => {
+      if (!this.stopped)
+        onStateChange?.({ state: 'ready', at: Date.now(), detail: '企业微信已认证' });
+    });
+    this.client.on('error', (error) => {
+      if (this.stopped) return;
+      channelError(this.id, error);
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code === 'WS_AUTH_FAILURE_EXHAUSTED' || code === 'WS_RECONNECT_EXHAUSTED')
+        onStateChange?.({
+          state: 'error',
+          at: Date.now(),
+          detail: '企业微信认证或重连失败，请检查凭证与网络',
+        });
+      else reconnecting();
+    });
     await new Promise<void>((resolve, reject) => {
       const cleanup = () => {
         clearTimeout(timer);
@@ -320,6 +367,7 @@ export class WecomChannel implements Channel {
     }
   }
   async stop(): Promise<void> {
+    this.stopped = true;
     this.approvalDetails.stop();
     this.client.disconnect();
   }

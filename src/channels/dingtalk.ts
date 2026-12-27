@@ -1,3 +1,4 @@
+import type { ChannelState } from './lifecycle.js';
 import { DWClient, TOPIC_CARD, TOPIC_ROBOT } from 'dingtalk-stream';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
@@ -8,6 +9,7 @@ import { type ChannelConfig, secret } from '../config.js';
 import {
   type Answer,
   type Channel,
+  type ChannelCapabilities,
   type Incoming,
   type Interaction,
   type InteractionDelivery,
@@ -46,7 +48,25 @@ const recipientSchema = z.object({
 export class DingTalkChannel implements Channel {
   readonly platform = 'dingtalk' as const;
   readonly id: string;
+  readonly capabilities: ChannelCapabilities = {
+    acknowledgeMessage: false,
+    sendDocument: false,
+    checkGroupPermission: false,
+    managementCards: true,
+    managementFallback: false,
+    managementActions: false,
+    downloadAttachments: false,
+    recentAttachments: false,
+    referencedAttachments: false,
+    groupReferences: false,
+    sessionCloseNotice: false,
+    interactions: true,
+    topicEntries: false,
+    sessionCards: false,
+    toolCards: false,
+  };
   private client: DWClient;
+  private healthTimer?: NodeJS.Timeout;
   private cards = new CardRegistry();
   private cardTargets = new Map<
     string,
@@ -85,8 +105,8 @@ export class DingTalkChannel implements Channel {
           for (const [key, recipient] of entries)
             if (recipient.expires > Date.now()) this.cardRecipients.set(key, recipient);
         }
-      } catch {
-        channelError(this.id);
+      } catch (error) {
+        channelError(this.id, error);
       }
     }
     this.client = new DWClient({
@@ -99,7 +119,10 @@ export class DingTalkChannel implements Channel {
     // The SDK's default subscriptions array is shared between instances.
     this.client.config.subscriptions = [];
   }
-  async start(onMessage: (message: Incoming) => Promise<void>): Promise<void> {
+  async start(
+    onMessage: (message: Incoming) => Promise<void>,
+    onStateChange?: (state: ChannelState) => void,
+  ): Promise<void> {
     this.client.registerCallbackListener(TOPIC_ROBOT, (event) => {
       try {
         const raw = JSON.parse(event.data) as Record<string, unknown>;
@@ -131,8 +154,8 @@ export class DingTalkChannel implements Channel {
             // signed sessionWebhook or raw provider payload in this cache.
             try {
               if (this.recipientFile) atomicJson(this.recipientFile, [...this.cardRecipients]);
-            } catch {
-              channelError(this.id);
+            } catch (error) {
+              channelError(this.id, error);
             }
           }
           for (const [key, value] of this.replies)
@@ -151,17 +174,17 @@ export class DingTalkChannel implements Channel {
                 expires >= (this.replies.get(message.route.conversation)?.expires ?? 0)
               )
                 this.replies.set(message.route.conversation, { url, expires });
-            } catch {
+            } catch (error) {
               // Invalid/missing reply capabilities must not discard valid text.
-              channelError(this.id);
+              channelError(this.id, error);
             }
           }
           // Manager persists receipt and source before its first await. Robot
           // CALLBACKs are fire-and-forget; ACK does not guarantee redelivery.
-          void onMessage(message).catch(() => channelError(this.id));
+          void onMessage(message).catch((error) => channelError(this.id, error));
         }
-      } catch {
-        channelError(this.id);
+      } catch (error) {
+        channelError(this.id, error);
       }
       this.acknowledge(event.headers.messageId, { status: 'SUCCESS' });
     });
@@ -181,15 +204,36 @@ export class DingTalkChannel implements Channel {
             },
             cardUpdateOptions: { updatePrivateDataByKey: true },
           };
-      } catch {
-        channelError(this.id);
+      } catch (error) {
+        channelError(this.id, error);
       }
       this.acknowledge(event.headers.messageId, result);
     });
+    let connected = true;
+    const report = (value: boolean) => {
+      if (this.stopping.signal.aborted || value === connected) return;
+      connected = value;
+      onStateChange?.({
+        state: value ? 'ready' : 'reconnecting',
+        at: Date.now(),
+        detail: value ? '钉钉连接已恢复' : '钉钉连接已断开，正在重连',
+      });
+    };
+    this.client.on?.('close', () => report(false));
+    this.client.on?.('error', (error) => {
+      channelError(this.id, error);
+      report(false);
+    });
+    this.client.on?.('open', () => report(true));
     try {
       await this.client.connect();
       if (!this.client.connected) throw new Error('not connected');
-    } catch {
+      report(true);
+      // dingtalk-stream 2.x does not forward its WebSocket events to DWClient.
+      if (onStateChange && !this.stopping.signal.aborted)
+        this.healthTimer = setInterval(() => report(this.client.connected), 1000).unref();
+    } catch (error) {
+      channelError(this.id, error);
       this.client.disconnect();
       throw new Error('钉钉连接失败，请检查凭证、Stream 模式、应用发布状态和网络。');
     }
@@ -197,8 +241,8 @@ export class DingTalkChannel implements Channel {
   private acknowledge(messageId: string, result: object): void {
     try {
       this.client.socketCallBackResponse(messageId, result);
-    } catch {
-      channelError(this.id);
+    } catch (error) {
+      channelError(this.id, error);
     }
   }
   private async cardApi(
@@ -221,14 +265,15 @@ export class DingTalkChannel implements Channel {
     answer: (sender: string, answer: Answer) => void,
   ): Promise<InteractionDelivery | undefined> {
     if (request.elicitation) return; // Preserve complete form/link/decline semantics via text commands.
-    // The tenant template has allow/deny buttons only. Preserve every native
-    // choice through the text renderer when that template cannot represent it.
     if (request.kind === 'approval') {
       const choices = approvalOptions(request);
+      const ids = new Set(choices.map((o) => o.id));
       if (
-        choices.length !== 2 ||
-        !choices.some((o) => o.id === 'allow') ||
-        !choices.some((o) => o.id === 'deny')
+        !ids.has('allow') ||
+        !ids.has('deny') ||
+        ids.size !== choices.length ||
+        ids.size > 3 ||
+        choices.some((o) => !['allow', 'class', 'session', 'directory', 'deny'].includes(o.id))
       )
         return;
     }
@@ -424,6 +469,7 @@ export class DingTalkChannel implements Channel {
     );
   }
   async stop(): Promise<void> {
+    clearInterval(this.healthTimer);
     this.stopping.abort();
     this.approvalDetails.stop();
     this.client.disconnect();

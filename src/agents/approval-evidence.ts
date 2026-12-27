@@ -1,4 +1,4 @@
-import type { ApprovalEvidence } from '../core/approval-risk.js';
+import { nonLocalEnvironment, type ApprovalEvidence } from '../core/approval-risk.js';
 import type { AgentKind } from '../core/types.js';
 export function approvalEvidence(
   agent: AgentKind,
@@ -98,12 +98,12 @@ export function approvalEvidence(
       input.extraPermissions ||
       input.permissions
     ),
-    ...(typeof input.environmentId === 'string' ? { environmentId: input.environmentId } : {}),
+    ...(nonLocalEnvironment(input.environmentId) ? { environmentId: input.environmentId } : {}),
     incomplete:
       incomplete ||
       (input.changes !== undefined && !!path && !paths.includes(path)) ||
       (input.locations != null && !Array.isArray(input.locations)) ||
-      input.environmentId != null ||
+      nonLocalEnvironment(input.environmentId) ||
       (kind === 'command' && paths.length > 0) ||
       (kind !== 'command' &&
         [
@@ -150,7 +150,6 @@ export function approvalEvidence(
             /command|script|exec/i.test(key) &&
             input[key] != null,
         )) ||
-      (kind === 'edit' && agent === 'agy' && new Set(paths).size !== 1) ||
       aliasesConflict(['file_path', 'path', 'Path', 'TargetFile', 'AbsolutePath']) ||
       aliasesConflict(['command', 'CommandLine']) ||
       aliasesConflict(['cwd', 'Cwd']) ||

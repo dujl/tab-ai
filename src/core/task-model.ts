@@ -1,3 +1,4 @@
+import { dashboardInstructionsSchema } from './session-instructions.js';
 import { agentKindSchema } from './agent-kind.js';
 import { agentSettingsSchema } from './session-settings.js';
 import { reportDraftSchema } from './report-model.js';
@@ -65,6 +66,8 @@ export interface TaskRecord {
   workspace: string;
   sourceWorkspace?: string;
   dependencies: string[];
+  // One-time scheduling barrier. Only jobs already in the branch at submission count.
+  startAfterJobs?: string[];
   state: TaskState;
   revision: number;
   result?: TaskResult;
@@ -118,7 +121,29 @@ export function isTaskFollowUp(text: string): boolean {
 }
 export const LEGACY_TASK_TURN_LIMIT_ERROR = '自动执行已达到 40 轮上限，请人工检查任务范围。';
 
+export type TaskJobKind =
+  | 'initial'
+  | 'user'
+  | 'resume'
+  | 'report'
+  | 'progress'
+  | 'failure'
+  | 'rework'
+  | 'acceptance'
+  | 'advancement'
+  | 'control'
+  | 'question'
+  | 'other';
+
+export interface TaskJobDelivery {
+  childId: string;
+  kind: 'report' | 'progress' | 'failure';
+  version: string;
+}
+
 export interface TaskJob {
+  kind?: TaskJobKind;
+  delivery?: TaskJobDelivery;
   questionBatch?: string;
   followUp?: boolean;
   acceptance?: import('./task-acceptance.js').AcceptanceJob;
@@ -127,7 +152,14 @@ export interface TaskJob {
   supersededBy?: string;
   // Selected by the user to run next, without changing its creation time.
   priority?: boolean;
+  // Original scheduler slot (timestamp, SQLite rowid), swapped on reorder.
+  queueOrder?: [number, number];
+  queueRevision?: number;
+  // The first job represents the shared native turn. Each input keeps its own receipt.
+  mergedInto?: string;
+  // The first user message on a deferred task also carries its launch instructions.
   userText?: string;
+  objectiveFromMessage?: boolean;
   recoveryId?: string;
   recoveryTarget?: {
     sessionId: string;
@@ -168,6 +200,56 @@ export interface TaskJob {
     evidenceEventId: number;
   };
 }
+
+// Older rows encode the source child and delivery version in the idempotency key.
+export function taskJobDelivery(job: TaskJob): TaskJobDelivery | undefined {
+  if (job.delivery) return job.delivery;
+  if (job.kind && !['report', 'progress', 'failure'].includes(job.kind)) return;
+  const [, childId, kind, version] =
+    /^([a-f0-9-]{36}):([^:]+):([^:]+)(?::[^:]+)?$/.exec(job.key) ?? [];
+  if (childId && version && (kind === 'report' || kind === 'progress' || kind === 'failure'))
+    return { childId, kind, version };
+}
+
+// A legacy automatic delivery must not suppress a later explicit request.
+export function requestedTaskJobDelivery(job: TaskJob): TaskJobDelivery | undefined {
+  if (!job.delivery && !/:requested(?:-[^:]*)?$/.test(job.key)) return;
+  return taskJobDelivery(job);
+}
+
+export function inferTaskJobKind(job: TaskJob): TaskJobKind {
+  if (job.kind) return job.kind;
+  if (job.acceptance) return 'acceptance';
+  if (job.advancement) return 'advancement';
+  if (job.control) return 'control';
+  if (job.questionBatch) return 'question';
+  const delivery = taskJobDelivery(job);
+  if (delivery) return delivery.kind;
+  if (job.key === `${job.taskId}:initial`) return 'initial';
+  if (job.key?.startsWith(`${job.taskId}:user:`)) return 'user';
+  if (job.key?.startsWith(`${job.taskId}:resume:`)) return 'resume';
+  if (job.key?.startsWith(`${job.taskId}:rework:`)) return 'rework';
+  if (job.key?.startsWith(`${job.taskId}:questions:`)) return 'question';
+  if (job.key?.startsWith(`${job.taskId}:after-acceptance:`)) return 'advancement';
+  // Acceptance and control jobs are queued on the parent under the child's ID.
+  if (/^[^:]+:acceptance:/.test(job.key)) return 'acceptance';
+  if (/^[^:]+:control:/.test(job.key)) return 'control';
+  return 'other';
+}
+
+export function isInitialJob(job: TaskJob): boolean {
+  return inferTaskJobKind(job) === 'initial';
+}
+
+export function isUserInputJob(job: TaskJob): boolean {
+  const kind = inferTaskJobKind(job);
+  return kind === 'user' || kind === 'resume';
+}
+
+export function isUserMessageJob(job: TaskJob): boolean {
+  return inferTaskJobKind(job) === 'user';
+}
+
 export interface TaskBoard {
   current: TaskView;
   root: TaskView;
@@ -178,6 +260,7 @@ export interface TaskView extends TaskRecord {
   presentation?: import('./task-status.js').TaskPresentation;
   heldJobs: number;
 }
+export const childStartModeSchema = z.enum(['parallel', 'queued']);
 export const childTaskSchema = z
   .object({
     key: z
@@ -206,6 +289,11 @@ export const childTaskSchema = z
         'New children inherit the direct parent workspace unless workspace is explicitly specified. No automatic worktree or filesystem isolation.',
       ),
     dependencies: z.array(z.string().uuid()).max(12).default([]),
+    startMode: childStartModeSchema
+      .optional()
+      .describe(
+        '默认 parallel 并行执行。queued 等父任务当前轮和分支中已有的运行、排队工作结束，不要求验收。需要前置成果时使用 dependencies。',
+      ),
     start: z.boolean().default(true).describe('false 只建立子任务，等待用户后续输入再执行。'),
   })
   .strict();
@@ -213,6 +301,7 @@ export type ChildTaskInput = z.infer<typeof childTaskSchema>;
 export const rootTaskSchema = z
   .object({
     sourceSessionId: z.string().uuid(),
+    instructions: dashboardInstructionsSchema.optional(),
     key: z.string().min(1).max(200),
     title: z.string().min(1).max(60),
     objective: z.string().min(1).max(16000),

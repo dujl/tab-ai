@@ -1,3 +1,4 @@
+import type { ChannelState } from '../src/channels/lifecycle.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -24,7 +25,12 @@ class PairChannel implements Channel {
     this.id = config.id;
     this.platform = config.type;
   }
-  async start(callback: (message: Incoming) => Promise<void>) {
+  change?: (state: ChannelState) => void;
+  async start(
+    callback: (message: Incoming) => Promise<void>,
+    change?: (state: ChannelState) => void,
+  ) {
+    this.change = change;
     this.callback = callback;
   }
   async stop() {
@@ -54,6 +60,7 @@ function setupFixture(
     providers?: Partial<SetupProviders>;
     timeoutMs?: number;
     live?: boolean;
+    onStateChange?: (id: string, state: ChannelState) => void;
     onAdopt?: (config: ChannelConfig) => void;
   } = {},
 ) {
@@ -80,6 +87,7 @@ function setupFixture(
   };
   const service = new SetupService(file, {
     providers: fakeProviders,
+    onStateChange: overrides.onStateChange,
     timeoutMs: overrides.timeoutMs ?? 5000,
     channel: (config, resolver) => {
       assert.ok(
@@ -415,7 +423,11 @@ test('name migration counts legacy bots and deduplicates leftover drafts for com
   }
 });
 test('successful live setup reuses the tested connection and only routes tasks after activation', async () => {
-  const f = setupFixture({ live: true });
+  const updates: string[] = [];
+  const f = setupFixture({
+    live: true,
+    onStateChange: (id, state) => updates.push(id + '/' + state.state),
+  });
   try {
     const start = f.service.start({
         type: 'wecom',
@@ -428,11 +440,15 @@ test('successful live setup reuses the tested connection and only routes tasks a
     await channel.emit('untrusted task');
     assert.equal(f.received.length, 0);
     await channel.emit(ready.pairCommand!);
+    channel.change!({ state: 'ready', at: Date.now(), detail: '' });
+    assert.deepEqual(updates, []);
     await channel.emit('still unauthorized');
     assert.equal(f.received.length, 0);
     await f.service.confirm(start.id);
     assert.equal(f.adopted.length, 1);
     assert.equal(channel.stopped, false);
+    channel.change!({ state: 'reconnecting', at: Date.now(), detail: '' });
+    assert.deepEqual(updates, [channel.id + '/reconnecting']);
     await channel.emit('real task');
     assert.equal(f.received[0]!.text, 'real task');
     assert.equal(f.channels.length, 1);

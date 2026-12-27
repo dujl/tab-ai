@@ -48,9 +48,9 @@ test('approval scope is an explicit offered option, legacy allow/deny remain onc
       result = answer;
     }).cards[0]!;
   const serialized = JSON.stringify(larkCard(card));
-  assert.match(serialized, /本会话内允许/);
+  assert.match(serialized, /本会话允许此类/);
   assert.ok(!serialized.includes('永久允许'));
-  assert.match(JSON.stringify(wecomCard(card)), /本会话内允许/);
+  assert.match(JSON.stringify(wecomCard(card)), /本会话允许此类/);
   assert.equal(
     registry.submit(
       card.id,
@@ -70,7 +70,7 @@ test('approval scope is an explicit offered option, legacy allow/deny remain onc
   assert.deepEqual(result, { allow: true, scope: 'session' });
 });
 
-test('approval cards and text show actual scopes even without a summary; unsupported session grants are explained', () => {
+test('approval cards and text show actual scopes even without a summary; once-only grants stay concise', () => {
   const request: Interaction = {
     id: 'approval',
     sessionId: 'owner',
@@ -89,12 +89,11 @@ test('approval cards and text show actual scopes even without a summary; unsuppo
     JSON.stringify(wecomCard(card)),
   ]) {
     assert.match(text, /审批|策略/);
-    assert.match(text, /不是允许所有工具|并非所有工具/);
-    assert.match(text, /本会话内/);
+    assert.match(text, /本会话允许此类/);
   }
   const once = { ...request, approvalOptions: approvalChoices(false, true) };
-  assert.match(approvalSummaryText(once), /未提供会话内授权/);
-  assert.match(JSON.stringify(wecomCard({ ...card, request: once })), /不能扩大为允许所有/);
+  assert.match(approvalSummaryText(once), /仅按所选范围生效/);
+  assert.doesNotMatch(JSON.stringify(wecomCard({ ...card, request: once })), /本会话允许此类/);
   assert.ok(wecomCard(card).horizontal_content_list!.length <= 6);
   const granular = approvalPolicyContext(
     'codex',
@@ -143,7 +142,7 @@ test('Codex reports effective native policy on new approvals and preserves it in
     await run('other');
     assert.equal(contexts.length, 2);
     assert.deepEqual(contexts[0], contexts[1]);
-    assert.match(contexts[0]!.label, /按需申请/);
+    assert.match(contexts[0]!.label, /每次申请都问我/);
     assert.match(contexts[0]!.description, /原生当前生效/);
     assert.equal(s.approvalPolicy, undefined);
   } finally {
@@ -186,7 +185,7 @@ test('management policy choices include visible consequences and pending request
     await f.manager.receive(incoming('ask'));
     await until(() => f.manager.interactions().length === 1);
     const pending = f.manager.interactions()[0]!;
-    assert.match(pending.approvalContext!.label, /不询问/);
+    assert.match(pending.approvalContext!.label, /不再询问/);
     assert.match(pending.approvalContext!.description, /不是允许所有/);
     assert.ok(
       f.store
@@ -743,4 +742,110 @@ test('Dashboard cannot escalate a once-only native request by posting session sc
     await new Promise<void>((r) => server.close(() => r()));
     await f.cleanup();
   }
+});
+
+test('Codex sends the proposed prefix only on an explicit session decision, including object decisions', async (t) => {
+  const f = fixture();
+  const executable = join(f.dir, 'codex-test.mjs');
+  copyFileSync(new URL('./fixtures/fake-codex.mjs', import.meta.url), executable);
+  chmodSync(executable, 0o755);
+  const adapter = new CodexAdapter(executable);
+  t.after(async () => {
+    await adapter.close();
+    await f.cleanup();
+  });
+  const s = f.store.create(incoming('').route, 'codex', f.dir);
+  const prefix = ['tool', 'check'];
+  const choice = 'acceptWithExecpolicyAmendment';
+  f.agent.handler = (run) => adapter.run(run);
+  for (const decision of [choice, { [choice]: {} }]) {
+    const params = {
+      command: 'tool check foo',
+      availableDecisions: ['accept', decision, 'decline'],
+      proposedExecpolicyAmendment: prefix,
+      commandActions: [
+        { type: 'read', path: 'foo' },
+        { type: 'search', query: 'test' },
+        { type: 'listFiles', path: 'src' },
+      ],
+    };
+    f.manager.submit(s.id, 'command-context:' + JSON.stringify(params));
+    await until(() => f.manager.interactions().length === 1);
+    const card = f.manager.interactions()[0]!;
+    assert.match(card.approvalOptions!.find((o) => o.id === 'session')!.description!, /tool check/);
+    assert.match(JSON.stringify(card.approvalSummary), /读取 foo.*搜索 test.*列出文件 src/);
+    assert.equal(card.approvalRisk?.automatic, false);
+    f.manager.answer(s.id, card.id, { allow: true, scope: 'session' });
+    await f.manager.idle();
+    const trace = readFileSync(join(f.dir, 'rpc-trace.jsonl'), 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+    assert.deepEqual(trace.findLast((m) => m.id === 'approval-1').result, {
+      decision: { acceptWithExecpolicyAmendment: { execpolicy_amendment: prefix } },
+    });
+  }
+});
+
+test('Claude native session updates reach the SDK through manual manager decisions', async (t) => {
+  const f = fixture();
+  let update;
+  const runtime: ClaudeQuery = (input) => ({
+    close() {},
+    async *[Symbol.asyncIterator]() {
+      yield {
+        type: 'system',
+        subtype: 'init',
+        session_id: 'native-claude',
+        permissionMode: 'default',
+      } as any;
+      const result = await input.options!.canUseTool!(
+        'Bash',
+        { command: 'mytool inspect' },
+        {
+          signal: AbortSignal.timeout(5000),
+          toolUseID: 'tool',
+          suggestions: [
+            {
+              type: 'addRules',
+              behavior: 'allow',
+              destination: 'projectSettings',
+              rules: [{ toolName: 'Bash', ruleContent: 'mytool inspect' }],
+            },
+          ],
+        },
+      );
+      if (result.behavior === 'allow') update = result.updatedPermissions;
+      yield {
+        type: 'result',
+        subtype: 'success',
+        session_id: 'native-claude',
+        is_error: false,
+        result: 'done',
+      } as any;
+    },
+  });
+  const adapter = new ClaudeAdapter(undefined, [], runtime);
+  t.after(async () => {
+    await adapter.close();
+    await f.cleanup();
+  });
+  const s = f.store.create(incoming('').route, 'claude', f.dir);
+  s.executionPolicy = { version: 1, preset: 'ask', boundary: 'inherit' };
+  f.store.save(s);
+  f.agent.handler = (run) => adapter.run(run);
+  f.manager.submit(s.id, 'go');
+  await until(() => f.manager.interactions().length === 1);
+  const card = f.manager.interactions()[0]!;
+  assert.ok(card.approvalOptions?.some((o) => o.id === 'session'));
+  f.manager.answer(s.id, card.id, { allow: true, scope: 'session' });
+  await f.manager.idle();
+  assert.deepEqual(update, [
+    {
+      type: 'addRules',
+      behavior: 'allow',
+      destination: 'session',
+      rules: [{ toolName: 'Bash', ruleContent: 'mytool inspect' }],
+    },
+  ]);
 });

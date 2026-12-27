@@ -96,7 +96,7 @@ export function fixture(
     interactionTimeoutMs: 1000,
     // The shared FakeAgent returns one canned turn without completing a goal.
     // Tests of autonomous goal delivery opt in with their own report-aware agent.
-    taskAcceptance: { enabled: false },
+    taskAcceptance: { enabled: false, maxAttempts: 2, maxReworks: 2 },
     channels: [
       {
         id: 'test-lark',

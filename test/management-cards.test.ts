@@ -162,7 +162,7 @@ test('state changing menu clicks are single use and stale state/bindings cannot 
   }
 });
 
-test('non-form channels can choose model, effort and save explicitly; stale settings and busy saves fail without losing native context', async () => {
+test('non-form channels can choose model, effort and save explicitly; stale saves fail and busy saves queue without losing native context', async () => {
   const f = managed();
   let queries = 0;
   Object.assign(f.agent, {
@@ -210,7 +210,8 @@ test('non-form channels can choose model, effort and save explicitly; stale sett
     current.status = 'running';
     f.store.save(current);
     await f.manager.receive(incoming(plain.command, 'alice', ''));
-    assert.match(f.views.at(-1)!.view.text, /等待当前任务/);
+    assert.match(f.views.at(-1)!.view.text, /模型设置已排队，下一轮生效/);
+    assert.equal(f.store.get(s.id)!.pendingSettings?.settings.model, 'plain');
     assert.equal(f.store.get(s.id)!.settings!.model, 'provider/model-a');
   } finally {
     await f.cleanup();

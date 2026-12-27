@@ -1,3 +1,7 @@
+import { createDraftStore } from '/workbench-extras.js';
+import { createSseClient } from '/sse-client.js';
+import { collectAttentionItems, handleDrawerKey } from '/approval-drawer.js';
+import { riskLabels } from '/approval-labels.js';
 import { confirmAction } from './action-dialog.js';
 import {
   createConsole,
@@ -10,21 +14,32 @@ import {
   showToolDetail,
 } from '/dashboard.js';
 import { renderMarkdown } from '/markdown.js';
-import { showAgentRelay } from '/agent-relay.js';
+import { showAgentRelay, relayInputHint } from '/agent-relay.js';
 import {
   createApprovalPolicySaver,
+  permissionModes,
+  permissionBoundaries,
+  allowedBoundaries,
+  permissionPreview,
+  permissionLabel,
+  permissionReceipt,
+  recommendNativeReview,
+  approvalReason,
   updateApprovalPolicyNotice,
   supportedApprovalOptions,
   futureTurnPresets,
   savedNotice,
 } from '/approval-policy-save.js';
-import { preserveConversationScroll } from '/transcript-scroll.js';
+import { preserveConversationScroll, createTranscriptPatch } from '/transcript-scroll.js';
 import {
   taskRecoveryState,
+  recoveryTarget,
   reconciliationTarget,
   taskEventText,
   completedTaskActions,
+  childLaunch,
   composerState,
+  composerButtonLabel,
   createRecoveryEvidenceDrafts,
 } from '/workbench.js';
 const $ = (id) => document.getElementById(id);
@@ -41,11 +56,13 @@ function syncConnection(channels) {
   $('connection-dot').className = '';
   $('connection-label').textContent = '已连接服务器';
   $('connection-sync').textContent = '最近同步 · ' + new Date().toLocaleTimeString('zh-CN');
+  if (!channels) return;
   $('connection-bots').replaceChildren(
     ...channels.map((c) => {
       const status =
-        { starting: '连接中', ready: '连接已启动', error: '连接异常' }[c.connection?.state] ||
-        '状态未知';
+        { starting: '连接中', ready: '连接已启动', reconnecting: '重连中', error: '连接异常' }[
+          c.connection?.state
+        ] || '状态未知';
       const row = document.createElement('div');
       row.textContent = (c.displayName || c.id) + ' · ' + status;
       return row;
@@ -77,9 +94,9 @@ if (location.hash) history.replaceState(null, '', location.pathname + location.s
 if (token) sessionStorage.setItem('tab-ai-token', token);
 let state,
   selected,
-  eventSignature = '',
   interactionSignature = '',
-  polling = false;
+  polling = false,
+  refreshQueued = false;
 let settingsTarget,
   settingsData,
   settingsLoading = false,
@@ -91,24 +108,119 @@ let maintenanceTarget,
 let transcriptCursor,
   transcriptStage = '',
   transcriptStageOptions = '',
-  transcriptLoaded = false;
+  transcriptLoaded = false,
+  transcriptAfter = 0,
+  transcriptUpdatedAfter = 0,
+  transcriptMinId,
+  transcriptController = new AbortController();
 const transcriptRows = new Map();
+function resetTranscript() {
+  transcriptController.abort();
+  transcriptController = new AbortController();
+  transcriptRows.clear();
+  transcriptMinId = transcriptCursor = undefined;
+  transcriptAfter = transcriptUpdatedAfter = 0;
+  transcriptLoaded = false;
+  $('messages').replaceChildren();
+}
 $('transcript-stage').onchange = () => {
   transcriptStage = $('transcript-stage').value;
-  transcriptRows.clear();
-  transcriptCursor = undefined;
-  transcriptLoaded = false;
-  eventSignature = '';
+  resetTranscript();
   void refresh();
 };
-const drafts = new Map(),
+function mergeTranscript(events) {
+  for (const event of events) {
+    const previous = transcriptRows.get(event.id);
+    if (previous && previous.at === event.at && previous.text === event.text) continue;
+    transcriptRows.set(event.id, event);
+    transcriptMinId = Math.min(transcriptMinId ?? event.id, event.id);
+    transcriptAfter = Math.max(transcriptAfter, event.id);
+  }
+}
+async function transcriptPage(id, params, signal) {
+  if (transcriptStage) params.set('stage', transcriptStage);
+  const query = params.toString();
+  try {
+    return await api(
+      `/sessions/${id}/transcript${query ? '?' + query : ''}`,
+      undefined,
+      AbortSignal.any([signal, AbortSignal.timeout(15000)]),
+    );
+  } catch (error) {
+    if (signal.aborted) return;
+    if (error.status !== 404 || params.has('before')) throw error;
+    try {
+      return {
+        events: await api(
+          `/sessions/${id}/events`,
+          undefined,
+          AbortSignal.any([signal, AbortSignal.timeout(15000)]),
+        ),
+      };
+    } catch (fallbackError) {
+      if (!signal.aborted) throw fallbackError;
+    }
+  }
+}
+async function refreshTranscript(id) {
+  const { signal } = transcriptController;
+  const params = new URLSearchParams();
+  if (transcriptAfter) {
+    params.set('after', String(transcriptAfter));
+    params.set('updatedAfter', String(transcriptUpdatedAfter));
+    params.set('minId', String(transcriptMinId));
+  }
+  const page = await transcriptPage(id, params, signal);
+  if (signal.aborted) return;
+  if (!transcriptLoaded) transcriptCursor = page.nextBefore;
+  const changes = [...page.events];
+  // One stream notification can cover more than a page of edits and appends.
+  // Keep the first page's time watermark so concurrent edits aren't skipped.
+  let rows = page.events;
+  while (rows.length === 240 && page.maxAt !== undefined) {
+    const last = rows.at(-1).id;
+    params.set('minId', String(last + 1));
+    params.set('after', String(Math.max(transcriptAfter, last)));
+    const next = await transcriptPage(id, params, signal);
+    if (signal.aborted) return;
+    rows = next.events;
+    changes.push(...rows);
+  }
+  mergeTranscript(changes);
+  transcriptUpdatedAfter = Math.max(transcriptUpdatedAfter, page.maxAt ?? 0);
+  if (!transcriptLoaded || changes.length)
+    renderEvents([...transcriptRows.values()].sort((a, b) => a.id - b.id));
+  transcriptLoaded = true;
+}
+let draftStorage;
+try {
+  draftStorage = window.localStorage;
+} catch {}
+const drafts = createDraftStore({ storage: draftStorage }),
   sending = new Set();
 const unconfirmedInputs = new Map();
 const draftVersions = new Map(),
   queuedInputs = new Set();
 const selectedNode = (id) => state?.taskNodes?.find((n) => n.sessionId === id);
+function updateSendLabel() {
+  const action = $('composer').dataset.recoveryAction;
+  const label = sending.has(selected)
+    ? '提交中…'
+    : $('composer').dataset.steerRunId
+      ? '追加'
+      : composerButtonLabel(action, $('prompt').value);
+  if ($('send').textContent !== label) $('send').textContent = label;
+}
 $('prompt').addEventListener('input', () => {
+  updateSendLabel();
   if (!selected) return;
+  drafts.set(selected, $('prompt').value);
+  if (lastChild?.parent === selected) $('child-dismiss').click();
+  const child = childDrafts.get(selected);
+  if (child?.error) {
+    child.error = '';
+    $('child-error').hidden = true;
+  }
   if (!$('prompt').value.trim()) draftVersions.delete(selected);
   else if (!draftVersions.has(selected))
     draftVersions.set(selected, selectedNode(selected)?.inputVersion);
@@ -116,8 +228,7 @@ $('prompt').addEventListener('input', () => {
 const approvalPolicyFeedback = new Map();
 const taskRecoverySaving = new Set(),
   taskRecoveryFeedback = new Map();
-const taskRecoveryDiagnoses = new Map(),
-  taskRecoveryRequests = new Map();
+const taskRecoveryRequests = new Map();
 const recoveryEvidenceDrafts = createRecoveryEvidenceDrafts();
 function recoveryValidation(message = '') {
   const field = $('task-recovery-evidence');
@@ -147,10 +258,11 @@ function showError(error) {
   $('error').hidden = false;
 }
 let stateCache;
-async function api(path, data, signal) {
+async function api(path, data, signal, method = data === undefined ? 'GET' : 'POST') {
+  const requestToken = token;
   try {
     const response = await fetch(`/api${path}`, {
-      method: data === undefined ? 'GET' : 'POST',
+      method,
       headers: {
         Authorization: `Bearer ${token}`,
         'Content-Type': 'application/json',
@@ -161,17 +273,22 @@ async function api(path, data, signal) {
       ...(data === undefined ? {} : { body: JSON.stringify(data) }),
       signal: signal ?? (data === undefined ? AbortSignal.timeout(15_000) : undefined),
     });
+    if (requestToken !== token) throw new Error('访问令牌已更换，请重试。');
     if (response.status === 401) {
+      disconnect();
       if (!$('auth-dialog').open) $('auth-dialog').showModal();
       throw new Error('访问令牌无效，请从本机终端获取。');
     }
     if (response.status === 304 && path === '/state' && stateCache?.token === token)
       return stateCache.value;
     const result = await response.json();
-    if (path === '/state' && response.ok)
+    if (path === '/state' && response.ok && token === requestToken)
       stateCache = { token, etag: response.headers.get('etag'), value: result };
     if (!response.ok)
-      throw Object.assign(new Error(result.error || '请求失败'), { status: response.status });
+      throw Object.assign(new Error(result.error || '请求失败'), {
+        status: response.status,
+        unconfirmedSteer: result.unconfirmedSteer,
+      });
     return result;
   } catch (error) {
     if (error instanceof TypeError || ['TimeoutError', 'AbortError'].includes(error.name))
@@ -192,23 +309,200 @@ function safe(fn) {
       .then(() => fn(...args))
       .catch(showError);
 }
+async function apiBlob(path, { signal, timeoutMs = 120_000 } = {}) {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  const response = await fetch(`/api${path}`, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${token}` },
+    signal: combined,
+  });
+  if (response.status === 401) {
+    if (!$('auth-dialog').open) $('auth-dialog').showModal();
+    throw new Error('访问令牌无效，请从本机终端获取。');
+  }
+  if (!response.ok) {
+    let message = '文件加载失败';
+    try {
+      const result = await response.json();
+      if (result?.error) message = result.error;
+    } catch {}
+    throw Object.assign(new Error(message), { status: response.status });
+  }
+  return response.blob();
+}
+function triggerBlobDownload(blob, filename) {
+  const url = URL.createObjectURL(blob),
+    link = document.createElement('a');
+  link.href = url;
+  link.download = filename || 'download';
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+function clearSubmittedDraft(id, draft) {
+  if ((selected === id ? $('prompt').value : drafts.get(id)) !== draft) return;
+  if (selected === id) $('prompt').value = '';
+  drafts.clear(id);
+  draftVersions.delete(id);
+}
+
+// Each session keeps its own destination when navigating between drafts.
+const childDrafts = new Map();
+let lastChild;
+function renderChildComposer(session, task, record) {
+  if (!daily) return;
+  const id = session.id,
+    draft = childDrafts.get(id);
+  const unavailable =
+    !record?.capabilities?.canCreateChild ||
+    ['closed', 'detached'].includes(session.status) ||
+    ['paused', 'cancelled', 'blocked'].includes(task?.state) ||
+    session.pendingInitialTask !== undefined ||
+    !!session.operation;
+  $('child-new').hidden = unavailable;
+  $('child-new').disabled = sending.has(id) || $('composer').dataset.configLocked === 'true';
+  $('child-new').setAttribute('aria-expanded', String(!!draft));
+  $('composer').dataset.child = String(!!draft);
+  $('child-heading').hidden = $('child-tools').hidden = !draft;
+  $('child-created').hidden = !!draft || lastChild?.parent !== id;
+  $('child-error').hidden = true;
+  $('prompt').readOnly = !!draft?.saving;
+  if (!draft) {
+    $('prompt').removeAttribute('aria-label');
+    return;
+  }
+  $('prompt').setAttribute('aria-label', '子任务目标');
+  $('prompt').placeholder = '输入子任务目标，Enter 并行执行，Shift + Enter 换行…';
+  $('child-parent').textContent = '属于「' + record?.title + '」';
+  $('child-defaults').textContent = $('agent').textContent + ' · 原生配置 · 共享目录';
+  $('child-queued').hidden = !state.childStartMode;
+  $('child-parallel').textContent = draft.saving === 'parallel' ? '创建中…' : '并行执行 ↗';
+  $('child-queued').textContent = draft.saving === 'queued' ? '提交中…' : '排队执行';
+  $('child-back').disabled = !!draft.saving;
+  const blocked = unavailable || record.key !== draft.parentKey;
+  for (const btn of ['child-parallel', 'child-queued', 'child-settings'])
+    $(btn).disabled = blocked || !!draft.saving;
+  const error = blocked ? '当前任务暂时不能新增子任务，输入内容已保留。' : draft.error;
+  $('child-error').textContent = error || '';
+  $('child-error').hidden = !error;
+}
+$('child-new').onclick = safe(() => {
+  const parent = selectedNode(selected);
+  if (!parent || sending.has(selected) || $('composer').dataset.configLocked === 'true') return;
+  childDrafts.set(selected, { key: taskCreationKey(), parentKey: parent.key });
+  lastChild = undefined;
+  renderState();
+  $('prompt').focus();
+});
+$('child-back').onclick = () => {
+  if (childDrafts.get(selected)?.saving) return;
+  childDrafts.delete(selected);
+  renderState();
+  $('prompt').focus();
+};
+$('composer').addEventListener('keydown', (e) => {
+  if (
+    e.target === $('prompt') &&
+    !e.isComposing &&
+    e.keyCode !== 229 &&
+    !e.shiftKey &&
+    !document.querySelector('dialog[open]')
+  ) {
+    const queue =
+      e.key === 'Tab' &&
+      !e.altKey &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !childDrafts.has(selected) &&
+      !$('composer').dataset.recoveryAction &&
+      !$('send').disabled &&
+      $('prompt').value.trim() &&
+      selectedNode(selected)?.capabilities?.canQueueInput;
+    if (e.key === 'Enter' || queue) {
+      e.preventDefault();
+      if (e.repeat) return;
+      if (childDrafts.has(selected)) $('child-parallel').click();
+      else if (!$('send').disabled)
+        $('composer').requestSubmit(queue ? $('queue-send') : $('send'));
+      return;
+    }
+  }
+  if (e.key !== 'Escape' || e.isComposing || !childDrafts.has(selected)) return;
+  e.preventDefault();
+  e.stopPropagation();
+  $('child-back').click();
+});
+$('child-dismiss').onclick = () => {
+  lastChild = undefined;
+  $('child-created').hidden = true;
+};
+$('child-open').onclick = () => {
+  if (lastChild?.parent !== selected) return;
+  const { sessionId, taskId } = lastChild;
+  $('child-dismiss').click();
+  select(sessionId, taskId, { tab: 'conversation' });
+};
+function childCreated(id, text, created) {
+  childDrafts.delete(id);
+  clearSubmittedDraft(id, text);
+  if (selected !== id) return;
+  lastChild = { parent: id, sessionId: created.sessionId, taskId: created.taskId };
+  $('child-open').textContent = created.title + ' ↗';
+  renderState();
+  $('prompt').focus();
+}
+async function submitChild(mode) {
+  const id = selected,
+    draft = childDrafts.get(id),
+    text = $('prompt').value;
+  if (!draft || draft.saving) return;
+  draft.error = '';
+  try {
+    if ($('composer').dataset.configLocked === 'true') throw Error('请先完成当前会话的配置。');
+    if (text.length > 8000) throw Error('子任务目标最多 8000 字，请精简后再提交。');
+    if (mode === 'settings') {
+      consoleUI.configureChild(id, {
+        text,
+        key: draft.key,
+        created: (created) => childCreated(id, text, created),
+      });
+      return;
+    }
+    if (!text.trim()) throw Error('请先填写子任务目标。');
+    if (selectedNode(id)?.key !== draft.parentKey) throw Error('任务已变化，请核对后重新创建。');
+    draft.saving = mode;
+    renderState();
+    const created = await api('/task-nodes/' + draft.parentKey + '/children', {
+      key: draft.key,
+      objective: text,
+      ...childLaunch(mode, state.childStartMode),
+    });
+    childCreated(id, created.objective === text ? text : undefined, created);
+    await refresh();
+  } catch (error) {
+    draft.error = error.message;
+    if (selected === id) $('prompt').focus();
+  } finally {
+    delete draft.saving;
+    if (selected === id) renderState();
+  }
+}
+for (const mode of ['settings', 'parallel', 'queued'])
+  $('child-' + mode).onclick = safe(() => submitChild(mode));
+
 function setSelected(id) {
   if (selected === id) return;
   scopeConfirmation?.dialog.close();
-  if (selected) drafts.set(selected, $('prompt').value);
   recoveryEvidenceDrafts.save($('task-recovery-evidence').value);
   $('task-recovery-evidence').value = '';
   selected = id;
+  movedMessage = undefined;
   $('prompt').value = drafts.get(id) || '';
-  eventSignature = '';
   interactionSignature = '';
-  transcriptRows.clear();
+  resetTranscript();
   transcriptStage = '';
   transcriptStageOptions = '';
   $('transcript-stage').value = '';
-  transcriptCursor = undefined;
-  transcriptLoaded = false;
-  $('messages').replaceChildren();
   $('interactions').replaceChildren();
   $('native-info').hidden = true;
 }
@@ -219,7 +513,7 @@ function select(id, taskId, options) {
     renderState();
     renderInteractions();
     consoleUI.render(state);
-    tokenUsageUI.refresh($('token-usage-panel').hidden ? undefined : selected);
+    refreshUsage();
   }
   void refresh();
 }
@@ -272,7 +566,86 @@ function renderTurnWarning(session, warning) {
   }
 }
 let queueSignature = '';
-const switchingJobs = new Set();
+const updatingQueues = new Set();
+const queueEditor = $('queue-edit'),
+  queueText = $('queue-edit-text');
+let editingMessage, movedMessage;
+
+function queueRequest(sessionId, item, change) {
+  return api(`/sessions/${sessionId}/queue`, {
+    jobId: item.id,
+    revision: item.revision,
+    ...change,
+  });
+}
+async function changeQueue(sessionId, item, change) {
+  if (selected !== sessionId || updatingQueues.has(sessionId))
+    throw Error('会话已切换或正在更新队列，请重新核对。');
+  updatingQueues.add(sessionId);
+  try {
+    await queueRequest(sessionId, item, change);
+    if (change.action === 'move' && selected === sessionId) movedMessage = item;
+  } finally {
+    updatingQueues.delete(sessionId);
+    await refresh();
+  }
+}
+async function openQueuedMessage(sessionId, item) {
+  if (selected !== sessionId || queueEditor.open) return;
+  const edit = { sessionId, item };
+  editingMessage = edit;
+  $('queue-edit-title').textContent = item.initial ? '编辑排队任务目标' : '编辑排队消息';
+  queueText.value = '';
+  queueText.disabled = $('queue-edit-save').disabled = true;
+  $('queue-edit-error').textContent = '';
+  queueEditor.showModal();
+  try {
+    const text = item.truncated
+      ? (await queueRequest(sessionId, item, { action: 'read' })).text
+      : item.text;
+    if (editingMessage !== edit || !queueEditor.open) return;
+    queueText.value = text;
+    queueText.disabled = $('queue-edit-save').disabled = false;
+    queueText.focus();
+    queueText.setSelectionRange(text.length, text.length);
+  } catch (error) {
+    if (editingMessage === edit) $('queue-edit-error').textContent = error.message;
+  }
+}
+$('queue-edit-cancel').onclick = () => queueEditor.close();
+queueEditor.oncancel = (e) => {
+  if (editingMessage?.saving) e.preventDefault();
+};
+queueEditor.onclose = () => {
+  editingMessage = undefined;
+  queueText.value = '';
+};
+function setQueueSaving(edit, saving) {
+  edit.saving = saving;
+  queueText.readOnly = saving;
+  $('queue-edit-save').disabled = saving;
+  $('queue-edit-cancel').disabled = saving;
+}
+$('queue-edit-form').onsubmit = async (event) => {
+  event.preventDefault();
+  const edit = editingMessage;
+  if (!edit || edit.saving || queueText.disabled) return;
+  if (!queueText.value.trim()) {
+    $('queue-edit-error').textContent = '请填写消息内容，或取消编辑后撤回消息。';
+    return;
+  }
+  setQueueSaving(edit, true);
+  $('queue-edit-error').textContent = '';
+  try {
+    await changeQueue(edit.sessionId, edit.item, { action: 'edit', text: queueText.value });
+    queueEditor.close();
+  } catch (error) {
+    $('queue-edit-error').textContent = error.message;
+  } finally {
+    setQueueSaving(edit, false);
+  }
+};
+
 function renderQueue(session, task) {
   const panel = $('message-queue');
   const queue = task && state.messageQueues?.[task.id];
@@ -285,37 +658,58 @@ function renderQueue(session, task) {
     session.status === 'running' &&
     !session.operation &&
     !waiting;
+  const manageable =
+    !['closed', 'detached'].includes(session.status) && task?.state !== 'cancelled';
   const signature = JSON.stringify([
     session.id,
+    manageable,
     queue,
     canSwitch,
     waiting,
-    switchingJobs.has(session.id),
+    updatingQueues.has(session.id),
   ]);
   if (queueSignature === signature) return;
   queueSignature = signature;
+  const scroll = panel.dataset.sessionId === session.id ? panel.querySelector('ol')?.scrollTop : 0;
+  panel.dataset.sessionId = session.id;
   panel.replaceChildren();
   if (!items.length) return;
-  const pending = items.some((i) => i.priority) || switchingJobs.has(session.id);
-  const caption = node('strong', '', '排队中 · ' + items.length + ' 条消息');
+  const busy = updatingQueues.has(session.id);
+  const pending = items.some((i) => i.priority);
+  const hasLaunch = items.some((i) => i.initial);
+  const plan =
+    queue.sendCount < items.length
+      ? queue.sendCount === 1
+        ? '，将合并发送'
+        : '，将分 ' + queue.sendCount + ' 次发送'
+      : '';
+  const caption = node('strong', '', '排队中 · ' + items.length + ' 条消息' + plan);
   caption.setAttribute('role', 'status');
   const hint = node(
     'span',
     '',
-    waiting
-      ? '请先在卡片处理审批或提问'
-      : pending
-        ? '已指定下一条，等待调度'
-        : canSwitch
-          ? '当前轮结束后依次执行'
-          : '等待任务可执行',
+    busy
+      ? '正在更新队列…'
+      : waiting
+        ? '请先在卡片处理审批或提问'
+        : pending
+          ? '已指定下一条，等待调度'
+          : canSwitch
+            ? '当前轮结束后发送'
+            : '等待任务可执行',
   );
   const head = node('div', 'queue-head');
   head.append(caption, hint);
   panel.append(head);
+  if (manageable && items.some((item) => !Number.isInteger(item.revision)))
+    panel.append(
+      node('p', 'footnote', '当前后端不支持编辑和撤回。请在任务空闲时更新并重启 tab-ai 服务。'),
+    );
   const list = node('ol', '');
+  let movedRow;
   for (const [index, item] of items.entries()) {
     const row = node('li', '');
+    if (item.id === movedMessage?.id && item.revision > movedMessage.revision) movedRow = row;
     const time = new Date(item.at);
     const stamp = node(
       'time',
@@ -325,13 +719,57 @@ function renderQueue(session, task) {
     stamp.dateTime = time.toISOString();
     stamp.title = time.toLocaleString('zh-CN');
     const text = node('span', 'queue-text', item.text);
-    row.append(node('span', '', item.priority ? '优先' : String(index + 1)), stamp, text);
-    if (canSwitch && !pending) {
+    row.append(
+      node('span', '', item.initial ? '目标' : item.priority ? '优先' : String(index + 1)),
+      stamp,
+      text,
+    );
+    const actions = node('div', 'queue-actions');
+    const addAction = (label, description, fn, disabled = false) => {
+      const button = node('button', '', label);
+      button.type = 'button';
+      button.title = description;
+      button.setAttribute('aria-label', description + '（第 ' + (index + 1) + ' 条）');
+      button.disabled = busy || disabled;
+      button.onclick = safe(fn);
+      actions.append(button);
+      return button;
+    };
+    if (manageable && Number.isInteger(item.revision) && !(item.priority && queue.runningId)) {
+      if (!item.initial && items.length > (hasLaunch ? 2 : 1)) {
+        for (const [direction, icon, offset] of [
+          ['up', '↑', -1],
+          ['down', '↓', 1],
+        ]) {
+          const neighbor = items[index + offset];
+          addAction(
+            icon,
+            direction === 'up' ? '上移' : '下移',
+            () =>
+              changeQueue(session.id, item, { action: 'move', direction, neighborId: neighbor.id }),
+            !neighbor || neighbor.initial || item.priority || neighbor.priority,
+          );
+        }
+      }
+      addAction('编辑', '编辑', () => openQueuedMessage(session.id, item));
+      addAction('撤回', '撤回', async () => {
+        const content = item.truncated
+          ? (await queueRequest(session.id, item, { action: 'read' })).text
+          : item.text;
+        if (selected !== session.id) return;
+        const note = item.initial
+          ? '撤回后保留任务。如果还有排队消息，下一条会成为新目标，否则等待你重新输入。'
+          : '从队列移除这条消息？当前轮和其他消息会保留。';
+        if (await confirmAction('撤回消息', note + '\n\n' + content))
+          await changeQueue(session.id, item, { action: 'cancel' });
+      }).className = 'queue-cancel';
+    }
+    if (canSwitch && !pending && !busy && !hasLaunch) {
       const button = node('button', '', '中断并执行');
       button.type = 'button';
-      button.title = '中断当前轮，优先执行这条消息，其他消息仍在队列中';
+      button.title = '中断当前轮，单独执行这条消息，其他消息仍在队列中';
       button.onclick = safe(async () => {
-        if (selected !== session.id || switchingJobs.has(session.id)) return;
+        if (selected !== session.id || updatingQueues.has(session.id)) return;
         const confirmed = await confirmAction(
           '中断并执行',
           '中断当前执行并优先发送下面的消息？将沿用原会话，保留其他排队消息。已执行的操作不会回滚，远端命令可能仍在运行。\n\n' +
@@ -340,30 +778,35 @@ function renderQueue(session, task) {
         if (!confirmed) return;
         if (selected !== session.id || !button.isConnected)
           throw Error('当前轮次或队列已变化，请重新核对消息。');
-        switchingJobs.add(session.id);
+        updatingQueues.add(session.id);
         button.disabled = true;
         try {
           await api('/sessions/' + session.id + '/interrupt-next', {
             runningId: queue.runningId,
             jobId: item.id,
+            revision: item.revision,
           });
         } finally {
-          switchingJobs.delete(session.id);
+          updatingQueues.delete(session.id);
           queueSignature = '';
           await refresh();
         }
       });
-      row.append(button);
+      actions.append(button);
     }
+    if (actions.childElementCount) row.append(actions);
     list.append(row);
   }
   panel.append(list);
+  list.scrollTop = scroll || 0;
+  if (movedRow) {
+    movedRow.scrollIntoView({ block: 'nearest' });
+    movedMessage = undefined;
+  }
 }
 function renderState() {
   const session = state.sessions.find((s) => s.id === selected);
   renderApprovalPolicyFeedback(session);
-  $('empty').hidden = !!session;
-  $('workspace').hidden = !session;
   if (!session) return;
   $('title').textContent =
     `${session.title || { codex: 'Codex', claude: 'Claude Code', opencode: 'OpenCode', traecli: 'TRAE CLI', agy: 'Antigravity CLI', pi: 'Pi' }[session.agent]} / ${session.id.slice(0, 8)}`;
@@ -393,67 +836,31 @@ function renderState() {
       : session.nativeId;
   $('source').textContent =
     `${platformNames[session.route.platform]} · ${nativeId?.slice(0, 16) || '等待首次启动'}`;
-  $('session-settings-summary').textContent = session.settings
-    ? `${session.settings.model} · ${session.settings.effort || '无可选思考档位'}`
-    : '沿用原生会话 / 本机配置';
+  $('session-settings-summary').textContent = session.pendingSettings
+    ? '已排队 · ' + session.pendingSettings.settings.model
+    : session.settings
+      ? `${session.settings.model} · ${session.settings.effort || '无可选思考档位'}`
+      : '沿用原生会话 / 本机配置';
   $('instructions-text').textContent = session.instructions || '未设置，沿用原生指令。';
   const busy = !!session.operation || ['running', 'waiting'].includes(session.status);
   const recovery = taskRecoveryState(session, task);
   const automaticRecovery =
     task?.state === 'blocked' &&
     state.taskNodes?.some((n) => n.taskId === task.id && n.presentation?.state === 'active');
-  $('task-recovery').hidden = session.status === 'closed' || !recovery.needed || automaticRecovery;
+  $('task-recovery').hidden =
+    session.status === 'closed' ||
+    !recovery.needed ||
+    automaticRecovery ||
+    ['model', 'reconcile'].includes(recovery.action);
   $('task-recovery-text').textContent = recovery.text;
   $('task-resume').disabled = !recovery.canResume || taskRecoverySaving.has(session.id);
-  $('task-resume').textContent =
-    recovery.action === 'model'
-      ? '修正模型并继续'
-      : recovery.action === 'reconcile'
-        ? '核对后继续'
-        : recovery.action === 'diagnose'
-          ? '查看恢复条件'
-          : '继续任务';
+  $('task-resume').textContent = recovery.action === 'diagnose' ? '检查并继续' : '继续任务';
   $('task-diagnose').disabled = taskRecoverySaving.has(session.id);
   if (taskRecoverySaving.has(session.id)) $('task-resume').textContent = '处理中…';
-  const diagnosis = taskRecoveryDiagnoses.get(session.id);
-  const validDiagnosis =
-    diagnosis?.failure?.id === task?.failure?.id &&
-    diagnosis?.expectedRevision === (session.settingsRevision ?? 0) &&
-    diagnosis?.expectedStageId === session.currentStageId;
-  $('task-recovery-model').hidden =
-    recovery.action !== 'model' || !validDiagnosis || !diagnosis.models.length;
-  if (!$('task-recovery-model').hidden) {
-    const signature = JSON.stringify([
-      session.id,
-      diagnosis.failure.id,
-      diagnosis.expectedRevision,
-      diagnosis.models,
-    ]);
-    if ($('task-recovery-model').dataset.signature !== signature) {
-      $('task-recovery-model').replaceChildren();
-      const empty = node('option', '', '选择可用模型');
-      empty.value = '';
-      $('task-recovery-model').append(empty);
-      for (const model of diagnosis.models) {
-        const option = node('option', '', model.label || model.id);
-        option.value = model.id;
-        $('task-recovery-model').append(option);
-      }
-      if (!session.settings || session.modelFallback)
-        $('task-recovery-model').value = diagnosis.models.find((m) => m.isDefault)?.id || '';
-      $('task-recovery-model').dataset.signature = signature;
-    }
-  }
-  const needsEvidence = ['reconcile', 'diagnose'].includes(recovery.action);
+  const needsEvidence = recovery.action === 'diagnose';
   $('task-recovery-label').hidden = $('task-recovery-evidence').hidden = !needsEvidence;
-  $('task-recovery-label').textContent =
-    recovery.action === 'diagnose' ? '登录或授权变更说明（必填）' : '核对结果和继续位置（必填）';
   $('task-recovery-evidence').required = needsEvidence;
   $('task-recovery-evidence').readOnly = taskRecoverySaving.has(session.id);
-  $('task-recovery-evidence').placeholder =
-    recovery.action === 'diagnose'
-      ? '说明已完成的登录或授权配置变更，再检查并继续'
-      : '例如，已确认文件生成成功，请从校验文件开始，不要重复生成。';
   if (!recoveryEvidenceDrafts.matches(session.id, task?.failure?.id)) {
     recoveryValidation();
     $('task-recovery-evidence').value = recoveryEvidenceDrafts.select(
@@ -477,7 +884,15 @@ function renderState() {
     });
   }
   const recoveryFeedback = taskRecoveryFeedback.get(session.id);
-  $('task-recovery-status').hidden = session.status === 'closed' || !recoveryFeedback;
+  const modelError =
+    recoveryFeedback?.failureId === task?.failure?.id &&
+    recoveryFeedback?.revision === (session.settingsRevision ?? 0) &&
+    recoveryFeedback.error;
+  $('task-recovery-status').hidden =
+    session.status === 'closed' ||
+    !recoveryFeedback ||
+    (recovery.needed && recoveryFeedback.at < task.failure?.at) ||
+    (recovery.action === 'model' && !modelError);
   $('task-recovery-status').dataset.error = String(!!recoveryFeedback?.error);
   $('task-recovery-status').textContent = recoveryFeedback?.text || '';
   $('initial-task').hidden = !session.pendingInitialTask || session.status === 'closed';
@@ -490,7 +905,18 @@ function renderState() {
   $('workspace-settings').disabled = busy || session.status === 'detached';
   $('agent-relay').hidden = cancelled || !state.agentRelay;
   $('agent-relay').onclick = () =>
-    showAgentRelay(api, session.id, state.agentCatalog, () => void refresh());
+    showAgentRelay(
+      api,
+      session.id,
+      state.agentCatalog,
+      (stage) => {
+        if (stage?.state === 'active' && selected === session.id && !childDrafts.has(selected)) {
+          select(session.id, task?.id, { tab: 'conversation' });
+          $('prompt').focus();
+        } else void refresh();
+      },
+      session.agent,
+    );
   $('workspace-settings').title =
     '仅修改本节点；已存在的子任务保持原目录。Agent 不支持保留上下文时会明确提示。';
   $('compact-session').disabled =
@@ -510,34 +936,90 @@ function renderState() {
     task.executionMode === 'interactive' ||
     ['paused', 'completed', 'cancelled', 'blocked'].includes(task.state) ||
     ['closed', 'detached'].includes(session.status);
-  const compose = composerState(session, task, state.interactions);
-  $('send').disabled = sending.has(session.id) || compose.disabled;
-  $('prompt').placeholder = completed ? '输入问题或新的工作要求…' : '输入任务要求或后续指令…';
+  const steerRunId = state.steerableRuns?.[session.id];
+  const compose = composerState(session, task, state.interactions, Date.now(), !!steerRunId);
+  $('composer').dataset.recoveryAction = compose.recoveryAction || '';
+  $('composer').dataset.steerRunId =
+    (!compose.disabled && !compose.recoveryAction && steerRunId) || '';
+  $('queue-send').hidden = !steerRunId || compose.disabled || !record?.capabilities?.canQueueInput;
+  $('send').title = steerRunId ? '立即追加到当前轮，发送后无法撤回（Enter）' : '';
+  updateSendLabel();
+  $('send').disabled =
+    sending.has(session.id) ||
+    compose.disabled ||
+    automaticRecovery ||
+    taskRecoverySaving.has(session.id);
+  $('queue-send').disabled = $('send').disabled;
+  const relayHint =
+    !compose.disabled &&
+    !compose.recoveryAction &&
+    !automaticRecovery &&
+    !record?.presentation?.queuedJobs
+      ? relayInputHint(
+          session,
+          state.agentStageStates?.[session.id],
+          state.agentCatalog.find((a) => a.id === session.agent)?.name || session.agent,
+        )
+      : '';
+  $('prompt').placeholder =
+    compose.recoveryAction === 'check'
+      ? '可补充已完成的步骤，留空由 Agent 先检查…'
+      : compose.recoveryAction
+        ? '可补充要求，留空则继续原任务…'
+        : completed
+          ? '输入问题或新的工作要求…'
+          : '输入任务要求或后续指令…';
+  renderChildComposer(session, task, record);
   if (!record?.presentation?.queuedJobs) queuedInputs.delete(session.id);
   const target =
     session.route.platform === 'local'
       ? ''
       : '结果将回传' + platformNames[session.route.platform] + '会话';
   const hint =
-    record?.presentation?.warning && !compose.disabled
-      ? '进展未确认，发送后可在队列中选择“中断并执行”。'
-      : queuedInputs.has(session.id) && !compose.disabled && $('message-queue').hidden
-        ? '补充已排队，当前轮结束后处理。'
-        : state.delegatedQuestions?.some((q) => q.sessionId === session.id) &&
-            !state.interactions.some((r) => r.sessionId === session.id)
-          ? '等待父任务回答，可在卡片上接管。'
-          : compose.hint;
+    steerRunId && !compose.disabled
+      ? compose.hint
+      : record?.presentation?.warning && !compose.disabled
+        ? '进展未确认，发送后可在队列中选择“中断并执行”。'
+        : queuedInputs.has(session.id) && !compose.disabled && $('message-queue').hidden
+          ? '补充已排队，当前轮结束后处理。'
+          : state.delegatedQuestions?.some((q) => q.sessionId === session.id) &&
+              !state.interactions.some((r) => r.sessionId === session.id)
+            ? '等待父任务回答，可在卡片上接管。'
+            : automaticRecovery
+              ? '正在自动恢复，请稍候。'
+              : compose.hint;
   $('compose-hint').textContent =
-    [hint, target].filter(Boolean).join(' · ') || 'Enter 发送，Shift + Enter 换行';
+    [relayHint, hint, target].filter(Boolean).join(' · ') || 'Enter 发送，Shift + Enter 换行';
 }
 const messageFormats = new Map();
-async function openWorkspaceDocument(reference, caller, stageId) {
+async function openWorkspaceDocument(reference, caller, context = {}) {
   const params = new URLSearchParams({ path: reference.path });
-  if (stageId) params.set('stageId', stageId);
+  if (context.stageId) params.set('stageId', context.stageId);
+  if (context.eventId) params.set('eventId', String(context.eventId));
+  if (context.reportId) params.set('reportId', context.reportId);
+  if (context.basePath) params.set('basePath', context.basePath);
   const doc = await api(`/sessions/${caller}/workspace-document?${params}`);
   if (selected !== caller) return;
+  const rawParams = new URLSearchParams(params);
   showReportDocument(doc, {
-    onFileLink: (next) => void safe(() => openWorkspaceDocument(next, caller, stageId))(),
+    line: reference.line,
+    onFileLink: (next) =>
+      void safe(() =>
+        openWorkspaceDocument(next, caller, {
+          stageId: context.stageId,
+          eventId: context.eventId,
+          reportId: context.reportId,
+          basePath: doc.path,
+        }),
+      )(),
+    loadMedia: (signal) =>
+      apiBlob(`/sessions/${caller}/workspace-document/raw?${rawParams}`, { signal }),
+    onDownload: async (signal) => {
+      const dl = new URLSearchParams(rawParams);
+      dl.set('download', '1');
+      const blob = await apiBlob(`/sessions/${caller}/workspace-document/raw?${dl}`, { signal });
+      triggerBlobDownload(blob, doc.filename);
+    },
   });
 }
 function transcriptMessage(kind, author, event, text) {
@@ -566,7 +1048,12 @@ function transcriptMessage(kind, author, event, text) {
       } else
         renderMarkdown(body, text, {
           onFileLink: (reference) =>
-            void safe(() => openWorkspaceDocument(reference, caller, event.stageId))(),
+            void safe(() =>
+              openWorkspaceDocument(reference, caller, {
+                stageId: event.stageId,
+                eventId: event.id,
+              }),
+            )(),
         });
     };
     toggle.onclick = () => {
@@ -593,10 +1080,12 @@ function toolPreview(tool) {
   }
   return preview.replace(/\s+/g, ' ').trim() + (input.length > 320 ? '…' : '');
 }
+const parsedEvents = new WeakMap();
+function eventPayload(event) {
+  if (!parsedEvents.has(event)) parsedEvents.set(event, JSON.parse(event.text));
+  return parsedEvents.get(event);
+}
 function renderEvents(events, { prepend = false } = {}) {
-  const signature = JSON.stringify(events);
-  if (signature === eventSignature) return;
-  eventSignature = signature;
   const container = $('messages');
   const restoreScroll = preserveConversationScroll(container, { prepend });
   const expanded = new Set(
@@ -609,7 +1098,7 @@ function renderEvents(events, { prepend = false } = {}) {
   for (const e of events)
     if (e.type === 'agent_input') {
       try {
-        coveredUsers.add(JSON.parse(e.text).userEventId);
+        coveredUsers.add(eventPayload(e).userEventId);
       } catch {}
     }
 
@@ -618,23 +1107,31 @@ function renderEvents(events, { prepend = false } = {}) {
       continue;
     if (event.type === 'agent_input') {
       try {
-        const input = JSON.parse(event.text);
-        if (inputs.has(input.runId)) inputs.get(input.runId).input = input;
+        const input = eventPayload(event);
+        if (inputs.has(input.runId))
+          Object.assign(inputs.get(input.runId), { input, source: event });
         else {
-          const row = { ...event, input };
+          const row = { ...event, input, source: event };
           inputs.set(input.runId, row);
           visible.push(row);
         }
       } catch {}
     } else if (event.type === 'tool' || event.type === 'agent_tool') {
       try {
-        const tool = JSON.parse(event.text);
+        const tool = eventPayload(event);
         if (!tool.runId || !tool.id) continue;
         if (!groups.has(tool.runId)) {
-          const group = { type: 'tools', id: tool.runId, stageId: event.stageId, tools: new Map() };
+          const group = {
+            type: 'tools',
+            versions: [],
+            id: tool.runId,
+            stageId: event.stageId,
+            tools: new Map(),
+          };
           groups.set(tool.runId, group);
           visible.push(group);
         }
+        groups.get(tool.runId).versions.push(event.id, event.at);
         const tools = groups.get(tool.runId).tools,
           prior = tools.get(tool.id);
         if (
@@ -657,11 +1154,13 @@ function renderEvents(events, { prepend = false } = {}) {
         'decision',
         'topic_summary_input',
         'task_coordination',
+        'task_report_read',
       ].includes(event.type)
     )
       visible.push(event);
   }
   const stages = state.agentStageStates?.[selected] || [];
+  const agentName = (id) => state.agentCatalog?.find((a) => a.id === id)?.name || id;
   let precedingStage;
   const withBoundaries = visible.flatMap((event) => {
     const key = event.stageId || 'legacy';
@@ -671,8 +1170,9 @@ function renderEvents(events, { prepend = false } = {}) {
     return [
       {
         type: 'stage-boundary',
+        id: key,
         label: stage
-          ? `阶段 ${stage.ordinal} · ${stage.agent}`
+          ? `阶段 ${stage.ordinal} · ${agentName(stage.agent)}`
           : event.stageId
             ? `执行阶段 · ${event.stageId.slice(0, 8)}`
             : '历史记录 · 未登记执行阶段',
@@ -680,266 +1180,288 @@ function renderEvents(events, { prepend = false } = {}) {
       event,
     ];
   });
-  container.replaceChildren(
-    ...(daily && stages.length === 1 && visible.every((e) => e.stageId === stages[0].id)
-      ? visible
-      : withBoundaries
-    ).map((event) => {
-      if (event.type === 'stage-boundary') return node('div', 'stage-boundary', event.label);
-      if (event.type === 'tools') {
-        const names = {
-          running: '等待工具结果',
-          waiting: '待审批',
-          waiting_answer: '待回答',
-          blocked: '未执行',
-          completed: '已完成',
-          failed: '失败',
-          interrupted: '已中断',
-          unknown: '结果未上报',
+  function renderItem(event) {
+    if (event.type === 'stage-boundary') return node('div', 'stage-boundary', event.label);
+    if (event.type === 'tools') {
+      const names = {
+        running: '等待工具结果',
+        waiting: '待审批',
+        waiting_answer: '待回答',
+        blocked: '未执行',
+        completed: '已完成',
+        failed: '失败',
+        interrupted: '已中断',
+        unknown: '结果未上报',
+      };
+      const group = node('details', 'tool-run');
+      group.dataset.key = event.id;
+      group.dataset.scrollKey = 'tools:' + event.id;
+      group.open = expanded.has(event.id);
+      const tools = [...event.tools.values()];
+      const heading = node('summary', 'tool-heading', '工具调用 · ' + tools.length + ' 次');
+      for (const state of [
+        'failed',
+        'waiting',
+        'waiting_answer',
+        'running',
+        'interrupted',
+        'blocked',
+        'unknown',
+      ]) {
+        const count = tools.filter((tool) => tool.status === state).length;
+        if (!count) continue;
+        const flag = node('span', 'tool-status', count + ' 项' + names[state]);
+        flag.dataset.status = state;
+        heading.append(flag);
+      }
+      group.append(heading);
+      for (const tool of tools) {
+        const item = node('details', 'tool-item');
+        item.dataset.key = event.id + ':' + tool.id;
+        item.open = expanded.has(item.dataset.key);
+        const row = node('summary', 'tool-row');
+        const status = node('span', 'tool-status', names[tool.status] || tool.status);
+        status.dataset.status = tool.status;
+        const name = node('button', 'tool-name tool-detail-open', tool.name);
+        name.type = 'button';
+        name.title = tool.name;
+        name.setAttribute('aria-label', '查看完整工具详情：' + tool.name);
+        const caller = selected,
+          key = item.dataset.key;
+        name.dataset.toolDetailKey = key + ':name';
+        const openDetail = (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          const focusKey = event.currentTarget.dataset.toolDetailKey;
+          showToolDetail(tool, {
+            isCurrent: () => selected === caller,
+            returnFocus: () =>
+              [...$('messages').querySelectorAll('[data-tool-detail-key]')].find(
+                (element) => element.dataset.toolDetailKey === focusKey,
+              ),
+          });
         };
-        const group = node('details', 'tool-run');
-        group.dataset.key = event.id;
-        group.dataset.scrollKey = 'tools:' + event.id;
-        group.open = expanded.has(event.id);
-        const tools = [...event.tools.values()];
-        const heading = node('summary', 'tool-heading', '工具调用 · ' + tools.length + ' 次');
-        for (const state of [
-          'failed',
-          'waiting',
-          'waiting_answer',
-          'running',
-          'interrupted',
-          'blocked',
-          'unknown',
-        ]) {
-          const count = tools.filter((tool) => tool.status === state).length;
-          if (!count) continue;
-          const flag = node('span', 'tool-status', count + ' 项' + names[state]);
-          flag.dataset.status = state;
-          heading.append(flag);
+        name.onclick = openDetail;
+        row.append(status, name);
+        if (tool.input) row.append(node('span', 'tool-preview', toolPreview(tool)));
+        if (tool.durationMs !== undefined) {
+          const duration =
+            tool.durationMs < 1000
+              ? Math.round(tool.durationMs) + ' ms'
+              : (tool.durationMs / 1000).toFixed(1) + ' 秒';
+          row.append(node('span', 'tool-duration', duration));
         }
-        group.append(heading);
-        for (const tool of tools) {
-          const item = node('details', 'tool-item');
-          item.dataset.key = event.id + ':' + tool.id;
-          item.open = expanded.has(item.dataset.key);
-          const row = node('summary', 'tool-row');
-          const status = node('span', 'tool-status', names[tool.status] || tool.status);
-          status.dataset.status = tool.status;
-          const name = node('button', 'tool-name tool-detail-open', tool.name);
-          name.type = 'button';
-          name.title = tool.name;
-          name.setAttribute('aria-label', '查看完整工具详情：' + tool.name);
-          const caller = selected,
-            key = item.dataset.key;
-          name.dataset.toolDetailKey = key + ':name';
-          const openDetail = (event) => {
-            event.preventDefault();
-            event.stopPropagation();
-            const focusKey = event.currentTarget.dataset.toolDetailKey;
-            showToolDetail(tool, {
-              isCurrent: () => selected === caller,
-              returnFocus: () =>
-                [...$('messages').querySelectorAll('[data-tool-detail-key]')].find(
-                  (element) => element.dataset.toolDetailKey === focusKey,
-                ),
-            });
-          };
-          name.onclick = openDetail;
-          row.append(status, name);
-          if (tool.input) row.append(node('span', 'tool-preview', toolPreview(tool)));
-          if (tool.durationMs !== undefined) {
-            const duration =
-              tool.durationMs < 1000
-                ? Math.round(tool.durationMs) + ' ms'
-                : (tool.durationMs / 1000).toFixed(1) + ' 秒';
-            row.append(node('span', 'tool-duration', duration));
-          }
-          const detail = node('div', 'tool-detail');
-          const expand = node('button', 'tool-detail-read', '展开阅读');
-          expand.type = 'button';
-          expand.dataset.toolDetailKey = key + ':detail';
-          expand.onclick = openDetail;
-          detail.append(expand);
-          if (tool.name?.length > 6 || (!tool.input && !tool.output && tool.exitCode === undefined))
-            detail.append(node('div', '', tool.name));
-          if (tool.input)
-            detail.append(node('strong', '', '调用内容'), node('pre', '', tool.input));
-          if (tool.output)
-            detail.append(node('strong', '', '执行结果'), node('pre', '', tool.output));
-          if (tool.exitCode !== undefined)
-            detail.append(node('span', '', '退出码 ' + tool.exitCode));
-          item.append(row, detail);
-          group.append(item);
-        }
-        return group;
+        const detail = node('div', 'tool-detail');
+        const expand = node('button', 'tool-detail-read', '展开阅读');
+        expand.type = 'button';
+        expand.dataset.toolDetailKey = key + ':detail';
+        expand.onclick = openDetail;
+        detail.append(expand);
+        if (tool.name?.length > 6 || (!tool.input && !tool.output && tool.exitCode === undefined))
+          detail.append(node('div', '', tool.name));
+        if (tool.input) detail.append(node('strong', '', '调用内容'), node('pre', '', tool.input));
+        if (tool.output)
+          detail.append(node('strong', '', '执行结果'), node('pre', '', tool.output));
+        if (tool.exitCode !== undefined) detail.append(node('span', '', '退出码 ' + tool.exitCode));
+        item.append(row, detail);
+        group.append(item);
       }
-      if (event.type === 'activity') return node('div', 'activity', `↳ ${event.text}`);
-      if (event.type === 'task_report_read') {
-        try {
-          const r = JSON.parse(event.text);
-          return node(
-            'div',
-            'activity',
-            `报告全文已由框架提供 · ${r.reportId} · v${r.version} · 运行 ${r.runId}`,
-          );
-        } catch {
-          return node('div', 'activity', '报告读取记录无法解析');
-        }
-      }
-      if (event.type === 'agent_input') {
-        const input = event.input;
-        const task = state.tasks?.find((t) => t.sessionId === selected);
-        const initial =
-          task &&
-          input.userText?.startsWith(
-            '任务：' +
-              task.title +
-              '\n目标：' +
-              task.objective +
-              '\n验收条件：' +
-              task.criteria +
-              '\n',
-          ) &&
-          input.userText.includes('这是一个独立任务 session');
-        const author =
-          input.origin === 'task-coordination'
-            ? '任务协调'
-            : input.origin === 'child-report'
-              ? '子任务报告'
-              : initial
-                ? '任务目标'
-                : '用户';
-        const explicit = '\n\n用户本次要求：\n';
-        const extra = initial && input.userText.indexOf(explicit);
-        const summary = initial
-          ? task.objective + (extra >= 0 ? input.userText.slice(extra) : '')
-          : input.userText;
-        const message = transcriptMessage(
-          input.origin === 'task-coordination' || input.origin === 'child-report'
-            ? 'report'
-            : 'user',
-          author,
-          event,
-          summary,
+      return group;
+    }
+    if (event.type === 'activity') return node('div', 'activity', `↳ ${event.text}`);
+    if (event.type === 'task_report_read') {
+      try {
+        const r = JSON.parse(event.text);
+        return node(
+          'div',
+          'activity',
+          `报告全文已由框架提供 · ${r.reportId} · v${r.version} · 运行 ${r.runId}`,
         );
-        const details = node('details', 'agent-input');
-        details.dataset.key = `input:${input.runId}`;
-        details.open = expanded.has(details.dataset.key);
+      } catch {
+        return node('div', 'activity', '报告读取记录无法解析');
+      }
+    }
+    if (event.type === 'agent_input') {
+      const input = event.input;
+      const task = state.tasks?.find((t) => t.sessionId === selected);
+      const initial =
+        task &&
+        input.userText?.startsWith(
+          '任务：' +
+            task.title +
+            '\n目标：' +
+            task.objective +
+            '\n验收条件：' +
+            task.criteria +
+            '\n',
+        ) &&
+        input.userText.includes('这是一个独立任务 session');
+      const author =
+        input.origin === 'task-coordination'
+          ? '任务协调'
+          : input.origin === 'child-report'
+            ? '子任务报告'
+            : initial
+              ? '任务目标'
+              : '用户';
+      const explicit = '\n\n用户本次要求：\n';
+      const extra = initial && input.userText.indexOf(explicit);
+      const summary = initial
+        ? task.objective + (extra >= 0 ? input.userText.slice(extra) : '')
+        : input.userText;
+      const message = transcriptMessage(
+        input.origin === 'task-coordination' || input.origin === 'child-report' ? 'report' : 'user',
+        author,
+        event,
+        summary,
+      );
+      const details = node('details', 'agent-input');
+      details.dataset.key = `input:${input.runId}`;
+      details.open = expanded.has(details.dataset.key);
+      details.append(
+        node(
+          'summary',
+          '',
+          `${input.status === 'submitted' && input.receipt ? '原生 Agent 已受理' : input.status === 'submitted' ? '已记录提交，历史记录没有受理回执' : input.status === 'sending' ? '正在发送，尚未确认原生受理' : '输入已准备，尚未发送'} · 输入详情`,
+        ),
+        node(
+          'p',
+          'footnote',
+          `${input.agent} · ${input.workspace} · ${input.nativeId || '原生会话待建立'}`,
+        ),
+        node('pre', '', input.text),
+      );
+      if (input.instructions)
         details.append(
+          node(
+            'strong',
+            '',
+            `本轮框架提供的附加指令（${input.instructionMode || '原生配置字段'}）`,
+          ),
+          node('pre', '', input.instructions),
+        );
+      for (const h of input.handoffs || []) {
+        const report = node('details', 'task-settings');
+        report.dataset.key = `handoff:${event.id}:${h.reportId}`;
+        report.open = expanded.has(report.dataset.key);
+        report.append(
           node(
             'summary',
             '',
-            `${input.status === 'submitted' && input.receipt ? '原生 Agent 已受理' : input.status === 'submitted' ? '已记录提交，历史记录没有受理回执' : input.status === 'sending' ? '正在发送，尚未确认原生受理' : '输入已准备，尚未发送'} · 输入详情`,
+            `关联交接资料：${h.sourceTitle} · ${h.sourceSessionId.slice(0, 8)} · v${h.version}`,
           ),
-          node(
-            'p',
-            'footnote',
-            `${input.agent} · ${input.workspace} · ${input.nativeId || '原生会话待建立'}`,
-          ),
-          node('pre', '', input.text),
+          node('p', '', h.summary),
         );
-        if (input.instructions)
-          details.append(
-            node(
-              'strong',
-              '',
-              `本轮框架提供的附加指令（${input.instructionMode || '原生配置字段'}）`,
-            ),
-            node('pre', '', input.instructions),
-          );
-        for (const h of input.handoffs || []) {
-          const report = node('details', 'task-settings');
-          report.append(
-            node(
-              'summary',
-              '',
-              `关联交接资料：${h.sourceTitle} · ${h.sourceSessionId.slice(0, 8)} · v${h.version}`,
-            ),
-            node('p', '', h.summary),
-          );
-          const view = node('button', '', '查看交接文档 ↗'),
-            caller = selected;
-          view.onclick = safe(async () =>
-            showReportDocument(await api(`/sessions/${caller}/reports/${h.reportId}/document`)),
-          );
-          report.append(view);
-          details.append(report);
+        const view = node('button', '', '查看交接文档 ↗'),
+          caller = selected;
+        view.onclick = safe(async () =>
+          showReportDocument(await api(`/sessions/${caller}/reports/${h.reportId}/document`), {
+            onFileLink: (next) =>
+              void safe(() => openWorkspaceDocument(next, caller, { reportId: h.reportId }))(),
+          }),
+        );
+        report.append(view);
+        details.append(report);
+      }
+      message.append(details);
+      return message;
+    }
+    if (event.type === 'decision') {
+      try {
+        const entry = JSON.parse(event.text);
+        if (entry.source === 'parent') {
+          const message = transcriptMessage('decision', '父任务已代答', event, '');
+          const details = node('details', '');
+          details.dataset.key = 'answer-' + entry.id;
+          details.open = expanded.has(details.dataset.key);
+          details.append(node('summary', '', entry.parentTitle + ' · 查看回答与依据'));
+          for (const q of entry.questions)
+            details.append(node('p', '', q.question + ' ' + entry.answer.answers[q.id].join('、')));
+          details.append(node('p', '', '依据：' + entry.reason));
+          message.querySelector('.body').append(details);
+          return message;
         }
-        message.append(details);
-        return message;
-      }
-      if (event.type === 'decision') {
+        if (entry.answer?.answers)
+          return transcriptMessage(
+            'decision',
+            '用户回答',
+            event,
+            Object.values(entry.answer.answers).flat().join('、'),
+          );
+      } catch {}
+    }
+    // Resolve authors from this event's stage. The current agent may have taken over later.
+    const agent = stages.find((s) => s.id === event.stageId)?.agent;
+    const author =
+      {
+        user: '用户',
+        assistant: state.agentCatalog?.find((a) => a.id === agent)?.name || agent || 'Agent',
+        decision: '审批决定',
+        topic_summary_input: '子任务报告',
+        task_coordination: '任务进展',
+        error: '执行异常',
+        delivery_error: '投递异常',
+      }[event.type] || '系统';
+    return transcriptMessage(event.type, author, event, taskEventText(event));
+  }
+  const { keep, commit } = createTranscriptPatch(container);
+  if (transcriptCursor)
+    keep('older', transcriptCursor, () => {
+      const more = node('button', '', '加载更早的对话');
+      more.onclick = safe(async () => {
+        const { signal } = transcriptController;
+        more.disabled = true;
         try {
-          const entry = JSON.parse(event.text);
-          if (entry.source === 'parent') {
-            const message = transcriptMessage('decision', '父任务已代答', event, '');
-            const details = node('details', '');
-            details.dataset.key = 'answer-' + entry.id;
-            details.open = expanded.has(details.dataset.key);
-            details.append(node('summary', '', entry.parentTitle + ' · 查看回答与依据'));
-            for (const q of entry.questions)
-              details.append(
-                node('p', '', q.question + ' ' + entry.answer.answers[q.id].join('、')),
-              );
-            details.append(node('p', '', '依据：' + entry.reason));
-            message.querySelector('.body').append(details);
-            return message;
-          }
-          if (entry.answer?.answers)
-            return transcriptMessage(
-              'decision',
-              '用户回答',
-              event,
-              Object.values(entry.answer.answers).flat().join('、'),
-            );
-        } catch {}
-      }
-      // Resolve authors from this event's stage. The current agent may have taken over later.
-      const agent = stages.find((s) => s.id === event.stageId)?.agent;
-      const author =
-        {
-          user: '用户',
-          assistant: state.agentCatalog?.find((a) => a.id === agent)?.name || agent || 'Agent',
-          decision: '审批决定',
-          topic_summary_input: '子任务报告',
-          task_coordination: '任务进展',
-          error: '执行异常',
-          delivery_error: '投递异常',
-        }[event.type] || '系统';
-      return transcriptMessage(event.type, author, event, taskEventText(event));
-    }),
-  );
-  const coverage = node(
-    'p',
-    'footnote',
-    '展示框架实际提交的输入、公开回复和工具事件；原生未暴露的内部上下文不在此列，旧轮次可能缺少输入快照。',
-  );
-  if (!daily) container.prepend(coverage);
-  if (transcriptCursor) {
-    const more = node('button', '', '加载更早的对话'),
-      caller = selected;
-    more.onclick = safe(async () => {
-      more.disabled = true;
-      const stage = transcriptStage;
-      const page = await api(
-        `/sessions/${caller}/transcript?before=${transcriptCursor}${stage ? `&stage=${stage}` : ''}`,
-      );
-      if (caller !== selected || stage !== transcriptStage) return;
-      for (const e of page.events) transcriptRows.set(e.id, e);
-      transcriptCursor = page.nextBefore;
-      eventSignature = '';
-      renderEvents(
-        [...transcriptRows.values()].sort((a, b) => a.id - b.id),
-        { prepend: true },
-      );
+          const page = await transcriptPage(
+            selected,
+            new URLSearchParams({ before: String(transcriptCursor) }),
+            signal,
+          );
+          if (signal.aborted) return;
+          mergeTranscript(page.events);
+          transcriptCursor = page.nextBefore;
+          renderEvents(
+            [...transcriptRows.values()].sort((a, b) => a.id - b.id),
+            { prepend: true },
+          );
+        } finally {
+          more.disabled = false;
+        }
+      });
+      return more;
     });
-    container.prepend(more);
+  if (!daily)
+    keep('coverage', true, () =>
+      node(
+        'p',
+        'footnote',
+        '展示框架实际提交的输入、公开回复和工具事件；原生未暴露的内部上下文不在此列，旧轮次可能缺少输入快照。',
+      ),
+    );
+  const items =
+    daily && stages.length === 1 && visible.every((e) => e.stageId === stages[0].id)
+      ? visible
+      : withBoundaries;
+  const boundaries = new Map();
+  for (const item of items) {
+    let key = String(item.id),
+      signature = item.source ?? item;
+    if (item.type === 'tools') {
+      key = 'tools:' + item.id;
+      signature = item.versions.join(',');
+    } else if (item.type === 'stage-boundary') {
+      const count = boundaries.get(item.id) ?? 0;
+      boundaries.set(item.id, count + 1);
+      key = 'stage:' + item.id + (count ? ':' + count : '');
+      signature = item.label;
+    }
+    keep(key, signature, () => renderItem(item));
   }
   if (!visible.length)
-    container.append(
+    keep('empty', true, () =>
       node('p', 'empty-messages', '会话已就绪。发送第一条消息，让 Agent 开始工作。'),
     );
+  commit();
   restoreScroll();
 }
 if (!$('approval-reader')) {
@@ -996,6 +1518,7 @@ let scopeConfirmation;
 function confirmApprovalScope(card, request, option, submit) {
   if (scopeConfirmation?.dialog.open || !card.isConnected) return;
   const dialog = node('dialog', 'approval-scope-confirm');
+  let choice = option;
   const title = node('h2', '', option.label);
   title.id = 'approval-scope-title';
   const description = node(
@@ -1019,19 +1542,42 @@ function confirmApprovalScope(card, request, option, submit) {
       showError(new Error('审批请求已变化或过期，未提交授权。'));
       return;
     }
-    submit();
+    submit(choice);
   };
   dialog.onclose = () => {
     if (scopeConfirmation?.dialog === dialog) scopeConfirmation = undefined;
     dialog.remove();
   };
+  dialog.append(title, node('strong', '', request.approvalSummary?.operation || request.title));
+  const session = request.approvalOffer?.sessionOption;
+  if (option.id === 'class' && session?.id === 'session') {
+    const label = node('label', 'choice');
+    const checkbox = node('input');
+    checkbox.type = 'checkbox';
+    checkbox.onchange = () => {
+      choice = checkbox.checked ? session : option;
+      title.textContent = choice.label;
+      description.textContent = choice.description;
+      confirm.textContent = '确认' + choice.label;
+    };
+    label.append(checkbox, session.label);
+    description.setAttribute('aria-live', 'polite');
+    dialog.append(label);
+  }
+  if (option.id === 'directory') {
+    const risk = request.approvalRisk;
+    dialog.append(node('code', 'directory-scope', risk.scope.directory));
+    confirm.textContent = risk.category === 'directory-edit' ? '确认本轮编辑' : '确认本轮读取';
+    description.append(
+      node(
+        'span',
+        'directory-limit',
+        '该目录在工作区外。授权仅限当前会话，本轮匹配的待审批申请也会立即通过。',
+      ),
+    );
+  }
   actions.append(back, confirm);
-  dialog.append(
-    title,
-    node('strong', '', request.approvalSummary?.operation || request.title),
-    description,
-    actions,
-  );
+  dialog.append(description, actions);
   document.body.append(dialog);
   scopeConfirmation = { card, dialog };
   dialog.showModal();
@@ -1062,8 +1608,9 @@ async function chooseFutureTurns(card, request, origin) {
     node(
       'p',
       '',
-      '从下一轮起生效，仅限这个会话。当前工具仍需单独决定。保留' +
-        (boundary === 'workspace' ? '工作区写入沙箱。' : '只读沙箱。'),
+      '从下一轮起生效，仅限这个会话。当前工具仍需单独决定。保留范围「' +
+        permissionBoundaries[boundary][0] +
+        '」。',
     ),
     select,
     status,
@@ -1077,24 +1624,32 @@ async function chooseFutureTurns(card, request, origin) {
   scopeConfirmation = { card, dialog };
   dialog.showModal();
   try {
-    const data = await api(`/sessions/${target}/approval-policy?refresh=1`);
+    const data = await api(`/sessions/${target}/approval-policy?refresh=execution`);
     if (!dialog.open || !card.isConnected) return;
     const presets = futureTurnPresets(data, boundary);
     if (!presets.length || data.pendingExecutionPolicy)
-      throw Error('当前没有可用选项或已有排队设置，请查看审批策略。');
-    const labels = { risk: '风险分级自动', ask: '按需人工确认', quiet: '免审批执行' };
-    select.replaceChildren(...presets.map((id) => new Option(labels[id], id)));
+      throw Error('当前没有可用选项或已有排队设置，请查看任务权限。');
+
+    select.replaceChildren(
+      ...presets.map(
+        (id) => new Option(permissionModes[id][0] + (id === 'native-auto' ? '（推荐）' : ''), id),
+      ),
+    );
     select.hidden = false;
-    select.value = data.frameworkMode === 'manual' ? 'ask' : 'risk';
+    const current = data.frameworkMode === 'manual' ? 'ask' : 'risk';
+    select.value = current;
     select.onchange = () => {
       const quiet = select.value === 'quiet';
-      save.disabled = !select.value;
-      save.textContent = quiet ? '确认后续轮次免审批' : '保存';
-      status.textContent = quiet
-        ? '沙箱内的删除、脚本等高风险操作也可能直接执行。超出沙箱的操作可能失败。可随时在审批策略中改回。'
-        : select.value === 'risk'
-          ? '自动处理核验通过的普通读写，风险或范围不明的请求仍需确认。'
-          : '原生上报的工具请求由你确认。';
+      save.disabled = !select.value || select.value === current;
+      save.textContent = quiet ? '确认后续轮次不再询问' : '保存';
+      status.textContent =
+        select.value === 'native-auto'
+          ? permissionModes['native-auto'][1]
+          : quiet
+            ? '沙箱内的删除、脚本等高风险操作也可能直接执行。超出沙箱的操作可能失败。可随时在任务权限中改回。'
+            : select.value === 'risk'
+              ? '自动处理核验通过的普通读写，风险或范围不明的请求仍需确认。'
+              : '原生上报的工具请求由你确认。';
     };
     select.onchange();
     save.onclick = async () => {
@@ -1118,6 +1673,280 @@ async function chooseFutureTurns(card, request, origin) {
   }
 }
 const interactionCards = new WeakMap();
+const submittingAnswers = new Set();
+function interactionCard(request, drawer = false) {
+  const card = node('div', 'interaction');
+  interactionCards.set(card, JSON.stringify(request));
+  card.dataset.requestId = request.id;
+  if (request.parentSessionId) {
+    const details = node('details', '');
+    const child = state.tasks?.find((t) => t.sessionId === request.sessionId);
+    const label =
+      selected === request.parentSessionId
+        ? '正在协调子任务 · ' + (child?.title || request.sessionId.slice(0, 8))
+        : '等待父任务回答 · ' + request.parentTitle;
+    details.append(node('summary', '', label));
+    for (const q of request.questions)
+      details.append(node('p', '', q.question + ' ' + q.options.join(' / ')));
+    const takeover = node('button', '', '接管回答');
+    takeover.type = 'button';
+    takeover.onclick = safe(async () => {
+      await api('/sessions/' + request.sessionId + '/takeover-question', { id: request.id });
+      await refresh();
+    });
+    card.append(details, takeover);
+    return card;
+  }
+  if (request.kind === 'approval') {
+    card.classList.add('approval-card');
+    const risk = request.approvalRisk;
+    const level = risk?.level || 'unknown';
+    const banner = node('div', 'approval-risk-banner risk-' + level);
+    banner.append(
+      node('strong', '', riskLabels[level]),
+      node('span', '', risk?.reason || '请核对操作和参数。'),
+    );
+    card.append(banner);
+    const summary = request.approvalSummary;
+    const heading = node('div', 'approval-heading');
+    const expand = node('button', 'approval-expand', '展开审批');
+    expand.type = 'button';
+    expand.onclick = () => showApprovalReader(card, request, expand);
+    heading.append(
+      node('h3', 'approval-operation', summary?.operation || request.title),
+      ...(drawer ? [] : [expand]),
+    );
+    card.append(heading);
+    if (summary?.preview?.text)
+      card.append(node('pre', 'approval-command-preview', summary.preview.text));
+  } else card.append(node('h3', '', request.title));
+  const origin = state.sessions.find((s) => s.id === request.sessionId);
+  if (!drawer)
+    card.append(
+      node(
+        'p',
+        request.kind === 'approval' ? 'approval-origin' : 'footnote',
+        `来自：${origin?.title || request.sessionId} · ${request.sessionId.slice(0, 8)}`,
+      ),
+    );
+  const decide = safe(async (answer) => {
+    if (!card.isConnected || submittingAnswers.has(request.id)) return;
+    submittingAnswers.add(request.id);
+    card.querySelector('.answer-error')?.remove();
+    const cards = [card, ...document.querySelectorAll('.interaction')].filter(
+      (item) => item.dataset.requestId === request.id,
+    );
+    const buttons = [...new Set(cards.flatMap((item) => [...item.querySelectorAll('button')]))];
+    if (approvalReaderRequest === request.id)
+      $('approval-reader-status').textContent = '正在提交审批决定…';
+    if (drawer && card.contains(document.activeElement)) card.focus({ preventScroll: true });
+    buttons.forEach((b) => (b.disabled = true));
+    try {
+      await api(`/sessions/${request.sessionId}/answer`, { id: request.id, answer });
+      $('error').hidden = true;
+      await refresh();
+      if (approvalReaderRequest === request.id) closeApprovalReader();
+    } catch (error) {
+      if (approvalReaderRequest === request.id)
+        $('approval-reader-status').textContent = error.message;
+      if (drawer) {
+        const message = node('p', 'answer-error', error.message);
+        message.setAttribute('role', 'alert');
+        card.append(message);
+      } else throw error;
+    } finally {
+      submittingAnswers.delete(request.id);
+      buttons.forEach((b) => (b.disabled = false));
+    }
+  });
+  if (request.elicitation) {
+    if (request.kind === 'question') card.append(node('p', 'elicitation-detail', request.detail));
+    if (request.elicitation.url) {
+      try {
+        const url = new URL(request.elicitation.url);
+        if (['http:', 'https:'].includes(url.protocol) && !url.username && !url.password) {
+          const link = node('a', 'button-link', '打开授权页面 ↗');
+          link.href = url.href;
+          link.target = '_blank';
+          link.rel = 'noopener noreferrer';
+          card.append(link);
+        }
+      } catch {}
+    }
+  }
+  if (request.kind === 'approval') {
+    const summary = request.approvalSummary;
+    if (summary) {
+      const facts = node('dl', 'approval-facts');
+      for (const fact of summary.facts) {
+        if (
+          summary.preview?.text &&
+          ['命令预览', '变更行数', '文件概览'].includes(fact.label) &&
+          fact.value === summary.preview.text
+        )
+          continue;
+        facts.append(node('dt', '', fact.label), node('dd', '', fact.value));
+      }
+      if (facts.childElementCount) card.append(facts);
+      if (summary.caution) card.append(node('p', 'approval-caution', summary.caution));
+    }
+    const options = supportedApprovalOptions(request);
+    const rule = request.approvalRisk?.rule;
+    const count = request.approvalRuleCount;
+    const directory = ['path-boundary', 'workspace-boundary'].includes(rule);
+    if (!drawer && (directory || count > 1)) {
+      const hint = node('div', 'approval-repeat');
+      hint.append(
+        node(
+          'strong',
+          '',
+          (request.approvalRisk?.scope?.directory ? '文件在工作目录外' : approvalReason(rule)) +
+            (count ? ' · 同类申请第 ' + count + ' 次' : ''),
+        ),
+      );
+      if (options.some((o) => o.id === 'directory')) {
+        const risk = request.approvalRisk;
+        hint.append(
+          node('p', '', '工作目录为 ' + (origin?.workspace || '未上报') + '。本次目标在以下目录。'),
+          node('code', 'directory-scope', risk.scope.directory),
+          node(
+            'p',
+            '',
+            risk.category === 'directory-edit'
+              ? '如需连续编辑，可只授权本轮在此目录新建或修改直属普通文件。'
+              : '如需连续读取，可只授权本轮读取此目录的直属普通文件。',
+          ),
+        );
+      } else if (directory && origin)
+        hint.append(
+          node(
+            'p',
+            '',
+            '当前工作目录为 ' +
+              origin.workspace +
+              '。若目标属于其他项目，可在本轮结束后切换目录。受保护路径仍需单独确认。',
+          ),
+        );
+      else if (options.some((o) => o.id === 'class'))
+        hint.append(
+          node('p', '', '可选择「本轮允许此类」。符合授权范围的待审批和后续请求将自动通过。'),
+        );
+      const settings = node('button', '', count > 1 ? '太频繁？调整任务权限' : '查看任务权限');
+      settings.type = 'button';
+      settings.onclick = () => openApprovalPolicy(request.sessionId);
+      hint.append(settings);
+      card.append(hint);
+    }
+    const actions = node('div', 'answers');
+    for (const option of options) {
+      const style =
+        option.id === 'allow'
+          ? 'primary'
+          : option.id === 'deny' && request.approvalRisk?.level === 'high'
+            ? 'danger'
+            : '';
+      const b = node('button', style, option.label);
+      b.type = 'button';
+      b.dataset.approvalOption = option.id;
+      b.title = option.description || '';
+      const submit = ({ id }) =>
+        decide(
+          ['class', 'directory'].includes(id)
+            ? { allow: true, scope: id, offerId: request.approvalOffer?.id }
+            : id === 'session'
+              ? { allow: true, scope: 'session' }
+              : id === 'cancel'
+                ? { allow: false, cancel: true }
+                : { allow: id === 'allow' },
+        );
+      b.onclick = ['class', 'directory', 'session'].includes(option.id)
+        ? () => confirmApprovalScope(card, request, option, submit)
+        : () => submit(option);
+      actions.append(b);
+    }
+    card.append(actions);
+    if (!drawer && request.futureTurnChoice) {
+      const choose = node('button', 'future-turn-policy', '设置本会话后续轮次审批');
+      choose.type = 'button';
+      choose.onclick = () => chooseFutureTurns(card, request, origin);
+      card.append(choose);
+    }
+    const detail = node('details', 'approval-detail');
+    detail.open =
+      !drawer &&
+      !summary?.preview?.text &&
+      ['high', 'unknown'].includes(request.approvalRisk?.level);
+    detail.append(
+      node(
+        'summary',
+        '',
+        !drawer && summary?.preview?.truncated ? '展开完整命令与参数' : '查看完整参数',
+      ),
+      node('pre', '', request.detail),
+    );
+    const policy = request.approvalContext ? ' · 策略：' + request.approvalContext.label : '';
+    card.append(detail, node('p', 'approval-footer', '仅按所选范围生效 · 超时自动拒绝' + policy));
+  } else {
+    const inputs = new Map();
+    if (request.detail) card.append(node('p', 'approval-caution', request.detail));
+    for (const question of request.questions || []) {
+      const group = node('fieldset', 'question');
+      group.append(node('legend', '', question.question));
+      const choices = [];
+      let other;
+      for (const [index, option] of (question.options || []).entries()) {
+        const label = node('label', 'choice'),
+          input = node('input');
+        input.type = question.multiSelect ? 'checkbox' : 'radio';
+        input.name = `${drawer ? 'inbox:' : ''}${request.id}:${question.id}`;
+        input.value = option;
+        input.onchange = () => {
+          if (input.checked && other) other.value = '';
+        };
+        const detail = node('span', '', option);
+        if (question.descriptions?.[index])
+          detail.append(node('small', '', question.descriptions[index]));
+        label.append(input, detail);
+        group.append(label);
+        choices.push(input);
+      }
+      if (!choices.length || question.allowOther !== false) {
+        const label = node('label', '', choices.length ? '自定义回答（与选项二选一）' : '回答');
+        other = node('input');
+        other.placeholder = '输入回答';
+        other.maxLength = 8000;
+        other.oninput = () => {
+          if (other.value) choices.forEach((c) => (c.checked = false));
+        };
+        label.append(other);
+        group.append(label);
+      }
+      if (question.multiSelect) group.append(node('small', '', '可选择多项。'));
+      inputs.set(question.id, () =>
+        other?.value.trim() ? [other.value] : choices.filter((c) => c.checked).map((c) => c.value),
+      );
+      card.append(group);
+    }
+    const actions = node('div', 'answers');
+    if (request.elicitation)
+      for (const [action, label] of [
+        ['decline', '拒绝本次请求'],
+        ['cancel', '取消本次请求'],
+      ]) {
+        const b = node('button', '', label);
+        b.onclick = () => decide({ answers: {}, action });
+        actions.append(b);
+      }
+    const submit = node('button', 'primary', '提交全部回答');
+    submit.onclick = () =>
+      decide({
+        answers: Object.fromEntries([...inputs].map(([id, values]) => [id, values()])),
+      });
+    actions.append(submit);
+    card.append(actions);
+  }
+  return card;
+}
 function renderInteractions() {
   const delegated = (state.delegatedQuestions ?? []).filter(
     (q) => q.sessionId === selected || q.parentSessionId === selected,
@@ -1141,215 +1970,7 @@ function renderInteractions() {
       const prior = existing.get(request.id);
       const key = JSON.stringify(request);
       if (prior && interactionCards.get(prior) === key) return prior;
-      const card = node('div', 'interaction');
-      interactionCards.set(card, key);
-      card.dataset.requestId = request.id;
-      if (request.parentSessionId) {
-        const details = node('details', '');
-        const child = state.tasks?.find((t) => t.sessionId === request.sessionId);
-        const label =
-          selected === request.parentSessionId
-            ? '正在协调子任务 · ' + (child?.title || request.sessionId.slice(0, 8))
-            : '等待父任务回答 · ' + request.parentTitle;
-        details.append(node('summary', '', label));
-        for (const q of request.questions)
-          details.append(node('p', '', q.question + ' ' + q.options.join(' / ')));
-        const takeover = node('button', '', '接管回答');
-        takeover.type = 'button';
-        takeover.onclick = safe(async () => {
-          await api('/sessions/' + request.sessionId + '/takeover-question', { id: request.id });
-          await refresh();
-        });
-        card.append(details, takeover);
-        return card;
-      }
-      if (request.kind === 'approval') {
-        card.classList.add('approval-card');
-        const heading = node('div', 'approval-heading');
-        const expand = node('button', 'approval-expand', '展开审批');
-        expand.onclick = () => showApprovalReader(card, request, expand);
-        heading.append(node('h3', '', request.title), expand);
-        card.append(heading);
-      } else card.append(node('h3', '', request.title));
-      const origin = state.sessions.find((s) => s.id === request.sessionId);
-      card.append(
-        node(
-          'p',
-          'footnote',
-          `来自：${origin?.title || request.sessionId} · ${request.sessionId.slice(0, 8)}`,
-        ),
-      );
-      const decide = safe(async (answer) => {
-        const cards = [card, ...document.querySelectorAll('.interaction')].filter(
-          (item) => item.dataset.requestId === request.id,
-        );
-        const buttons = [...new Set(cards.flatMap((item) => [...item.querySelectorAll('button')]))];
-        if (approvalReaderRequest === request.id)
-          $('approval-reader-status').textContent = '正在提交审批决定…';
-        buttons.forEach((b) => (b.disabled = true));
-        try {
-          await api(`/sessions/${request.sessionId}/answer`, { id: request.id, answer });
-          $('error').hidden = true;
-          await refresh();
-          if (approvalReaderRequest === request.id) closeApprovalReader();
-        } catch (error) {
-          if (approvalReaderRequest === request.id)
-            $('approval-reader-status').textContent = error.message;
-          throw error;
-        } finally {
-          buttons.forEach((b) => (b.disabled = false));
-        }
-      });
-      if (request.elicitation) {
-        if (request.kind === 'question')
-          card.append(node('p', 'elicitation-detail', request.detail));
-        if (request.elicitation.url) {
-          try {
-            const url = new URL(request.elicitation.url);
-            if (['http:', 'https:'].includes(url.protocol) && !url.username && !url.password) {
-              const link = node('a', 'button-link', '打开授权页面 ↗');
-              link.href = url.href;
-              link.target = '_blank';
-              link.rel = 'noopener noreferrer';
-              card.append(link);
-            }
-          } catch {}
-        }
-      }
-      if (request.kind === 'approval') {
-        const summary = request.approvalSummary;
-        card.append(node('p', 'approval-operation', summary?.operation || '原生工具请求'));
-        if (summary) {
-          const facts = node('dl', 'approval-facts');
-          for (const fact of summary.facts) {
-            facts.append(node('dt', '', fact.label), node('dd', '', fact.value));
-          }
-          card.append(facts);
-          if (summary.caution) card.append(node('p', 'approval-caution', summary.caution));
-        }
-        const detail = node('details', 'approval-detail');
-        detail.open = ['high', 'unknown'].includes(request.approvalRisk?.level);
-        detail.append(node('summary', '', '查看完整请求'), node('pre', '', request.detail));
-        card.append(
-          detail,
-          node(
-            'p',
-            'footnote',
-            '摘要由程序提取，不能代表完整影响范围。授权范围以所选选项为准，仅此会话；超时不会自动批准。',
-          ),
-        );
-        const actions = node('div', 'answers');
-        if (request.approvalContext)
-          card.append(
-            node(
-              'p',
-              'footnote',
-              `审批策略：${request.approvalContext.label}。${request.approvalContext.description}`,
-            ),
-          );
-        if (request.approvalRisk)
-          card.append(
-            node(
-              'p',
-              'footnote',
-              `风险：${{ low: '低', medium: '中', high: '高', unknown: '待判断' }[request.approvalRisk.level]} · ${request.approvalRisk.reason}`,
-            ),
-          );
-        const options = supportedApprovalOptions(request);
-        if (request.approvalOptions?.some((o) => o.id === 'auto'))
-          card.append(node('p', 'footnote', '请在“审批策略”中单独设置自动审批。'));
-        for (const option of options) {
-          if (option.description)
-            card.append(node('p', 'footnote', `${option.label}：${option.description}`));
-          const b = node('button', option.id === 'allow' ? 'primary' : '', option.label);
-          b.dataset.approvalOption = option.id;
-          b.title = option.description || '';
-          const submit = () =>
-            decide(
-              option.id === 'class'
-                ? { allow: true, scope: 'class', offerId: request.approvalOffer?.id }
-                : option.id === 'session'
-                  ? { allow: true, scope: 'session' }
-                  : option.id === 'cancel'
-                    ? { allow: false, cancel: true }
-                    : { allow: option.id === 'allow' },
-            );
-          b.onclick = ['class', 'session'].includes(option.id)
-            ? () => confirmApprovalScope(card, request, option, submit)
-            : submit;
-          actions.append(b);
-        }
-        if (!options.some((o) => ['session', 'class'].includes(o.id)))
-          card.append(node('p', 'footnote', '本次未提供会话内授权，不能扩大为“允许所有”。'));
-        card.append(actions);
-        if (request.futureTurnChoice) {
-          const choose = node('button', 'future-turn-policy', '设置本会话后续轮次审批');
-          choose.type = 'button';
-          choose.onclick = () => chooseFutureTurns(card, request, origin);
-          card.append(choose);
-        }
-      } else {
-        const inputs = new Map();
-        if (request.detail) card.append(node('p', 'approval-caution', request.detail));
-        for (const question of request.questions || []) {
-          const group = node('fieldset', 'question');
-          group.append(node('legend', '', question.question));
-          const choices = [];
-          let other;
-          for (const [index, option] of (question.options || []).entries()) {
-            const label = node('label', 'choice'),
-              input = node('input');
-            input.type = question.multiSelect ? 'checkbox' : 'radio';
-            input.name = `${request.id}:${question.id}`;
-            input.value = option;
-            input.onchange = () => {
-              if (input.checked && other) other.value = '';
-            };
-            const detail = node('span', '', option);
-            if (question.descriptions?.[index])
-              detail.append(node('small', '', question.descriptions[index]));
-            label.append(input, detail);
-            group.append(label);
-            choices.push(input);
-          }
-          if (!choices.length || question.allowOther !== false) {
-            const label = node('label', '', choices.length ? '自定义回答（与选项二选一）' : '回答');
-            other = node('input');
-            other.placeholder = '输入回答';
-            other.maxLength = 8000;
-            other.oninput = () => {
-              if (other.value) choices.forEach((c) => (c.checked = false));
-            };
-            label.append(other);
-            group.append(label);
-          }
-          if (question.multiSelect) group.append(node('small', '', '可选择多项。'));
-          inputs.set(question.id, () =>
-            other?.value.trim()
-              ? [other.value]
-              : choices.filter((c) => c.checked).map((c) => c.value),
-          );
-          card.append(group);
-        }
-        const actions = node('div', 'answers');
-        if (request.elicitation)
-          for (const [action, label] of [
-            ['decline', '拒绝本次请求'],
-            ['cancel', '取消本次请求'],
-          ]) {
-            const b = node('button', '', label);
-            b.onclick = () => decide({ answers: {}, action });
-            actions.append(b);
-          }
-        const submit = node('button', 'primary', '提交全部回答');
-        submit.onclick = () =>
-          decide({
-            answers: Object.fromEntries([...inputs].map(([id, values]) => [id, values()])),
-          });
-        actions.append(submit);
-        card.append(actions);
-      }
-      return card;
+      return interactionCard(request);
     }),
   );
   if (scopeConfirmation && !scopeConfirmation.card.isConnected) scopeConfirmation.dialog.close();
@@ -1372,9 +1993,220 @@ function renderInteractions() {
   }
   restoreScroll();
 }
+
+function createGlobalInbox() {
+  const launch = $('global-inbox-launch');
+  const drawer = $('global-inbox-drawer');
+  const list = $('global-inbox-list');
+  const empty = $('global-inbox-empty');
+  const filters = $('global-inbox-filters');
+  let filter = 'all',
+    all = [],
+    items = [],
+    index = -1,
+    previousFocus;
+  const cards = new Map();
+  const key = (item) => item.kind + ':' + item.id;
+  const cardFor = (item) => cards.get(key(item)).card;
+
+  function close() {
+    drawer.hidden = true;
+    launch.setAttribute('aria-expanded', 'false');
+    (previousFocus?.isConnected ? previousFocus : launch).focus({ preventScroll: true });
+  }
+
+  function jump(item) {
+    close();
+    select(item.sessionId, item.taskId, {
+      tab: item.kind === 'review' ? 'results' : 'conversation',
+    });
+    if (item.kind === 'review') $('root-review').scrollIntoView({ block: 'nearest' });
+  }
+
+  function buildCard(item) {
+    const card = item.request
+      ? interactionCard(item.request, true)
+      : node('div', 'interaction review-card');
+    card.classList.add('drawer-item');
+    card.tabIndex = -1;
+    card.setAttribute('role', 'listitem');
+    const title = node('strong', 'inbox-task-title', item.title);
+    const expiry = item.expiresAt
+      ? new Date(item.expiresAt).toLocaleTimeString('zh-CN') + ' 到期'
+      : '';
+    const meta = node(
+      'p',
+      'inbox-meta',
+      [item.agent, item.workspace, expiry].filter(Boolean).join(' · '),
+    );
+    const banner = card.querySelector('.approval-risk-banner');
+    if (banner) banner.after(title, meta);
+    else card.prepend(title, meta);
+    const review = item.kind === 'review';
+    if (review)
+      card.append(
+        node(
+          'p',
+          'inbox-result',
+          item.task.result?.summary ||
+            item.task.progress?.summary ||
+            '任务已完成，请核对成果与验收条件。',
+        ),
+      );
+    const go = node('button', 'inbox-jump', review ? '去验收' : '跳转到任务');
+    go.type = 'button';
+    go.onclick = () => jump(item);
+    card.append(go);
+    return card;
+  }
+
+  function highlight(next, focus = true) {
+    index = next;
+    for (const [i, item] of items.entries()) {
+      const card = cardFor(item);
+      card.classList.toggle('drawer-item-active', i === index);
+      card.setAttribute('aria-current', String(i === index));
+    }
+    if (!focus) return;
+    const active = index < 0 ? empty : cardFor(items[index]);
+    active.focus({ preventScroll: true });
+    if (index < 0) return;
+    const box = active.getBoundingClientRect(),
+      viewport = list.getBoundingClientRect();
+    if (box.top < viewport.top || box.bottom > viewport.bottom) {
+      list.scrollBy({
+        top: box.top - viewport.top - 12,
+        behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth',
+      });
+    }
+  }
+
+  function render(first = false) {
+    const previous = items[index];
+    const focused = document.activeElement;
+    const hadFocus = list.contains(focused) || focused === empty;
+    pruneCards();
+    items = all.filter((item) => filter === 'all' || item.kind === filter);
+    for (const button of filters.children)
+      button.setAttribute('aria-pressed', String(button.dataset.kind === filter));
+    empty.hidden = !!items.length;
+    list.hidden = !items.length;
+    // Keep the original forms through updates, reordering and filter changes.
+    for (const [i, item] of all.entries()) {
+      const id = key(item);
+      const signature = JSON.stringify([
+        item.title,
+        item.agent,
+        item.workspace,
+        item.request ?? item.task,
+      ]);
+      if (cards.get(id)?.signature !== signature) {
+        cards.get(id)?.card.remove();
+        cards.set(id, { signature, card: buildCard(item) });
+      }
+      const card = cardFor(item);
+      card.hidden = filter !== 'all' && item.kind !== filter;
+      if (list.children[i] !== card) list.insertBefore(card, list.children[i] ?? null);
+    }
+    if (scopeConfirmation && !scopeConfirmation.card.isConnected) scopeConfirmation.dialog.close();
+    const priorIndex = previous ? items.findIndex((item) => key(item) === key(previous)) : -1;
+    const next = Math.min(
+      items.length - 1,
+      first ? 0 : priorIndex >= 0 ? priorIndex : Math.max(index, 0),
+    );
+    highlight(next, first || (hadFocus && (!focused.isConnected || focused === empty)));
+    if (
+      !first &&
+      hadFocus &&
+      focused.isConnected &&
+      focused !== empty &&
+      document.activeElement !== focused
+    )
+      focused.focus({ preventScroll: true });
+  }
+
+  function open() {
+    if (drawer.hidden) previousFocus = document.activeElement;
+    drawer.hidden = false;
+    launch.setAttribute('aria-expanded', 'true');
+    filter = 'all';
+    list.scrollTop = 0;
+    render(true);
+  }
+  launch.onclick = () => (drawer.hidden ? open() : close());
+  $('global-inbox-close').onclick = close;
+  filters.onclick = (event) => {
+    if (!event.target.dataset.kind) return;
+    filter = event.target.dataset.kind;
+    list.scrollTop = 0;
+    render(true);
+  };
+  function activate(event) {
+    const card = event.target.closest('.drawer-item');
+    if (card && card !== (items[index] && cardFor(items[index]))) {
+      const next = items.findIndex((item) => cardFor(item) === card);
+      if (next >= 0) highlight(next, false);
+    }
+  }
+  list.addEventListener('focusin', activate);
+  list.addEventListener('pointerdown', activate);
+  const option = (item, id) => cardFor(item).querySelector(`[data-approval-option="${id}"]`);
+  document.addEventListener(
+    'keydown',
+    (event) => {
+      if (event.isComposing || document.querySelector('dialog[open]')) return;
+      if (event.metaKey || event.ctrlKey) {
+        if (event.key === '.') launch.click();
+        else if (event.shiftKey && event.key.toLowerCase() === 'a') open();
+        else return;
+        event.preventDefault();
+        return;
+      }
+      if (drawer.hidden || (!drawer.contains(event.target) && event.target !== document.body))
+        return;
+      if (
+        handleDrawerKey(event, {
+          items,
+          currentIndex: index,
+          select: highlight,
+          close,
+          jump,
+          allow: (item) => option(item, 'allow')?.click(),
+          deny: (item) => option(item, 'deny')?.click(),
+          focusAllow: (item) => option(item, 'allow')?.focus(),
+        })
+      )
+        event.stopPropagation();
+    },
+    true,
+  );
+  function pruneCards() {
+    if (!cards.size) return;
+    const live = new Set(all.map(key));
+    for (const [id, { card }] of cards) {
+      if (!live.has(id)) {
+        card.remove();
+        cards.delete(id);
+      }
+    }
+  }
+  return (snapshot) => {
+    all = collectAttentionItems(snapshot);
+    const count = $('global-inbox-count');
+    count.textContent = all.length;
+    count.hidden = !all.length;
+    launch.setAttribute('aria-label', `待处理，${all.length} 项`);
+    $('global-inbox-summary').textContent = `共 ${all.length} 项`;
+    if (drawer.hidden) pruneCards();
+    else render();
+  };
+}
+
 let approvalPolicyTarget,
   approvalPolicyData,
-  approvalPolicyContext = 0;
+  approvalPolicyContext = 0,
+  permissionSnapshot,
+  lastExplicitBoundary;
 function renderApprovalPolicyFeedback(session) {
   const panel = $('approval-policy-feedback');
   if (!session) {
@@ -1384,7 +2216,7 @@ function renderApprovalPolicyFeedback(session) {
   let notice = approvalPolicyFeedback.get(session.id);
   if (!approvalPolicyFeedback.has(session.id) && session.pendingExecutionPolicy)
     notice = {
-      text: '审批策略已保存并排队，下一轮生效；当前轮保持不变。',
+      text: '任务权限已保存并排队，下一轮生效，当前轮保持不变。',
       requestId: session.pendingExecutionPolicy.id,
       tone: 'info',
     };
@@ -1396,32 +2228,133 @@ function renderApprovalPolicyFeedback(session) {
   }
   panel.hidden = !notice;
 }
-function showApprovalPolicyDescription() {
-  const preset = $('execution-preset').value;
-  for (const option of $('execution-boundary').options) {
-    option.disabled =
-      (preset === 'inherit' && option.value !== 'inherit') ||
-      !!approvalPolicyData?.executionCapabilities?.unsupported?.some(
-        (p) => p.preset === preset && p.boundary === option.value,
-      );
+function selectedPreset() {
+  return $('approval-policy-form').querySelector('input[name="permission-mode"]:checked')?.value;
+}
+function permissionChoice(id, selectedId) {
+  const [label, description] = permissionModes[id];
+  const choice = node('label', 'permission-choice');
+  const radio = node('input');
+  radio.type = 'radio';
+  radio.name = 'permission-mode';
+  radio.value = id;
+  radio.checked = selectedId === id;
+  const body = node('span');
+  const title = node('strong', '', label);
+  if (id === 'native-auto') title.append(node('span', 'permission-recommended', '推荐'));
+  body.append(title, node('small', '', description));
+  choice.append(radio, body);
+  return choice;
+}
+function renderPermissionBoundaries(boundary) {
+  const preset = selectedPreset();
+  const choices = allowedBoundaries(approvalPolicyData.executionCapabilities, preset);
+  const select = $('execution-boundary');
+  if (preset === 'inherit') boundary = 'inherit';
+  else if (preset && preset !== 'legacy') lastExplicitBoundary = boundary;
+  const valid = choices.includes(boundary);
+  select.replaceChildren(...choices.map((id) => new Option(permissionBoundaries[id][0], id)));
+  if (!valid && choices.length) {
+    select.prepend(new Option('请选择可用范围', ''));
   }
-  if ($('execution-boundary').selectedOptions[0]?.disabled)
-    $('execution-boundary').value = 'inherit';
-  $('approval-advanced').hidden = preset !== 'legacy';
-  $('execution-boundary-label').hidden = preset === 'legacy';
-  $('execution-description').textContent =
-    approvalPolicyData?.executionPresets?.find((p) => p.id === preset)?.description ||
-    '保留并可调整现有审批设置；选择新执行策略前请读取 Agent 能力。';
+  select.value = valid ? boundary : '';
+  $('execution-boundary-label').hidden = !choices.length || preset === 'inherit';
+}
+function permissionSession() {
+  return state.sessions.find((s) => s.id === approvalPolicyTarget);
+}
+function showApprovalPolicyDescription() {
+  const data = approvalPolicyData;
+  if (!data) return;
+  const preset = selectedPreset();
+  const boundary = $('execution-boundary').value;
+  const legacy = preset === 'legacy';
+  const recommendation = $('execution-preset').querySelector('.permission-recommended');
+  if (recommendation)
+    recommendation.hidden = !recommendNativeReview(
+      data.executionCapabilities,
+      boundary || (legacy ? 'inherit' : ''),
+    );
+  $('approval-advanced').hidden = !legacy;
+  $('execution-description').hidden = $('execution-boundary-label').hidden;
+  $('execution-description').textContent = permissionBoundaries[boundary]?.[1] || '';
   const framework = $('approval-framework-mode').value;
   $('approval-policy-description').textContent =
-    approvalPolicyData?.frameworkModes.find((m) => m.id === framework)?.description || '';
+    data.frameworkModes.find((m) => m.id === framework)?.description || '';
   $('approval-native-settings').hidden = framework !== 'native';
   const custom = $('approval-native-source').value === 'session';
   $('approval-native-custom').hidden = !custom;
   $('approval-native-inherit').hidden = custom;
+  const mode = $('approval-policy-mode').value;
   $('approval-native-description').textContent =
-    approvalPolicyData?.nativeModes.find((m) => m.id === $('approval-policy-mode').value)
-      ?.description || '先读取当前 Agent 实际支持的选项；未核验的模式不展示。';
+    data.nativeModes.find((m) => m.id === mode)?.description ||
+    '请先读取原生选项，再选择当前 Agent 支持的模式。';
+  const preview = permissionPreview(
+    preset,
+    boundary,
+    data.automation?.paused,
+    framework === 'native' && custom ? mode : '',
+  );
+  $('permission-preview').textContent =
+    preview.text +
+    (legacy &&
+    data.executionPolicy &&
+    data.executionPolicy.boundary !== 'inherit' &&
+    !(framework === 'manual' && data.frameworkMode === 'risk-based')
+      ? '原先指定的文件与终端权限会改用 Agent 默认值。'
+      : '');
+  $('permission-preview').classList.toggle('warning', preview.warning);
+  $('permission-warning').hidden = !preview.warning;
+  const probing = $('permission-advanced').hidden;
+  $('permission-summary').hidden = probing || (!!boundary && preset !== 'inherit');
+  $('permission-preview').hidden = probing;
+  $('permission-summary').textContent =
+    preset === 'inherit'
+      ? '审批和执行范围均沿用 Agent 默认设置'
+      : legacy
+        ? '原有审批设置 · 可在旧版兼容设置中修改'
+        : preset
+          ? '所选范围 · ' + (permissionBoundaries[boundary]?.[0] || '请选择允许操作范围')
+          : '当前设置已保留，请选择可用的审批方式。';
+  const session = permissionSession();
+  const active = ['running', 'waiting'].includes(session?.status);
+  const clearAuto = legacy && framework === 'manual' && data.frameworkMode === 'risk-based';
+  const blocked = !session || session.operation || ['detached', 'closed'].includes(session.status);
+  const invalid = legacy
+    ? (framework === 'native' && custom && !mode) || (active && !clearAuto)
+    : !boundary;
+  $('permission-timing').textContent = blocked
+    ? '当前会话暂不能修改权限'
+    : clearAuto
+      ? '保存后停止自动批准'
+      : active
+        ? legacy
+          ? '本轮结束后可修改原有设置'
+          : '下轮生效，本轮不变'
+        : '保存后供后续执行使用';
+  const saved = data.pendingExecutionPolicy ?? data.executionPolicy;
+  const unchanged = legacy
+    ? !saved &&
+      framework === data.frameworkMode &&
+      (framework !== 'native' ||
+        ($('approval-native-source').value === data.nativeSource &&
+          (!custom || mode === data.mode)))
+    : saved && saved.preset === preset && saved.boundary === boundary;
+  $('approval-policy-save').disabled =
+    !!unchanged ||
+    !!blocked ||
+    invalid ||
+    !preset ||
+    (preview.warning && !$('permission-ack').checked) ||
+    $('execution-load').disabled;
+  const switchButton = $('permission-switch');
+  switchButton.disabled =
+    !!blocked || active || session.id !== selected || $('workspace-settings').disabled;
+  switchButton.textContent = active
+    ? '本轮结束后可切换目录'
+    : session?.id !== selected
+      ? '请在来源会话中切换目录'
+      : '切换工作目录';
 }
 function renderGrantControls(data) {
   const controls = $('approval-grants');
@@ -1439,8 +2372,13 @@ function renderGrantControls(data) {
           epoch: data.automation.epoch,
         });
         if (target !== approvalPolicyTarget || context !== approvalPolicyContext) return;
-        approvalPolicyData = latest;
-        renderGrantControls(latest);
+        approvalPolicyData = {
+          ...latest,
+          promptCounts: data.promptCounts,
+          nativeReviewPromptCount: data.nativeReviewPromptCount,
+        };
+        renderGrantControls(approvalPolicyData);
+        showApprovalPolicyDescription();
         $('approval-policy-error').textContent = '';
       } catch (e) {
         if (context === approvalPolicyContext) $('approval-policy-error').textContent = e.message;
@@ -1450,8 +2388,9 @@ function renderGrantControls(data) {
     };
     return b;
   };
+  $('approval-policy-revoke').hidden = !data.grants.length && !data.canRevoke;
   controls.replaceChildren(
-    node('strong', '', paused ? '框架自动批准已暂停' : '本轮授权 · ' + data.grants.length),
+    node('strong', '', paused ? '自动批准已暂停' : '框架授权 · ' + data.grants.length),
     update(
       paused ? '恢复框架自动批准' : '暂停框架自动批准',
       'approval-automation/' + (paused ? 'resume' : 'pause'),
@@ -1459,132 +2398,220 @@ function renderGrantControls(data) {
     node(
       'p',
       'footnote',
-      '暂停会撤销本轮授权。原生自行放行的操作不受影响。单独撤销授权不会关闭分级规则。' +
+      '暂停会撤销本轮和本会话的框架授权。原生自行放行的操作不受影响。单独撤销授权不会关闭分级规则。' +
         (data.releasePending ? ' 原生许可等待本轮结束后清理。' : ''),
     ),
   );
+  const directories = $('permission-directory-grants');
+  directories.replaceChildren(node('h3', '', '本轮额外目录'));
+  directories.hidden = true;
   for (const g of data.grants) {
     const row = node(
       'div',
       '',
       g.label +
-        ' · 本轮结束或 ' +
-        new Date(g.expiresAt).toLocaleTimeString() +
+        (g.persistence === 'session' ? ' · 本会话结束或 ' : ' · 本轮结束或 ') +
+        new Date(g.expiresAt).toLocaleString() +
         ' 失效 · 来源 ' +
         g.requestId.slice(0, 8) +
         (g.lastUsed ? ' · 最近使用 ' + new Date(g.lastUsed).toLocaleTimeString() : ''),
     );
     row.append(update('撤销', 'approval-grants/' + g.id + '/revoke'));
-    controls.append(row);
+    if (['directory-read', 'directory-edit'].includes(g.category)) {
+      directories.hidden = false;
+      directories.append(row);
+    } else controls.append(row);
   }
 }
-function renderApprovalPolicyData() {
+function renderPermissionStatus(data) {
+  const session = permissionSession();
+  $('approval-policy-target').textContent =
+    (session?.title || approvalPolicyTarget) + ' · ' + (session?.agent || '');
+  $('permission-workspace').textContent = session?.workspace || '未提供工作目录';
+  const framework = data.frameworkModes.find((m) => m.id === data.frameworkMode)?.label;
+  $('execution-current').textContent =
+    '已保存 · ' + permissionLabel(data.executionPolicy, framework);
+  const result = data.executionPolicyQueueResult;
+  $('permission-pending').textContent = data.pendingExecutionPolicy
+    ? '下轮生效 · ' + permissionLabel(data.pendingExecutionPolicy)
+    : result?.state === 'failed'
+      ? result.message
+      : '';
+  $('permission-pending').hidden = !$('permission-pending').textContent;
+  const live = data.nativeState;
+  $('permission-actual').textContent =
+    (live && live.verification !== 'launch-configured' ? 'Agent 已报告 · ' : '') +
+    permissionReceipt(live);
+  const review = $('permission-native-review');
+  review.hidden = data.nativeReviewPromptCount === undefined;
+  review.textContent = review.hidden
+    ? ''
+    : '自 ' +
+      new Date(live.at).toLocaleString() +
+      ' 确认由 Agent 审查以来，仍需你处理的申请有 ' +
+      data.nativeReviewPromptCount +
+      ' 次。';
+  $('approval-native-effective').textContent = live
+    ? `最近回执 · 审批 ${live.policy || '未上报'} · 审查者 ${live.reviewer || '未上报'} · 沙箱 ${live.sandbox || '未上报'} · 网络 ${live.networkAccess === undefined ? '未上报' : live.networkAccess ? '允许' : '受限'} · 附加写根 ${live.writableRootCount ?? '未上报'}。采样于 ${new Date(live.at).toLocaleString()}。${live.reused ? '沿用原实例回执。' : ''}`
+    : '尚未收到当前配置的原生回执。';
+  const history = $('permission-history');
+  const counts = data.promptCounts || [];
+  history.hidden = !counts.length;
+  const totals = new Map();
+  for (const { rule, count } of counts) {
+    const label = approvalReason(rule);
+    totals.set(label, (totals.get(label) || 0) + count);
+  }
+  history.replaceChildren(
+    node(
+      'h3',
+      '',
+      '本会话累计人工申请 · ' + counts.reduce((sum, item) => sum + item.count, 0) + ' 次',
+    ),
+  );
+  for (const [label, n] of [...totals].sort((a, b) => b[1] - a[1])) {
+    const row = node('div', 'permission-count', label);
+    row.append(node('strong', '', n + ' 次'));
+    history.append(row);
+  }
+  if (counts.some((item) => ['path-boundary', 'workspace-boundary'].includes(item.rule)))
+    history.append(node('p', '', '若经常修改其他项目，请核对工作目录。受保护路径仍需单独确认。'));
+}
+function renderApprovalPolicyData(draft) {
+  $('permission-advanced').hidden = false;
   const data = approvalPolicyData;
   if (data.automation) renderGrantControls(data);
+  renderPermissionStatus(data);
   const caps = data.executionCapabilities;
-  const selectedPolicy = data.pendingExecutionPolicy ?? data.executionPolicy;
-  $('execution-preset').replaceChildren(
-    new Option('现有审批设置', 'legacy'),
-    ...(data.executionPresets || [])
-      .filter((p) => caps?.presets.includes(p.id) || p.id === selectedPolicy?.preset)
-      .map((p) => new Option(p.label, p.id)),
+  const policy = data.pendingExecutionPolicy ?? data.executionPolicy;
+  const pi = permissionSession()?.agent === 'pi';
+  const preset = draft?.preset ?? policy?.preset ?? (pi ? 'ask' : 'legacy');
+  const common = ['native-auto', 'risk', 'ask', 'quiet'].filter(
+    (id) => allowedBoundaries(caps, id).length,
   );
-  $('execution-preset').value = selectedPolicy?.preset || 'legacy';
-  $('execution-boundary').replaceChildren(
-    ...(data.executionBoundaries || [])
-      .filter((b) => caps?.boundaries.includes(b.id) || b.id === selectedPolicy?.boundary)
-      .map((b) => new Option(b.label, b.id)),
-  );
-  $('execution-boundary').value = selectedPolicy?.boundary || 'inherit';
+  const other = pi ? [] : ['legacy'];
+  if (allowedBoundaries(caps, 'inherit').length) common.push('inherit');
+  if (!common.length) common.push(...other.splice(0));
+  $('execution-preset').replaceChildren(...common.map((id) => permissionChoice(id, preset)));
+  $('permission-other').replaceChildren(...other.map((id) => permissionChoice(id, preset)));
+  if (!selectedPreset() || !caps) $('permission-advanced').open = true;
+  renderPermissionBoundaries(draft?.boundary ?? policy?.boundary ?? 'inherit');
   $('execution-capabilities').textContent = caps
-    ? `能力来源：${caps.source}。${caps.detail}`
-    : '尚未读取当前 Agent 的执行能力；已有策略保持不变。';
-  const update = data.pendingExecutionLabel
-    ? `已排队：${data.pendingExecutionLabel}；当前轮不变。`
-    : (data.executionPolicyQueueResult?.message ??
-      (data.executionPolicy && !data.nativeState ? '待下一轮原生启动核验。' : ''));
-  $('execution-current').textContent = `当前配置：${data.executionLabel}。${update}`;
+    ? `能力来源 · ${caps.source}。${caps.detail}`
+    : '未能核验 Agent 能力，原有设置保持不变。';
   $('approval-policy-coverage').textContent =
-    data.coverage +
-    (data.legacyAuto ? ' 旧版全部自动允许已停止自动放行；请选择新的审批方式。' : '');
+    data.coverage + (data.legacyAuto ? ' 旧版全部自动允许已停止自动放行。' : '');
+  $('approval-framework-mode').replaceChildren(
+    ...data.frameworkModes.map((m) => new Option(m.label, m.id)),
+  );
+  $('approval-framework-mode').value = draft?.framework ?? data.frameworkMode;
+  $('approval-native-source').value = draft?.source ?? data.nativeSource;
   $('approval-policy-mode').replaceChildren(
     ...data.nativeModes.filter((m) => m.id !== 'native').map((m) => new Option(m.label, m.id)),
   );
-  $('approval-policy-mode').value = data.mode;
-  const live = data.nativeState;
-  $('approval-native-effective').textContent = live
-    ? `最近原生回执：审批 ${live.policy || '未上报'} · 审查者 ${live.reviewer || '未上报'} · 沙箱 ${live.sandbox || '未上报'} · 网络 ${live.networkAccess === undefined ? '未上报' : live.networkAccess ? '允许' : '受限'} · 附加写根 ${live.writableRootCount ?? '未上报'}。${live.reused ? '沿用原实例回执。' : ''}${live.verification === 'launch-configured' ? '仅确认启动参数；完整原生权限未上报。' : ''}采样 ${new Date(live.at).toLocaleString()}；保存新设置后需下一轮回执确认。`
-    : '原生实际生效设置：尚未确认。首次运行收到原生回执后更新，不从默认值推测。';
+  $('approval-policy-mode').value = draft?.mode || data.mode;
+  $('permission-ack').checked = false;
   showApprovalPolicyDescription();
 }
-$('execution-preset').onchange = () => {
-  if ($('execution-preset').value === 'inherit') $('execution-boundary').value = 'inherit';
+$('approval-policy-form').onchange = ({ target }) => {
+  if (target.name === 'permission-mode') {
+    const policy = approvalPolicyData.pendingExecutionPolicy ?? approvalPolicyData.executionPolicy;
+    renderPermissionBoundaries(lastExplicitBoundary ?? policy?.boundary ?? 'inherit');
+    if (target.value === 'legacy') $('permission-advanced').open = true;
+  }
+  if (target.id === 'execution-boundary') lastExplicitBoundary = target.value;
+  if (target.id === 'approval-framework-mode' && target.value === 'native')
+    $('approval-native-source').value = 'inherit';
+  if (target.id !== 'permission-ack') $('permission-ack').checked = false;
   showApprovalPolicyDescription();
 };
-$('execution-load').onclick = safe(async () => {
-  const target = approvalPolicyTarget;
-  $('execution-load').disabled = true;
+async function detectPermissions(native = false) {
+  const context = approvalPolicyContext;
+  const path = '/sessions/' + approvalPolicyTarget + '/approval-policy';
+  $('approval-policy-error').textContent = '';
+  $('execution-load').disabled = $('approval-native-load').disabled = true;
+  $('execution-capabilities').textContent = '正在检测 Agent 能力…';
+  showApprovalPolicyDescription();
   try {
-    const data = await api(`/sessions/${target}/approval-policy?refresh=1`);
-    if (target === approvalPolicyTarget) {
-      approvalPolicyData = data;
+    let next = await api(path + (native ? '?refresh=1' : '?refresh=execution'));
+    if (context !== approvalPolicyContext) return;
+    if (!native && !next.executionCapabilities) next = await api(path + '?refresh=1');
+    if (context !== approvalPolicyContext) return;
+    const draft = {
+      preset: selectedPreset(),
+      boundary: $('execution-boundary').value || undefined,
+      framework: $('approval-framework-mode').value,
+      source: $('approval-native-source').value,
+      mode: $('approval-policy-mode').value,
+    };
+    const previous = approvalPolicyData;
+    approvalPolicyData = next;
+    renderApprovalPolicyData(
+      previous.revision === next.revision && previous.executionCapabilities ? draft : undefined,
+    );
+  } catch (error) {
+    if (context !== approvalPolicyContext) return;
+    if (!native) {
+      approvalPolicyData = { ...approvalPolicyData, executionCapabilities: undefined };
       renderApprovalPolicyData();
     }
-  } catch (error) {
+    $('execution-capabilities').textContent = native
+      ? '读取原生选项失败，原有设置保持不变。'
+      : '检测失败，原有设置保持不变。';
     $('approval-policy-error').textContent = error.message;
+    $('permission-advanced').open = true;
   } finally {
-    $('execution-load').disabled = false;
+    if (context === approvalPolicyContext) {
+      $('execution-load').disabled = $('approval-native-load').disabled = false;
+      showApprovalPolicyDescription();
+    }
   }
-});
-$('approval-policy-mode').onchange = showApprovalPolicyDescription;
-$('approval-framework-mode').onchange = () => {
-  if ($('approval-framework-mode').value === 'native')
-    $('approval-native-source').value = 'inherit';
-  showApprovalPolicyDescription();
-};
-$('approval-native-source').onchange = showApprovalPolicyDescription;
-const openApprovalPolicy = safe(async () => {
+}
+const openApprovalPolicy = safe(async (target = selected) => {
   const context = ++approvalPolicyContext;
-  approvalPolicyTarget = selected;
-  const target = approvalPolicyTarget;
-  const data = await api(`/sessions/${target}/approval-policy`);
-  if (target !== selected || context !== approvalPolicyContext) return;
+  const parent = selected;
+  const data = await api('/sessions/' + target + '/approval-policy');
+  if (context !== approvalPolicyContext || parent !== selected) return;
+  approvalPolicyTarget = target;
+  permissionSnapshot = permissionState();
+  lastExplicitBoundary = undefined;
   approvalPolicyData = data;
-  $('approval-policy-target').textContent =
-    `目标：${state.sessions.find((s) => s.id === target)?.title || target}`;
-  $('approval-framework-mode').replaceChildren(
-    ...approvalPolicyData.frameworkModes.map((m) => new Option(m.label, m.id)),
-  );
-  $('approval-framework-mode').value = approvalPolicyData.frameworkMode;
-  $('approval-native-source').value = approvalPolicyData.nativeSource;
-  renderApprovalPolicyData();
+  const dialog = $('approval-policy-dialog');
+  dialog.querySelectorAll('button,input,select').forEach((control) => (control.disabled = false));
+  $('permission-advanced').open = false;
   $('approval-policy-error').textContent = '';
-  $('approval-policy-dialog')
-    .querySelectorAll('button, input, select, textarea')
-    .forEach((control) => {
-      control.disabled = false;
-    });
-  $('approval-policy-dialog').showModal();
-});
-$('approval-native-load').onclick = safe(async () => {
-  const target = approvalPolicyTarget,
-    button = $('approval-native-load');
-  button.disabled = true;
-  try {
-    const data = await api(`/sessions/${target}/approval-policy?refresh=1`);
-    if (target !== approvalPolicyTarget) return;
-    approvalPolicyData = data;
-    renderApprovalPolicyData();
-  } catch {
-    $('approval-policy-error').textContent = '原生选项读取失败；原设置未改变，可直接沿用原生配置。';
-  } finally {
-    button.disabled = false;
+  if (data.executionCapabilities) renderApprovalPolicyData();
+  else {
+    renderPermissionStatus(data);
+    $('execution-preset').replaceChildren(node('p', '', '正在检测 Agent 支持的权限…'));
+    $('permission-other').replaceChildren();
+    $('permission-advanced').hidden = true;
+    $('execution-boundary').replaceChildren();
+    $('execution-boundary-label').hidden = true;
+    if (data.automation) renderGrantControls(data);
   }
+  dialog.showModal();
+  dialog.scrollTop = 0;
+  if (!data.executionCapabilities) await detectPermissions();
 });
-$('approval-policy-open').onclick = openApprovalPolicy;
-$('approval-policy-quick').onclick = openApprovalPolicy;
-$('approval-policy-cancel').onclick = () => $('approval-policy-dialog').close();
-$('approval-policy-feedback-open').onclick = openApprovalPolicy;
+// A native close event can arrive after the user has reopened the panel.
+function closeApprovalPolicy() {
+  approvalPolicyContext++;
+  approvalPolicyTarget = approvalPolicyData = undefined;
+  $('approval-policy-dialog').close();
+}
+$('approval-policy-dialog').oncancel = closeApprovalPolicy;
+$('execution-load').onclick = () => detectPermissions();
+$('approval-native-load').onclick = () => detectPermissions(true);
+$('permission-switch').onclick = () => {
+  if (selected !== approvalPolicyTarget || $('workspace-settings').disabled) return;
+  closeApprovalPolicy();
+  $('workspace-settings').click();
+};
+$('approval-policy-open').onclick = () => openApprovalPolicy();
+$('approval-policy-quick').onclick = () => openApprovalPolicy();
+$('approval-policy-cancel').onclick = closeApprovalPolicy;
+$('approval-policy-feedback-open').onclick = () => openApprovalPolicy();
 $('approval-policy-feedback-close').onclick = () => {
   approvalPolicyFeedback.set(selected, null);
   renderApprovalPolicyFeedback(state.sessions.find((s) => s.id === selected));
@@ -1592,7 +2619,7 @@ $('approval-policy-feedback-close').onclick = () => {
 async function saveApprovalPolicy(revoke = false) {
   const target = approvalPolicyTarget,
     data = approvalPolicyData;
-  if (!target || !data) return;
+  if (!target || !data || (!revoke && $('approval-policy-save').disabled)) return;
   const controls = [
     ...$('approval-policy-dialog').querySelectorAll('button, input, select, textarea'),
   ];
@@ -1606,7 +2633,7 @@ async function saveApprovalPolicy(revoke = false) {
         controls.forEach((control, i) => {
           control.disabled = busy || disabled[i];
         }),
-      close: () => $('approval-policy-dialog').close(),
+      close: closeApprovalPolicy,
       showError: (text) => {
         $('approval-policy-error').textContent = text;
       },
@@ -1620,7 +2647,7 @@ async function saveApprovalPolicy(revoke = false) {
     data,
     context: approvalPolicyContext,
     revoke,
-    preset: $('execution-preset').value,
+    preset: selectedPreset(),
     boundary: $('execution-boundary').value,
     frameworkMode: $('approval-framework-mode').value,
     nativeSource: $('approval-native-source').value,
@@ -1635,49 +2662,98 @@ $('approval-policy-revoke').onclick = () => void saveApprovalPolicy(true);
 const executionRecordsUI = createExecutionRecords({ api, showError });
 const agentPlansUI = createAgentPlans({ api });
 const tokenUsageUI = createTokenUsage({ api });
+function refreshUsage() {
+  const panel = $('token-usage-panel');
+  if (panel?.open && !panel.hidden) tokenUsageUI.refresh(selected);
+}
+$('token-usage-panel')?.addEventListener('toggle', refreshUsage);
+// Observe only permission-related changes, leaving unsaved choices alone during normal polling.
+function permissionState() {
+  const session = permissionSession();
+  return JSON.stringify([
+    session?.agent,
+    session?.currentStageId,
+    session?.workspace,
+    session?.status,
+    session?.approvalControl,
+    session?.nativeApprovalState?.at,
+    session?.pendingExecutionPolicy?.id,
+    session?.executionPolicyQueueResult?.state,
+    state.interactions
+      .filter((r) => r.sessionId === approvalPolicyTarget && r.kind === 'approval')
+      .map((r) => r.id),
+  ]);
+}
 async function refreshQueuedApprovalPolicy() {
   const target = approvalPolicyTarget;
   const before = approvalPolicyData;
-  if (!before || !target || target !== selected || !$('approval-policy-dialog').open) return;
-  const live = state.sessions.find((s) => s.id === target);
+  if (!before || !target || !$('approval-policy-dialog').open || $('execution-load').disabled)
+    return;
+  const snapshot = permissionState();
+  const session = permissionSession();
   if (
-    !live ||
-    (live.pendingExecutionPolicy?.id === before.pendingExecutionRequestId &&
-      live.executionPolicyQueueResult?.id === before.executionPolicyQueueResult?.id &&
-      live.executionPolicyQueueResult?.state === before.executionPolicyQueueResult?.state)
+    snapshot === permissionSnapshot &&
+    session?.pendingExecutionPolicy?.id === before.pendingExecutionRequestId &&
+    session?.executionPolicyQueueResult?.id === before.executionPolicyQueueResult?.id
   )
     return;
-  const next = await api(`/sessions/${target}/approval-policy`).catch(() => undefined);
+  const next = await api('/sessions/' + target + '/approval-policy').catch(() => undefined);
   if (
-    next &&
-    target === selected &&
-    target === approvalPolicyTarget &&
-    before === approvalPolicyData &&
-    $('approval-policy-dialog').open
+    !next ||
+    before !== approvalPolicyData ||
+    !$('approval-policy-dialog').open ||
+    $('execution-load').disabled
+  )
+    return;
+  permissionSnapshot = snapshot;
+  approvalPolicyData = next;
+  if (
+    before.pendingExecutionRequestId !== next.pendingExecutionRequestId ||
+    JSON.stringify(before.executionPolicy) !== JSON.stringify(next.executionPolicy) ||
+    before.frameworkMode !== next.frameworkMode ||
+    before.mode !== next.mode ||
+    !next.executionCapabilities
   ) {
-    approvalPolicyData = next;
-    $('approval-framework-mode').value = next.frameworkMode;
-    $('approval-native-source').value = next.nativeSource;
+    lastExplicitBoundary = undefined;
     renderApprovalPolicyData();
+    if (!next.executionCapabilities) void detectPermissions();
+  } else {
+    renderPermissionStatus(next);
+    if (next.automation) renderGrantControls(next);
+    showApprovalPolicyDescription();
   }
 }
-async function refresh() {
-  if (!token || polling) return;
+async function refresh(mode = 'full') {
+  if (!token) return;
+  if (polling) {
+    refreshQueued = true;
+    return;
+  }
   polling = true;
   try {
-    state = await api('/state');
-    syncConnection(state.channels);
-    setSelected(consoleUI.sync(state));
-    const restoreScroll = preserveConversationScroll($('messages'));
-    try {
-      renderState();
-      renderInteractions();
-      consoleUI.render(state);
-    } finally {
-      restoreScroll();
+    const currentToken = token;
+    const next = await api('/state');
+    if (currentToken !== token) return;
+    // api() returns the same cached object for a 304.
+    const stateChanged = next !== state;
+    state = next;
+    syncConnection(stateChanged ? state.channels : undefined);
+    if (!stateChanged && mode === 'safety' && !pollingError) return;
+    if (stateChanged) {
+      drafts.prune(state.sessions.filter((s) => s.status !== 'closed').map((s) => s.id));
+      updateGlobalInbox(state);
+      setSelected(consoleUI.sync(state));
+      const restoreScroll = preserveConversationScroll($('messages'));
+      try {
+        renderState();
+        renderInteractions();
+        consoleUI.render(state);
+      } finally {
+        restoreScroll();
+      }
+      await refreshQueuedApprovalPolicy();
     }
-    await refreshQueuedApprovalPolicy();
-    tokenUsageUI.refresh($('token-usage-panel').hidden ? undefined : selected);
+    refreshUsage();
     if (!$('agent-plans-panel').hidden) agentPlansUI.refresh(selected);
     else agentPlansUI.hide();
     const recordsVisible = !$('records-panel').hidden;
@@ -1687,40 +2763,28 @@ async function refresh() {
       if (recordsVisible)
         $('records-note').textContent = '记录服务正在等待空闲更新；当前审批仍可在上方处理。';
     }
-    if (selected && !$('workspace').hidden) {
+    if ((mode !== 'state' || !transcriptLoaded) && selected && !$('workspace').hidden) {
       const id = selected;
-      const stages = state.agentStageStates?.[id] || [],
+      const stages = (state.agentStageStates?.[id] || []).filter(
+          (s) => s.state === 'active' || s.state === 'ended',
+        ),
         signature = JSON.stringify(stages.map((s) => [s.id, s.ordinal, s.agent]));
       if (signature !== transcriptStageOptions) {
         transcriptStageOptions = signature;
         const all = node('option', '', '全部执行阶段');
         all.value = '';
+        const nameOf = (agent) => state.agentCatalog?.find((a) => a.id === agent)?.name || agent;
         $('transcript-stage').replaceChildren(
           all,
           ...stages.map((s) => {
-            const option = node('option', '', `阶段 ${s.ordinal} · ${s.agent}`);
+            const option = node('option', '', `阶段 ${s.ordinal} · ${nameOf(s.agent)}`);
             option.value = s.id;
             return option;
           }),
         );
         $('transcript-stage').value = transcriptStage;
       }
-      const stage = transcriptStage;
-      let page;
-      try {
-        page = await api(`/sessions/${id}/transcript${stage ? `?stage=${stage}` : ''}`);
-      } catch (error) {
-        if (error.status !== 404) throw error;
-        page = { events: await api(`/sessions/${id}/events`) };
-      }
-      if (id === selected && stage === transcriptStage) {
-        for (const e of page.events) transcriptRows.set(e.id, e);
-        if (!transcriptLoaded) {
-          transcriptCursor = page.nextBefore;
-          transcriptLoaded = true;
-        }
-        renderEvents([...transcriptRows.values()].sort((a, b) => a.id - b.id));
-      }
+      await refreshTranscript(id);
     }
     if (pollingError && shownError === pollingError) {
       $('error').hidden = true;
@@ -1740,27 +2804,55 @@ async function refresh() {
     showError(pollingError);
   } finally {
     polling = false;
+    if (refreshQueued) {
+      refreshQueued = false;
+      void refresh();
+    }
   }
 }
 $('auth-form').onsubmit = (event) => {
   event.preventDefault();
   consoleUI.clearPendingReviews();
+  disconnect();
+  stateCache = undefined;
   token = $('token-input').value.trim();
   sessionStorage.setItem('tab-ai-token', token);
   $('auth-dialog').close();
   $('error').hidden = true;
-  void refresh();
+  reconnect();
 };
 $('composer').onsubmit = (event) => {
   event.preventDefault();
-  if ($('composer').dataset.configLocked === 'true') return;
+  if (childDrafts.has(selected)) {
+    $('child-parallel').click();
+    return;
+  }
+  if ($('composer').dataset.configLocked === 'true' || $('send').disabled) return;
   const task = state?.tasks.find((t) => t.sessionId === selected);
+  const recoveryAction = $('composer').dataset.recoveryAction;
+  const steerRunId =
+    event.submitter === $('queue-send') ? undefined : $('composer').dataset.steerRunId || undefined;
+  if (recoveryAction === 'choose') {
+    const picker = daily ? document.querySelector('[data-setting="model"]') : $('session-settings');
+    picker.focus();
+    picker.click();
+    return;
+  }
   void safe(async () => {
     const id = selected,
       draft = $('prompt').value,
       text = draft,
       inputVersion = selectedNode(id)?.inputVersion;
-    if (!id || !draft.trim() || sending.has(id) || $('send').disabled) return;
+    if (!id || (!draft.trim() && !recoveryAction) || sending.has(id) || $('send').disabled) return;
+    const session = state.sessions.find((s) => s.id === id);
+    const target =
+      recoveryAction === 'check'
+        ? reconciliationTarget(session, task, draft)
+        : recoveryAction === 'continue'
+          ? recoveryTarget(session, task)
+          : undefined;
+    if (target?.error) throw Error(target.error);
+    if (target && draft.length > 16000) throw Error('补充要求不能超过 16000 字，请精简后再继续。');
     if (inputVersion && draftVersions.get(id) && draftVersions.get(id) !== inputVersion) {
       const confirmed = await confirmAction(
         '发送消息',
@@ -1769,6 +2861,7 @@ $('composer').onsubmit = (event) => {
       if (!confirmed) return;
       if (
         selected !== id ||
+        $('composer').dataset.recoveryAction !== recoveryAction ||
         selectedNode(id)?.inputVersion !== inputVersion ||
         $('prompt').value !== draft ||
         $('composer').dataset.configLocked === 'true' ||
@@ -1781,25 +2874,63 @@ $('composer').onsubmit = (event) => {
     sending.add(id);
     renderState();
     try {
-      const previous = unconfirmedInputs.get(id);
-      const key = previous?.text === text ? previous.key : taskCreationKey();
-      unconfirmedInputs.set(id, { text, key });
-      const response = await api(`/sessions/${id}/messages`, { text, key, inputVersion });
-      if (response?.queued) queuedInputs.add(id);
-      unconfirmedInputs.delete(id);
-      if (task?.state === 'blocked')
-        taskRecoveryFeedback.set(id, {
-          text: '补充说明已保存到故障诊断；修正执行条件后会带入原任务。',
-          at: Date.now(),
+      if (target) {
+        try {
+          await submitRecovery(
+            id,
+            task,
+            target,
+            recoveryAction === 'check' ? 'reconcile' : 'retry',
+            target.text ?? (draft.trim() ? draft : undefined),
+          );
+        } catch (error) {
+          taskRecoveryFeedback.set(id, {
+            failureId: target.failure.id,
+            revision: target.expectedRevision,
+            text: error.message,
+            error: true,
+            at: Date.now(),
+          });
+          return;
+        }
+      } else {
+        const previous = unconfirmedInputs.get(id);
+        if (previous?.text === text && previous.unconfirmed) {
+          if (
+            !(await confirmAction(
+              '再次发送',
+              '上次追加未确认送达。请先核对原生会话，确认仍要再次发送这条消息？',
+            ))
+          )
+            return;
+          if (
+            selected !== id ||
+            $('prompt').value !== draft ||
+            selectedNode(id)?.inputVersion !== inputVersion
+          )
+            throw Error('任务或草稿已变化，消息未发送。');
+        }
+        const key =
+          previous?.text === text && !previous.unconfirmed ? previous.key : taskCreationKey();
+        unconfirmedInputs.set(id, { text, key });
+        const response = await api(`/sessions/${id}/messages`, {
+          text,
+          key,
+          inputVersion,
+          steerRunId,
+        }).catch((error) => {
+          if (error.unconfirmedSteer) unconfirmedInputs.set(id, { text, key, unconfirmed: true });
+          throw error;
         });
-      if (selected === id && $('prompt').value === draft) {
-        $('prompt').value = '';
-        drafts.delete(id);
-        draftVersions.delete(id);
-      } else if (selected !== id && drafts.get(id) === draft) {
-        drafts.delete(id);
-        draftVersions.delete(id);
+        if (response?.queued) queuedInputs.add(id);
+        unconfirmedInputs.delete(id);
+        if (task?.state === 'blocked')
+          taskRecoveryFeedback.set(id, {
+            text: '补充说明已保存到故障诊断；修正执行条件后会带入原任务。',
+            at: Date.now(),
+          });
       }
+      clearSubmittedDraft(id, draft);
       $('error').hidden = true;
       await refresh();
     } finally {
@@ -1807,7 +2938,7 @@ $('composer').onsubmit = (event) => {
       if (state) {
         renderState();
         consoleUI.render(state);
-        tokenUsageUI.refresh($('token-usage-panel').hidden ? undefined : selected);
+        refreshUsage();
       }
     }
   })();
@@ -1816,11 +2947,29 @@ $('stop').onclick = safe(async () => {
   await api(`/sessions/${selected}/stop`, {});
   await refresh();
 });
-async function diagnoseTask(id, task) {
-  const diagnosis = await api(`/tasks/${task.id}/diagnose`);
-  taskRecoveryDiagnoses.set(id, diagnosis);
-  if (selected === id) renderState();
-  return diagnosis;
+async function submitRecovery(id, task, diagnosis, action, text) {
+  const signature = JSON.stringify([
+    diagnosis.failure?.id,
+    diagnosis.failure?.attempts,
+    diagnosis.expectedStageId,
+    diagnosis.expectedRevision,
+    action,
+    text,
+  ]);
+  let request = taskRecoveryRequests.get(id);
+  if (request?.signature !== signature) {
+    request = { signature, key: taskCreationKey() };
+    taskRecoveryRequests.set(id, request);
+  }
+  const result = await api(`/tasks/${task.id}/recover`, {
+    failureId: diagnosis.failure.id,
+    expectedStageId: diagnosis.expectedStageId,
+    expectedRevision: diagnosis.expectedRevision,
+    key: request.key,
+    action,
+    ...(text ? { text } : {}),
+  });
+  taskRecoveryFeedback.set(id, { text: result.recovery.message, at: result.recovery.at });
 }
 $('task-diagnose').onclick = safe(async () => {
   const id = selected,
@@ -1830,7 +2979,7 @@ $('task-diagnose').onclick = safe(async () => {
   taskRecoveryFeedback.set(id, { text: '正在读取诊断信息…', at: Date.now() });
   renderState();
   try {
-    const diagnosis = await diagnoseTask(id, task);
+    const diagnosis = await api(`/tasks/${task.id}/diagnose`);
     taskRecoveryFeedback.set(id, {
       text: [
         diagnosis.failure?.message,
@@ -1853,14 +3002,9 @@ $('task-resume').onclick = safe(async () => {
     task = state.tasks.find((t) => t.sessionId === id),
     session = state.sessions.find((s) => s.id === id);
   const view = taskRecoveryState(session, task);
-  if (!view.canResume || taskRecoverySaving.has(id)) return;
-  const evidence = $('task-recovery-evidence').value;
-  const target =
-    view.action === 'reconcile' ? reconciliationTarget(session, task, evidence) : undefined;
-  if (target?.error) {
-    recoveryValidation(target.error);
+  if (!view.canResume || ['model', 'reconcile'].includes(view.action) || taskRecoverySaving.has(id))
     return;
-  }
+  const evidence = $('task-recovery-evidence').value;
   if (view.action === 'diagnose' && !evidence.trim()) {
     recoveryValidation('请先填写已完成的登录或授权配置变更。');
     return;
@@ -1868,7 +3012,7 @@ $('task-resume').onclick = safe(async () => {
   recoveryValidation();
   taskRecoverySaving.add(id);
   taskRecoveryFeedback.set(id, {
-    text: ['diagnose', 'model'].includes(view.action) ? '正在检查执行配置…' : '正在提交恢复请求…',
+    text: view.action === 'diagnose' ? '正在检查执行配置…' : '正在提交恢复请求…',
     at: Date.now(),
   });
   renderState();
@@ -1880,7 +3024,7 @@ $('task-resume').onclick = safe(async () => {
         at: Date.now(),
       });
     } else {
-      const diagnosis = target ?? (await diagnoseTask(id, task));
+      const diagnosis = await api(`/tasks/${task.id}/diagnose`);
       if (selected !== id) {
         taskRecoveryFeedback.set(id, { text: '已切换会话，未提交恢复请求。', at: Date.now() });
         return;
@@ -1904,55 +3048,11 @@ $('task-resume').onclick = safe(async () => {
         });
         return;
       }
-      let action =
-        view.action === 'model'
-          ? 'model'
-          : ['reconcile', 'diagnose'].includes(view.action)
-            ? 'reconcile'
-            : 'retry';
-      let model;
-      if (view.action === 'model') {
-        model = $('task-recovery-model').value;
-        if (!model) {
-          taskRecoveryFeedback.set(id, {
-            text: diagnosis.catalogError || '请选择当前账号的可用模型，再修正并继续。',
-            at: Date.now(),
-          });
-          $('task-recovery-model').focus({ preventScroll: true });
-          return;
-        }
-        if (
-          (!session.settings || session.modelFallback) &&
-          diagnosis.models.find((m) => m.id === model)?.isDefault
-        )
-          action = 'default-model';
-      }
+      const action = view.action === 'diagnose' ? 'reconcile' : 'retry';
       if (action === 'reconcile' && !recoveryEvidenceDrafts.matches(id, diagnosis.failure.id))
         throw Error('失败记录已变化，请重新核对当前子任务的执行结果。');
-      const text = target?.text ?? (action === 'reconcile' ? evidence.trim() : undefined);
-      const signature = JSON.stringify([
-        diagnosis.failure?.id,
-        diagnosis.expectedStageId,
-        diagnosis.expectedRevision,
-        action,
-        model,
-        text,
-      ]);
-      let request = taskRecoveryRequests.get(id);
-      if (request?.signature !== signature) {
-        request = { signature, key: taskCreationKey() };
-        taskRecoveryRequests.set(id, request);
-      }
-      const result = await api(`/tasks/${task.id}/recover`, {
-        failureId: diagnosis.failure.id,
-        expectedStageId: diagnosis.expectedStageId,
-        expectedRevision: diagnosis.expectedRevision,
-        key: request.key,
-        action,
-        ...(action === 'model' ? { model } : {}),
-        ...(text ? { text } : {}),
-      });
-      taskRecoveryFeedback.set(id, { text: result.recovery.message, at: result.recovery.at });
+      const text = action === 'reconcile' ? evidence.trim() : undefined;
+      await submitRecovery(id, task, diagnosis, action, text);
     }
     await refresh();
   } catch (error) {
@@ -2336,9 +3436,12 @@ $('session-settings').onclick = safe(async () => {
     settingsData = data;
     if (data.capabilities.state !== 'ready')
       throw new Error(data.capabilities.error || '模型能力暂不可用，请重新打开设置。');
-    settingsOptions($('settings-model'), data.capabilities.models, data.settings?.model);
-    settingsEfforts(data.settings?.effort);
-    $('settings-message').textContent = '选项来自当前 Agent；任务结束或退出原生终端后可保存。';
+    const settings = data.pendingSettings?.settings ?? data.settings;
+    settingsOptions($('settings-model'), data.capabilities.models, settings?.model);
+    settingsEfforts(settings?.effort);
+    $('settings-message').textContent = data.pendingSettings
+      ? '模型设置已排队，下一轮生效'
+      : data.settingsQueueResult?.message || '运行或等待时保存的模型设置将在下一轮生效。';
     $('settings-save').disabled = false;
   } catch (error) {
     $('settings-message').textContent = error.message;
@@ -2359,11 +3462,14 @@ $('settings-form').onsubmit = (event) => {
     $('settings-save').disabled = true;
     try {
       const effort = $('settings-effort').value;
-      await api(`/sessions/${settingsTarget}/settings`, {
+      const result = await api(`/sessions/${settingsTarget}/settings`, {
         revision: settingsData.revision,
         settings: { model: $('settings-model').value, ...(effort ? { effort } : {}) },
       });
-      $('settings-dialog').close();
+      if (result.queued) {
+        settingsData.revision = result.settingsRevision;
+        $('settings-message').textContent = '模型设置已排队，下一轮生效';
+      } else $('settings-dialog').close();
       await refresh();
     } catch (error) {
       $('settings-message').textContent = error.message;
@@ -2373,12 +3479,75 @@ $('settings-form').onsubmit = (event) => {
   })();
 };
 const consoleUI = createConsole({ api, refresh, selectSession: select, showError });
+const updateGlobalInbox = createGlobalInbox();
+let pollTimer,
+  pollDelay,
+  eventTimer,
+  needsTranscript = false;
+function schedulePoll() {
+  const delay = sse.isConnected() ? 30_000 : 3_000;
+  // Repeated connection failures must not keep postponing the fallback poll.
+  if (pollTimer && delay === pollDelay) return;
+  clearTimeout(pollTimer);
+  pollDelay = delay;
+  pollTimer = setTimeout(() => {
+    pollTimer = undefined;
+    void refresh(sse.isConnected() ? 'safety' : 'full');
+    schedulePoll();
+  }, delay);
+}
+
+function scheduleRefresh(transcript) {
+  needsTranscript ||= transcript;
+  eventTimer ??= setTimeout(() => {
+    eventTimer = undefined;
+    void refresh(needsTranscript ? 'full' : 'state');
+    needsTranscript = false;
+  }, 20);
+}
+
+function disconnect() {
+  sse.stop();
+  clearTimeout(pollTimer);
+  clearTimeout(eventTimer);
+  pollTimer = eventTimer = undefined;
+  needsTranscript = false;
+}
+
+const sse = createSseClient({
+  url: '/api/events/stream',
+  getToken: () => token,
+  onStatus(status) {
+    if (status === 'unauthorized') {
+      disconnect();
+      if (!$('auth-dialog').open) $('auth-dialog').showModal();
+      return;
+    }
+    schedulePoll();
+    // Catch up even if the state projection and its ETag did not change.
+    if (status === 'connected') scheduleRefresh(true);
+  },
+  onEvent(event) {
+    if (
+      event.type === 'transcript_event' &&
+      event.sessionId !== selected &&
+      ['assistant', 'response', 'agent_run'].includes(event.eventType)
+    )
+      consoleUI.markUnread?.(event.sessionId);
+    if (event.type === 'heartbeat' || document.hidden) return;
+    scheduleRefresh(event.type === 'transcript_event' && event.sessionId === selected);
+  },
+});
+function reconnect() {
+  if (!token || document.hidden || $('auth-dialog').open) return;
+  sse.reconnectNow();
+  schedulePoll();
+  scheduleRefresh(true);
+}
 if (!token) $('auth-dialog').showModal();
-else void refresh();
-setInterval(() => {
-  if (!document.hidden) void refresh();
-}, 1500);
-window.addEventListener('online', () => void refresh());
+else reconnect();
+window.addEventListener('online', reconnect);
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) void refresh();
+  if (document.hidden) disconnect();
+  else reconnect();
 });

@@ -261,6 +261,31 @@ test('local file URIs delegate decoded paths and line references without direct 
   assert.equal(passive.textContent, 'colon fragment localhost plain');
 });
 
+test('sandbox local URIs and line ranges delegate safely while malformed sandbox URIs stay text', async () => {
+  const calls: { path: string; line?: number }[] = [];
+  const source =
+    '[clip](sandbox:/mnt/data/01-comparison.mp4) ' +
+    '[triple](sandbox:///mnt/data/report.md#L10-L20) ' +
+    '[range](file:///opt/app.ts#L5-L12) ' +
+    '[relrange](./src/a.ts#L7-L9) ' +
+    '[badhost](sandbox://evil.example/a.mp4) ' +
+    '[badrel](sandbox:relative/a.mp4) ' +
+    '[badquery](sandbox:/mnt/data/a.mp4?x=1) ' +
+    '[badhash](sandbox:/mnt/data/a.mp4#section)';
+  const root = await render(source, {
+    onFileLink: (file: { path: string; line?: number }) => calls.push(file),
+  });
+  const links = elements(root, 'a');
+  assert.equal(links.length, 4);
+  links.forEach((link) => link.click());
+  assert.deepEqual(calls, [
+    { path: '/mnt/data/01-comparison.mp4' },
+    { path: '/mnt/data/report.md', line: 10 },
+    { path: '/opt/app.ts', line: 5 },
+    { path: './src/a.ts', line: 7 },
+  ]);
+});
+
 test('remote or malformed file URIs remain noninteractive text', async () => {
   const rejected = [
     'file://evil.example/opt/app.ts:12',

@@ -136,7 +136,12 @@ test('authenticated review is revision-bound, durable and idempotent. Follow-up 
       reopened.close();
     }
     f.manager.submit(t.sessionId!, '返工并补齐验收条件');
-    await until(() => f.store.taskRecord(t.id)?.state === 'waiting');
+    await until(
+      () =>
+        f.store.taskJobsByTask(t.id, ['pending', 'running']).length === 0 &&
+        f.store.taskRecord(t.id)?.state === 'waiting',
+    );
+    await f.manager.idle();
     assert.equal(f.store.taskRecord(t.id)?.userAcceptance, undefined);
     const next = f.manager.tasks.report(t.sessionId!, result);
     assert.equal((await accept(1)).status, 400);

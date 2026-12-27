@@ -1,11 +1,26 @@
 import type { ExecutionCapabilities } from '../core/execution-policy.js';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { agentEnvironment } from './environment.js';
 import { join } from 'node:path';
 const execute = promisify(execFile);
+const CAPABILITY_TTL_MS = 5 * 60_000;
+const capabilityCache = new Map<
+  string,
+  { value: { modes: string[]; sandboxes: string[] }; at: number }
+>();
+const capabilityInflight = new Map<string, Promise<{ modes: string[]; sandboxes: string[] }>>();
+
+async function binarySignature(command: string): Promise<string> {
+  try {
+    const info = await stat(command);
+    return `${command}:${info.ino}:${info.mtimeMs}:${info.size}`;
+  } catch {
+    return command;
+  }
+}
 function values(value: unknown): string[] {
   if (!value || typeof value !== 'object') return [];
   const data = value as Record<string, unknown>;
@@ -21,39 +36,52 @@ async function appServerCapabilities(
   signal: AbortSignal,
   secretKeys: string[] = [],
 ): Promise<{ modes: string[]; sandboxes: string[] }> {
-  const directory = await mkdtemp(join(tmpdir(), 'tab-ai-approval-schema-'));
-  try {
-    await execute(command, ['app-server', 'generate-json-schema', '--out', directory], {
-      signal,
-      env: agentEnvironment(secretKeys),
-      timeout: 8000,
-      maxBuffer: 256 * 1024,
-    });
-    const schema = JSON.parse(
-      await readFile(join(directory, 'v2', 'ThreadStartResponse.json'), 'utf8'),
-    );
-    const definitions = schema.definitions ?? schema.$defs ?? {};
-    const policies = values(definitions.AskForApproval).filter((v) =>
-      ['on-request', 'untrusted', 'never'].includes(v),
-    );
-    if (
-      policies.includes('on-request') &&
-      values(definitions.ApprovalsReviewer).includes('auto_review')
-    )
-      policies.push('on-request-auto-review');
-    let sandboxes: string[] = [];
+  const key = JSON.stringify([await binarySignature(command), ...secretKeys]);
+  const cached = capabilityCache.get(key);
+  if (cached && Date.now() - cached.at < CAPABILITY_TTL_MS) return structuredClone(cached.value);
+  const existing = capabilityInflight.get(key);
+  if (existing) return existing.then((v) => structuredClone(v));
+  const job = (async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'tab-ai-approval-schema-'));
     try {
-      const params = JSON.parse(
-        await readFile(join(directory, 'v2', 'ThreadStartParams.json'), 'utf8'),
+      await execute(command, ['app-server', 'generate-json-schema', '--out', directory], {
+        signal,
+        env: agentEnvironment(secretKeys),
+        timeout: 8000,
+        maxBuffer: 256 * 1024,
+      });
+      const schema = JSON.parse(
+        await readFile(join(directory, 'v2', 'ThreadStartResponse.json'), 'utf8'),
       );
-      sandboxes = values((params.definitions ?? params.$defs ?? {}).SandboxMode);
-    } catch {
-      /* Older schemas do not advertise explicit sandbox selection. */
+      const definitions = schema.definitions ?? schema.$defs ?? {};
+      const policies = values(definitions.AskForApproval).filter((v) =>
+        ['on-request', 'untrusted', 'never'].includes(v),
+      );
+      if (
+        policies.includes('on-request') &&
+        values(definitions.ApprovalsReviewer).includes('auto_review')
+      )
+        policies.push('on-request-auto-review');
+      let sandboxes: string[] = [];
+      try {
+        const params = JSON.parse(
+          await readFile(join(directory, 'v2', 'ThreadStartParams.json'), 'utf8'),
+        );
+        sandboxes = values((params.definitions ?? params.$defs ?? {}).SandboxMode);
+      } catch {
+        /* Older schemas do not advertise explicit sandbox selection. */
+      }
+      const value = { modes: policies, sandboxes };
+      capabilityCache.set(key, { value, at: Date.now() });
+      return structuredClone(value);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
     }
-    return { modes: policies, sandboxes };
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
+  })().finally(() => {
+    if (capabilityInflight.get(key) === job) capabilityInflight.delete(key);
+  });
+  capabilityInflight.set(key, job);
+  return job;
 }
 
 export async function appServerApprovalModes(

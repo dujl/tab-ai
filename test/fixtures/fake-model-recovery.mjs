@@ -40,6 +40,14 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         nextCursor: null,
       },
     });
+  else if (m.method === 'thread/resume' && existsSync(join(process.cwd(), 'variant-rejected')))
+    send({
+      id: m.id,
+      error: {
+        code: -32602,
+        message: 'error resuming thread: model `good-model` does not provide backend variant `max`',
+      },
+    });
   else if (m.method === 'thread/start' || m.method === 'thread/resume')
     send({ id: m.id, result: { thread: { id: 'native-child', cwd: process.cwd() } } });
   else if (m.method === 'turn/start') {

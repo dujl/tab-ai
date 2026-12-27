@@ -224,6 +224,12 @@ export class SessionReports {
       content: reportDocument(report, source),
     };
   }
+  retry(id: string): SessionReport {
+    if (this.stopped) throw Error('报告服务正在关闭');
+    const report = this.store.reports.retry(id);
+    this.tick();
+    return report;
+  }
   capture(id: string, kick = true) {
     const report = this.store.reports.get(id);
     if (!report || !report.capturePending) return;

@@ -184,6 +184,12 @@ test('scheduled recovery and paused ancestors never create a misleading manual a
   assert.equal(sample([t], [s]).get().action, 'recover');
   t.failure!.kind = 'model';
   assert.match(sample([t], [s]).get().detail, /更换模型/);
+  t.failure!.settingsRevision = 1;
+  s.settings = { model: 'available' };
+  s.settingsRevision = 2;
+  assert.match(sample([t], [s]).get().detail, /可继续任务/);
+  t.failure!.effects = 'unknown';
+  assert.match(sample([t], [s]).get().detail, /核对上轮结果/);
   t.failure!.kind = 'auth';
   assert.match(sample([t], [s]).get().detail, /授权/);
   const tree = sample(

@@ -2,7 +2,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { normalizeLark, normalizeDingTalk, normalizeWecom } from '../src/channels/normalize.js';
 import { splitText } from '../src/channels/common.js';
-import { checkedWebhook } from '../src/channels/dingtalk.js';
+import { EventEmitter } from 'node:events';
+import { WecomChannel } from '../src/channels/wecom.js';
+import { DingTalkChannel, checkedWebhook } from '../src/channels/dingtalk.js';
 import { LarkChannel } from '../src/channels/lark.js';
 
 test('Lark start waits for a connected socket, rejects terminal failure and can be cancelled', async () => {
@@ -20,6 +22,10 @@ test('Lark start waits for a connected socket, rejects terminal failure and can 
       () => 'fixture',
     );
   const channel = create();
+  const socket = (
+    channel as unknown as { socket: { onReconnecting(): void; onReconnected(): void } }
+  ).socket;
+  const states: string[] = [];
   let state = 'connecting',
     ready = false,
     closed = false;
@@ -33,7 +39,10 @@ test('Lark start waits for a connected socket, rejects terminal failure and can 
     },
   });
   const started = channel
-    .start(async () => {})
+    .start(
+      async () => {},
+      (state) => states.push(state.state),
+    )
     .then(() => {
       ready = true;
     });
@@ -42,7 +51,11 @@ test('Lark start waits for a connected socket, rejects terminal failure and can 
   state = 'connected';
   await started;
   assert.equal(ready, true);
+  socket.onReconnecting();
+  socket.onReconnected();
   await channel.stop();
+  socket.onReconnecting();
+  assert.deepEqual(states, ['reconnecting', 'ready']);
   assert.equal(closed, true);
   const failed = create();
   Object.assign(failed, {
@@ -256,4 +269,68 @@ test('Lark tool cards create in their original topic, update the same message an
   assert.equal(calls[1].path.message_id, 'card');
   fail = true;
   await assert.rejects(channel.sendToolProgress(message, view));
+});
+
+test('WeCom reports reconnect, authentication and terminal errors, ignoring shutdown', async (t) => {
+  t.mock.method(console, 'error', () => {});
+  const channel = new WecomChannel(
+    {
+      id: 'bot',
+      type: 'wecom',
+      allowedUsers: ['alice'],
+      botIdEnv: 'ID',
+      secretEnv: 'SECRET',
+    },
+    () => 'fixture',
+  );
+  const client = Object.assign(new EventEmitter(), {
+    connect() {
+      client.emit('authenticated');
+    },
+    disconnect() {
+      client.emit('disconnected');
+    },
+  });
+  Object.assign(channel, { client });
+  const states: string[] = [];
+  await channel.start(
+    async () => {},
+    (state) => states.push(state.state),
+  );
+  client.emit('disconnected');
+  client.emit('authenticated');
+  client.emit('error', { code: 'WS_AUTH_FAILURE_EXHAUSTED' });
+  await channel.stop();
+  assert.deepEqual(states, ['ready', 'reconnecting', 'ready', 'error']);
+});
+
+test('DingTalk reports socket transitions once and stops observing on shutdown', async () => {
+  const channel = new DingTalkChannel(
+    {
+      id: 'bot',
+      type: 'dingtalk',
+      allowedUsers: ['alice'],
+      clientIdEnv: 'ID',
+      clientSecretEnv: 'SECRET',
+    },
+    () => 'fixture',
+  );
+  const client = Object.assign(new EventEmitter(), {
+    connected: true,
+    async connect() {},
+    disconnect() {},
+    registerCallbackListener() {},
+  });
+  Object.assign(channel, { client });
+  const states: string[] = [];
+  await channel.start(
+    async () => {},
+    (state) => states.push(state.state),
+  );
+  client.emit('close');
+  client.emit('close');
+  client.emit('open');
+  await channel.stop();
+  client.emit('close');
+  assert.deepEqual(states, ['reconnecting', 'ready']);
 });

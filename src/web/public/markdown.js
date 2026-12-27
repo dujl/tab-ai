@@ -46,26 +46,26 @@ export function renderMarkdown(target, text, { onFileLink } = {}) {
     try {
       const url = new URL(href);
       if (url.protocol === 'http:' || url.protocol === 'https:') return { url: url.href };
-      if (url.protocol === 'file:') {
-        // File URIs are callback references only. Check the original authority
+      if (url.protocol === 'file:' || url.protocol === 'sandbox:') {
+        // File/sandbox URIs are callback references only. Check the original authority
         // too, before URL normalization can reinterpret escapes or backslashes.
+        const validScheme =
+          url.protocol === 'file:'
+            ? /^file:\/\/(?:localhost)?\//i.test(href) && ['', 'localhost'].includes(url.hostname)
+            : /^sandbox:(?:\/\/)?\/(?!\/)/i.test(href) && !url.hostname;
+        const hashMatch = /^#L([1-9]\d*)(?:-L?([1-9]\d*))?$/.exec(url.hash);
         if (
-          !/^file:\/\/(?:localhost)?\//i.test(href) ||
+          !validScheme ||
           /[\\?]/.test(href) ||
-          !['', 'localhost'].includes(url.hostname) ||
           url.username ||
           url.password ||
           url.port ||
-          (href.includes('#') && !/^#L[1-9]\d*$/.test(url.hash))
+          (href.includes('#') && !hashMatch)
         )
           return {};
         const colonLine = /:([1-9]\d*)$/.exec(url.pathname);
         if (url.hash && colonLine) return {};
-        uriLine = url.hash
-          ? Number(url.hash.slice(2))
-          : colonLine
-            ? Number(colonLine[1])
-            : undefined;
+        uriLine = hashMatch ? Number(hashMatch[1]) : colonLine ? Number(colonLine[1]) : undefined;
         localDestination = colonLine ? url.pathname.slice(0, colonLine.index) : url.pathname;
         fileUri = true;
       }
@@ -78,8 +78,8 @@ export function renderMarkdown(target, text, { onFileLink } = {}) {
     } catch {
       return {};
     }
-    const lineMatch = fileUri ? null : /(?::|#L)([1-9]\d*)$/.exec(path);
-    const line = fileUri ? uriLine : lineMatch ? Number(lineMatch[1]) : undefined;
+    const lineMatch = fileUri ? null : /(?::([1-9]\d*)|#L([1-9]\d*)(?:-L?([1-9]\d*))?)$/.exec(path);
+    const line = fileUri ? uriLine : lineMatch ? Number(lineMatch[1] ?? lineMatch[2]) : undefined;
     if (lineMatch) path = path.slice(0, lineMatch.index);
     if (fileUri && !/^\/(?!\/)/.test(path)) return {};
     if (/^[a-z][a-z\d+.-]*:|^\/\/|[\\\u0000-\u001f\u007f]/i.test(path)) return {};

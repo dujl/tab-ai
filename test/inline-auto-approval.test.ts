@@ -28,7 +28,7 @@ const request = (cwd = process.cwd()) => ({
   approvalOptions: approvalChoices(false, true).filter((o) => o.id !== 'deny'),
 });
 
-test('a run grant applies only to later requests, never to already pending items, questions or another session', async () => {
+test('a run grant covers pending and future matching approvals, excluding questions and other sessions', async () => {
   const f = fixture(),
     answers: Answer[] = [];
   f.agent.handler = async (run) => {
@@ -62,7 +62,7 @@ test('a run grant applies only to later requests, never to already pending items
     const first = f.manager.interactions()[0]!;
     assert.deepEqual(
       first.approvalOptions?.map((o) => o.id),
-      ['allow', 'cancel', 'class'],
+      ['allow', 'class', 'cancel'],
     );
     assert.ok(first.approvalOffer);
     assert.throws(
@@ -78,9 +78,7 @@ test('a run grant applies only to later requests, never to already pending items
       scope: 'class',
       offerId: first.approvalOffer!.id,
     });
-    assert.equal(f.manager.interactions().length, 1);
-    const second = f.manager.interactions()[0]!;
-    f.manager.answer(second.sessionId, second.id, { allow: true });
+    assert.equal(f.manager.interactions().length, 0);
     await until(
       () => answers.length === 3 && f.manager.interactions().some((r) => r.kind === 'question'),
       5_000,
@@ -102,7 +100,7 @@ test('a run grant applies only to later requests, never to already pending items
     );
     const approved = records.items.filter((r: any) => r.status === 'allowed');
     assert.equal(approved.length, 3);
-    assert.equal(approved.filter((r: any) => r.automatic).length, 1);
+    assert.equal(approved.filter((r: any) => r.automatic).length, 2);
     assert.equal(approved.filter((r: any) => r.answer.scope === 'class').length, 1);
     f.manager.answer(other.sessionId, other.id, { allow: true });
     f.manager.answer(question.sessionId, question.id, { answers: { q: ['one'] } });
@@ -267,7 +265,7 @@ test('a native Codex approval carries the server-issued automation capability an
   }
 });
 
-test('AGY bounded run grant applies only to later requests, excludes other permissions and revokes during the run', async () => {
+test('AGY bounded run grant settles matching siblings, excludes other permissions and revokes during the run', async () => {
   const f = fixture();
   try {
     const s = f.store.create(incoming('').route, 'agy', f.dir);
@@ -315,7 +313,7 @@ test('AGY bounded run grant applies only to later requests, excludes other permi
       scope: 'class',
       offerId: first.approvalOffer!.id,
     });
-    f.manager.answer(s.id, second.id, { allow: true });
+    assert.throws(() => f.manager.answer(s.id, second.id, { allow: true }), /已结束/);
     await until(() => !!resume);
     assert.deepEqual(answers, [{ allow: true }, { allow: true }, { allow: true }]);
     assert.equal(f.store.get(s.id)!.approvalControl?.mode, undefined);
@@ -342,7 +340,7 @@ test('AGY bounded run grant applies only to later requests, excludes other permi
       .events(s.id)
       .filter((e) => e.type === 'decision')
       .map((e) => JSON.parse(e.text));
-    assert.equal(decisions.filter((x) => x.automatic).length, 1);
+    assert.equal(decisions.filter((x) => x.automatic).length, 2);
   } finally {
     await f.cleanup();
   }

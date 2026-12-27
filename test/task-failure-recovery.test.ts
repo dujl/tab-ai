@@ -139,6 +139,65 @@ test('corrected model recovery preserves task and native identity and deduplicat
   }
 });
 
+test('a saved replacement is checked again and continues once with its provider, effort and draft', async () => {
+  const f = await setup();
+  try {
+    const s = f.store.get(f.child.sessionId!)!;
+    s.settings = { model: 'bad-model' };
+    s.settingsRevision = 2;
+    f.store.save(s);
+    await fail(f);
+    const task = f.store.taskRecord(f.child.id)!;
+    assert.equal(task.failure?.settingsRevision, 2);
+    const replacement = { model: 'good-model', provider: 'test', effort: 'high' };
+    let available = true;
+    Object.assign(f.agent, {
+      async models() {
+        return [
+          {
+            id: available ? replacement.model : 'different-model',
+            label: 'Good',
+            provider: 'test',
+            defaultEffort: 'low',
+            efforts: [
+              { id: 'low', label: 'Low' },
+              { id: 'high', label: 'High' },
+            ],
+          },
+        ];
+      },
+    });
+    await f.manager.settings.load(s.id);
+    f.manager.settings.save(s.id, replacement, 2);
+    const request = {
+      failureId: task.failure!.id,
+      key: 'composer-continue',
+      expectedStageId: s.currentStageId!,
+      expectedRevision: 3,
+      action: 'retry' as const,
+      text: '核对已完成的部分，继续验证',
+    };
+    const runs = () => f.agent.inputs.filter((r) => r.session.id === s.id);
+    const count = runs().length;
+    available = false;
+    await assert.rejects(f.manager.tasks.recover(s.id, task.id, request), /模型不在/);
+    assert.equal(f.store.taskRecord(task.id)?.state, 'blocked');
+    assert.equal(runs().length, count);
+    available = true;
+    f.agent.handler = async () => {};
+    const first = await f.manager.tasks.recover(s.id, task.id, request);
+    const again = await f.manager.tasks.recover(s.id, task.id, request);
+    assert.equal(first.id, again.id);
+    await until(() => f.store.taskRecord(task.id)?.recoveries?.at(-1)?.state === 'succeeded');
+    assert.equal(runs().length, count + 1);
+    assert.deepEqual(runs().at(-1)?.session.settings, replacement);
+    assert.equal(runs().at(-1)?.text.split(request.text).length, 2);
+    assert.equal(f.store.get(s.id)?.settingsRevision, 3);
+  } finally {
+    await f.cleanup();
+  }
+});
+
 test('explicit model selection cannot be replaced by automatic default recovery', async () => {
   const f = await setup();
   try {
@@ -795,6 +854,39 @@ test('first recovery after restart commits before scheduling and keeps the origi
     assert.equal(f.agent.inputs[0]!.session.nativeId, 'saved-native');
     assert.ok(f.agent.inputs[0]!.text.includes(request.text));
     assert.equal(f.store.events(s.id).filter((e) => e.type === 'task_recovery').length, 1);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('only legacy variant rejections with an undispatched input can skip reconciliation', async () => {
+  const f = fixture();
+  try {
+    const { taskFailure } = await import('../src/core/task-failure.js');
+    const error = 'error resuming thread: model `Ark` does not provide backend variant `max`';
+    for (const scenario of ['prepared', 'submitted', 'tool', 'missing']) {
+      const s = f.store.create(incoming('', 'alice', scenario).route, 'traecli', f.dir);
+      f.manager.tasks.adoptSession(s.id);
+      const session = f.store.get(s.id)!;
+      const task = f.manager.tasks.forSession(s.id)!;
+      task.state = 'blocked';
+      f.store.event(s.id, 'agent_run', JSON.stringify({ status: 'running' }));
+      if (scenario !== 'missing')
+        f.store.event(
+          s.id,
+          'agent_input',
+          JSON.stringify({ status: scenario === 'submitted' ? 'submitted' : 'prepared' }),
+        );
+      if (scenario === 'tool') f.store.event(s.id, 'agent_tool', '{}');
+      f.store.event(s.id, 'error', error);
+      task.failure = taskFailure(session, new Error(error), true);
+      f.store.saveTask(task);
+      const updated = f.manager.tasks.snapshot().find((t) => t.id === task.id)!.failure!;
+      assert.equal(updated.id, task.failure.id);
+      assert.equal(updated.effects, scenario === 'prepared' ? 'none' : 'unknown');
+      if (scenario === 'prepared') assert.equal(updated.code, 'inherited_model_variant');
+      assert.equal(f.agent.inputs.length, 0);
+    }
   } finally {
     await f.cleanup();
   }

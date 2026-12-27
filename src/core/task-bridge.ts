@@ -1,3 +1,4 @@
+import { TASK_MCP_SERVER } from '../brand.js';
 import { testSelection, type TestSelection } from './isolated-tests.js';
 import { z } from 'zod';
 import { childTaskSchema, taskResultSchema } from './task-model.js';
@@ -7,6 +8,38 @@ import { topicReportSchema } from './topic-control.js';
 import { capabilityBridge } from './capability-bridge.js';
 import { reportDraftSchema } from './report-model.js';
 import { recoveryInputSchema } from './task-recovery.js';
+
+// Manager installs the topic handler on every session bridge. Standalone
+// callers may omit it, or opt into questions and isolated tests separately.
+export const TASK_BRIDGE_REQUIRED_TOOLS = [
+  'task_list',
+  'task_create',
+  'task_progress',
+  'task_report',
+  'task_review',
+  'task_report_read',
+  'task_experience',
+  'task_cancel',
+  'task_diagnose',
+  'task_recover',
+  'topic_report',
+] as const;
+export const TASK_BRIDGE_TOOL_NAMES = [
+  ...TASK_BRIDGE_REQUIRED_TOOLS,
+  'task_answer',
+  'task_escalate',
+  'task_test_isolated',
+] as const;
+const taskToolNames = new Set<string>(TASK_BRIDGE_TOOL_NAMES);
+
+export function isTaskBridgeToolName(
+  toolName: string,
+  serverPrefix = `mcp__${TASK_MCP_SERVER}__`,
+): boolean {
+  return (
+    toolName.startsWith(serverPrefix) && taskToolNames.has(toolName.slice(serverPrefix.length))
+  );
+}
 
 export async function taskBridge(
   tasks: Tasks,

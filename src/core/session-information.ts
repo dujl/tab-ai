@@ -19,18 +19,13 @@ export function sessionInformation(
     xhigh: '极高',
     max: '最高',
   };
-  const shortPolicies: Record<string, string> = {
-    native: '原生配置',
-    'on-request': '按需审批',
-    untrusted: '审慎审批',
-    never: '不询问·未授权拒绝',
-    default: '原生默认',
-    acceptEdits: '自动允许编辑',
-    'accept-edits': '自动允许编辑',
-    auto: '原生自动模式',
-    plan: '规划模式',
-    dontAsk: '不询问·未授权拒绝',
-  };
+  const control = approvalControlMode(session);
+  const nativeLabel = approvalModes(session.agent).find((m) => m.id === mode)?.label ?? mode;
+  const policyLabel = session.executionPolicy
+    ? executionLabel(session.executionPolicy)
+    : control === 'native'
+      ? nativeLabel
+      : approvalControlModes.find((m) => m.id === control)!.label;
   const effortText = effort
     ? effortNames[effort]
       ? `${effortNames[effort]}（${effort}）`
@@ -124,17 +119,13 @@ export function sessionInformation(
       { label: '工作目录', value: session.workspace },
       {
         label: '审批策略',
-        shortValue: session.executionPolicy
-          ? executionLabel(session.executionPolicy)
-          : (approvalControlModes.find((m) => m.id === approvalControlMode(session))?.label ??
-            mode),
+        shortValue: policyLabel,
         value: session.executionPolicy
-          ? executionLabel(session.executionPolicy)
-          : (approvalControlModes.find((m) => m.id === approvalControlMode(session))?.label ?? '') +
-            ' · 原生配置：' +
-            (shortPolicies[mode] ??
-              approvalModes(session.agent).find((m) => m.id === mode)?.label ??
-              mode) +
+          ? policyLabel
+          : policyLabel +
+            (control !== 'native' && mode !== 'on-request' && nativeLabel !== policyLabel
+              ? ' · 原生配置：' + nativeLabel
+              : '') +
             (session.approvalPolicy === undefined ? '（默认）' : '（显式设置）'),
       },
     ],

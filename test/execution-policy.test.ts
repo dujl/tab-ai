@@ -1,13 +1,22 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, copyFileSync, readFileSync, writeFileSync, unlinkSync } from 'node:fs';
+import {
+  chmodSync,
+  copyFileSync,
+  readFileSync,
+  writeFileSync,
+  unlinkSync,
+  symlinkSync,
+} from 'node:fs';
 import { join } from 'node:path';
+import type { ApprovalEvidence } from '../src/core/approval-risk.js';
 import { loadConfig } from '../src/config.js';
 import {
   executionPolicySchema,
   executionNativePolicy,
   executionSandbox,
   validateExecutionPolicy,
+  verifyAppServerExecution,
   type ExecutionCapabilities,
 } from '../src/core/execution-policy.js';
 import { nativeApprovalPolicy, nativeApprovalReviewer } from '../src/core/approval-policy.js';
@@ -101,7 +110,7 @@ test('portable execution policies separate approval from sandbox and reject unsu
   );
 });
 
-test('new TRAE and Codex sessions default to risk review without broadening sandbox access', async () => {
+test('new TRAE and Codex sessions default to risk review and workspace sandbox', async () => {
   const f = fixture(),
     server = createDashboard(f.manager, 'token');
   f.config.defaultAgent = 'traecli';
@@ -136,12 +145,7 @@ test('new TRAE and Codex sessions default to risk review without broadening sand
       });
       assert.equal(response.status, 201);
       const session = (await response.json()) as Session;
-      assert.deepEqual(
-        session.executionPolicy,
-        agent === 'traecli'
-          ? fresh.executionPolicy
-          : { version: 1, preset: 'risk', boundary: 'inherit' },
-      );
+      assert.deepEqual(session.executionPolicy, fresh.executionPolicy);
     }
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -253,6 +257,15 @@ test('execution policy API is authenticated, session local, revision guarded and
     const get = () => fetch(url, { headers }).then((r) => r.json()) as Promise<any>;
     let info = await get();
     const revision = info.revision;
+    assert.deepEqual(info.promptCounts, []);
+    assert.equal(info.executionCapabilities, undefined);
+    const detected = (await fetch(url + '?refresh=execution', { headers }).then((r) =>
+      r.json(),
+    )) as any;
+    assert.deepEqual(detected.executionCapabilities, capabilities);
+    assert.equal(detected.nativeOptionsLoaded, false);
+    assert.equal(detected.revision, revision);
+    assert.equal(f.manager.approvalPolicyInfo(b.id).executionCapabilities, undefined);
     assert.equal(
       (
         await fetch(url, {
@@ -602,7 +615,7 @@ test('Codex verifies native effective state, resumes the same context and recycl
   }
 });
 
-test('Claude bypass opts in explicitly, keeps sandbox separate and never installs framework ask hooks', async () => {
+test('Claude guards file boundaries without asking about ordinary tools or edits', async () => {
   const f = fixture();
   const options: any[] = [];
   const runtime: ClaudeQuery = (input) => {
@@ -637,10 +650,63 @@ test('Claude bypass opts in explicitly, keeps sandbox separate and never install
     assert.equal(options[0].allowDangerouslySkipPermissions, true);
     assert.deepEqual(options[0].sandbox, { enabled: false });
     assert.equal(options[0].hooks, undefined);
-    session.executionPolicy = policy('risk');
+    session.executionPolicy = { version: 1, preset: 'risk', boundary: 'sandbox' };
+    const request = run(session);
+    const evidence: ApprovalEvidence[] = [];
+    request.hooks.ask = async (req) => {
+      evidence.push(req.approvalEvidence!);
+      return { allow: false };
+    };
+    await adapter.run(request);
+    assert.equal(options[1].permissionMode, 'acceptEdits');
+    assert.equal(options[1].sandbox.enabled, true);
+    const guard = async (index: number, tool_name: string, path: string, field = 'file_path') => {
+      const hook = options[index].hooks.PreToolUse[0].hooks[0];
+      const output = await hook({
+        hook_event_name: 'PreToolUse',
+        tool_name,
+        tool_input: { [field]: path },
+      });
+      return output.hookSpecificOutput?.permissionDecision;
+    };
+    symlinkSync(join(f.dir, 'missing'), join(f.dir, 'broken'));
+    symlinkSync(join(f.dir, '..'), join(f.dir, 'outside-link'));
+    writeFileSync(join(f.dir, '.env'), 'example');
+    symlinkSync(join(f.dir, '.env'), join(f.dir, 'alias'));
+    assert.equal(await guard(1, 'Bash', '.env'), undefined);
+    assert.equal(await guard(1, 'Read', 'package.json'), undefined);
+    assert.equal(await guard(1, 'Edit', 'token.ts'), undefined);
+    assert.equal(await guard(1, 'Write', 'package.json'), 'ask');
+    assert.equal(await guard(1, 'MultiEdit', 'vite.config.ts', 'path'), 'ask');
+    assert.equal(await guard(1, 'NotebookEdit', '../outside', 'notebook_path'), 'ask');
+    const callback = { toolUseID: 'one', signal: request.signal };
+    await options[1].canUseTool('Bash', { command: '/bin/pwd' }, callback);
+    await options[1].canUseTool(
+      'Edit',
+      { file_path: 'token.ts' },
+      { ...callback, decisionReason: 'interactive' },
+    );
+    await options[1].canUseTool('Read', { file_path: 'a' }, { ...callback, blockedPath: 'a' });
+    await options[1].canUseTool(
+      'Bash',
+      { command: 'ls', cwd: '/tmp' },
+      { ...callback, decisionReason: 'forced by policy' },
+    );
+    assert.equal(evidence[0]?.cwd, f.dir);
+    assert.equal(evidence[0]?.requireHuman, undefined);
+    assert.equal(evidence[1]?.requireHuman, undefined);
+    assert.ok(evidence[2]?.requireHuman);
+    assert.ok(evidence[3]?.requireHuman);
+    assert.equal(evidence[3]?.cwd, '/tmp');
+    session.executionPolicy = { version: 1, preset: 'quiet', boundary: 'sandbox' };
     await adapter.run(run(session));
-    assert.equal(options[1].permissionMode, 'default');
-    assert.ok(options[1].hooks.PreToolUse);
+    assert.equal(options[2].permissionMode, 'bypassPermissions');
+    for (const path of ['.env', 'alias', 'broken', '../outside', 'outside-link/file']) {
+      assert.equal(await guard(1, 'Read', path), 'ask', path);
+      assert.equal(await guard(2, 'Read', path), 'deny', path);
+      assert.equal(await guard(2, 'Write', path), 'deny', path);
+    }
+    assert.equal(await guard(2, 'Write', 'package.json'), undefined);
     assert.equal(options[1].allowDangerouslySkipPermissions, undefined);
     assert.equal(session.nativeId, 'claude-same');
   } finally {
@@ -694,6 +760,15 @@ test('AGY ACP maps bypass and sandbox independently while capability discovery s
     assert.ok(args.at(-1).includes('--dangerously-skip-permissions'));
     assert.ok(args.at(-1).includes('--sandbox=false'));
     assert.ok(adapter.resumeCommand(session).includes('--dangerously-skip-permissions'));
+    session.executionPolicy = { version: 1, preset: 'quiet', boundary: 'sandbox' };
+    validateExecutionPolicy(session.executionPolicy, caps);
+    await adapter.run(run(session));
+    const launch = JSON.parse(
+      readFileSync(join(f.dir, 'acp-args.jsonl'), 'utf8').trim().split('\n').at(-1)!,
+    );
+    assert.ok(launch.includes('--sandbox') && launch.includes('--dangerously-skip-permissions'));
+    session.executionPolicy = policy('native-auto', 'unrestricted');
+    assert.throws(() => adapter.resumeCommand(session), /无法核验/);
     const trace = readFileSync(join(f.dir, 'acp-trace.jsonl'), 'utf8');
     assert.ok(!trace.includes('on-request'), 'Codex policy strings never reach ACP');
   } finally {
@@ -741,7 +816,41 @@ test('OpenCode applies V1 permission overrides only to the owned worker and veri
     mismatch = true;
     await assert.rejects(adapter.run(run(s)), /未确认/);
     assert.equal(submitted.length, 1, 'effective config mismatch stops before model prompt');
+    mismatch = false;
+    delete process.env.OPENCODE_CONFIG_CONTENT;
+    const ask = {
+      '*': 'ask',
+      read: 'allow',
+      glob: 'allow',
+      grep: 'allow',
+      list: 'allow',
+      'mcp__tab_ai_tasks__*': 'allow',
+    };
+    const risk = { ...ask, edit: 'ask', write: 'ask', bash: 'ask' };
+    for (const preset of ['ask', 'risk'] as const) {
+      s.executionPolicy = policy(preset);
+      await adapter.run(run(s));
+      assert.deepEqual(configurations.at(-1).permission, preset === 'risk' ? risk : ask);
+    }
+    process.env.OPENCODE_CONFIG_CONTENT = JSON.stringify({
+      permission: { read: 'deny', glob: 'ask', bash: 'deny' },
+      extra: 'keep',
+    });
+    await adapter.run(run(s));
+    assert.deepEqual(configurations.at(-1), {
+      permission: { ...risk, read: 'deny', glob: 'ask', bash: 'deny' },
+      extra: 'keep',
+    });
+    process.env.OPENCODE_CONFIG_CONTENT = JSON.stringify({
+      permission: { bash: { '*': 'allow', 'git push *': 'deny' } },
+    });
+    await adapter.run(run(s));
+    assert.deepEqual(configurations.at(-1).permission.bash, { '*': 'ask', 'git push *': 'deny' });
+    process.env.OPENCODE_CONFIG_CONTENT = JSON.stringify({ permission: 'allow' });
+    await assert.rejects(adapter.run(run(s)), /原生已有权限规则/);
   } finally {
+    if (original === undefined) delete process.env.OPENCODE_CONFIG_CONTENT;
+    else process.env.OPENCODE_CONFIG_CONTENT = original;
     await adapter.close();
     await f.cleanup();
   }
@@ -781,7 +890,7 @@ test('Agent relay carries portable intent, records stages, and refuses unsupport
     const active = f.store.get(s.id)!;
     assert.equal(active.agent, 'claude');
     assert.equal(active.executionPolicy?.preset, 'risk');
-    assert.equal(nativeApprovalPolicy(active), 'default');
+    assert.equal(nativeApprovalPolicy(active), 'acceptEdits');
     assert.equal(active.approvalPolicy, undefined);
     assert.equal(active.nativeId, undefined, 'relay starts a fresh native context');
     assert.equal(f.store.stages.get(stage.id)?.executionPolicy?.preset, 'risk');
@@ -993,6 +1102,173 @@ test('ignoring the first policy offer keeps risk review and does not prompt agai
       assert.equal(f.store.get(s.id)?.pendingExecutionPolicy, undefined);
     }
   } finally {
+    await f.cleanup();
+  }
+});
+
+test('native auto review accepts the legacy reviewer name without relaxing policy or sandbox checks', () => {
+  for (const agent of ['codex', 'traecli'] as const) {
+    const session = { agent, executionPolicy: policy('native-auto', 'workspace') };
+    const receipt = {
+      approvalPolicy: 'on-request',
+      approvalsReviewer: 'guardian_subagent',
+      sandbox: { type: 'workspaceWrite' },
+    };
+    verifyAppServerExecution(session, receipt);
+    verifyAppServerExecution(session, { ...receipt, approvalsReviewer: 'auto_review' });
+    for (const mismatch of [
+      { approvalsReviewer: 'user' },
+      { approvalsReviewer: undefined },
+      { approvalsReviewer: 'unknown' },
+      { approvalPolicy: 'never' },
+      { sandbox: { type: 'dangerFullAccess' } },
+      { sandbox: undefined },
+    ])
+      assert.throws(() => verifyAppServerExecution(session, { ...receipt, ...mismatch }), /未确认/);
+    assert.throws(
+      () =>
+        verifyAppServerExecution(
+          { ...session, executionPolicy: policy('ask', 'workspace') },
+          receipt,
+        ),
+      /未确认/,
+    );
+  }
+});
+
+test('TRAE auto review retains the original receipt and identifies tool requests that still need a person', async () => {
+  const f = fixture();
+  const command = join(f.dir, 'trae-scopes.mjs');
+  copyFileSync(new URL('./fixtures/fake-codex-scopes.mjs', import.meta.url), command);
+  chmodSync(command, 0o755);
+  const adapter = new TraecliAdapter(command);
+  try {
+    const session = f.store.create(incoming('').route, 'traecli', f.dir);
+    session.executionPolicy = policy('native-auto');
+    writeFileSync(join(f.dir, 'reported-reviewer'), 'guardian_subagent');
+    const input = run(session);
+    const receipts: string[] = [];
+    const labels: string[] = [];
+    input.hooks.approvalState = (value) => {
+      receipts.push(value.reviewer!);
+    };
+    input.hooks.ask = async (request) => {
+      labels.push(request.approvalContext!.label);
+      return { allow: false };
+    };
+    await adapter.run(input);
+    await adapter.run(input);
+    assert.deepEqual(receipts, ['guardian_subagent', 'guardian_subagent']);
+    assert.equal(labels.length, 2);
+    for (const label of labels) assert.match(label, /交给 Agent 审查/);
+    const trace = readFileSync(join(f.dir, 'scope-trace.jsonl'), 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+    const starts = trace.filter((e) => ['thread/start', 'thread/resume'].includes(e.method));
+    assert.deepEqual(
+      starts.map((e) => e.params.approvalsReviewer),
+      ['auto_review', 'auto_review'],
+    );
+    assert.ok(
+      starts.every(
+        (e) => e.params.sandbox === undefined && e.params.approvalPolicy === 'on-request',
+      ),
+    );
+  } finally {
+    await adapter.close();
+    await f.cleanup();
+  }
+});
+
+test('first approval can queue native review with the verified boundary and counts only subsequent human prompts', async () => {
+  const f = fixture(),
+    server = createDashboard(f.manager, 'test-token');
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  try {
+    const session = f.manager.createSession(incoming(''), 'traecli', f.dir);
+    f.config.interactionTimeoutMs = 15000;
+    let caps: ExecutionCapabilities = { ...capabilities, presets: ['risk'] };
+    Object.assign(f.agent, { executionCapabilities: async () => caps });
+    const replies: unknown[] = [];
+    f.agent.handler = async ({ hooks, session: s, signal, text }) => {
+      hooks.nativeId('active');
+      hooks.approvalState?.({
+        agent: s.agent,
+        nativeId: 'active',
+        policy: 'on-request',
+        reviewer: nativeApprovalReviewer(s) === 'auto_review' ? 'guardian_subagent' : 'user',
+        sandbox: 'workspaceWrite',
+        verification: 'native-reported',
+      });
+      if (text === 'no request') return;
+      replies.push(
+        await hooks.ask(
+          {
+            kind: 'approval',
+            title: 'command',
+            detail: 'test',
+            approvalEvidence: {
+              agent: s.agent,
+              nativeRequestId: 'request',
+              kind: 'command',
+              command: 'python task.py',
+              cwd: f.dir,
+            },
+          },
+          signal,
+        ),
+      );
+    };
+    const url =
+      'http://127.0.0.1:' +
+      (server.address() as { port: number }).port +
+      '/api/sessions/' +
+      session.id +
+      '/approval-policy';
+    const headers = { Authorization: 'Bearer test-token', 'Content-Type': 'application/json' };
+    const read = () =>
+      fetch(url + '?refresh=execution', { headers }).then((r) => r.json()) as Promise<any>;
+    f.manager.submit(session.id, 'first');
+    await until(() => f.manager.interactions().length === 1);
+    const request = f.manager.interactions()[0]!;
+    const save = async () =>
+      fetch(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          revision: (await read()).revision,
+          futureTurns: { requestId: request.id, preset: 'native-auto' },
+        }),
+      });
+    assert.equal((await save()).ok, false);
+    caps = capabilities;
+    const response = await save();
+    assert.equal(response.status, 200);
+    const pending = await read();
+    assert.equal(pending.executionPolicy.preset, 'risk');
+    assert.equal(pending.nativeReviewPromptCount, undefined);
+    assert.deepEqual(pending.pendingExecutionPolicy, policy('native-auto', 'workspace'));
+    assert.deepEqual(replies, []);
+    assert.equal(f.manager.interactions()[0]?.id, request.id);
+    f.manager.answer(session.id, request.id, { allow: false });
+    await f.manager.idle();
+    assert.equal((await read()).nativeReviewPromptCount, undefined);
+    f.manager.submit(session.id, 'no request');
+    await f.manager.idle();
+    assert.equal((await read()).nativeReviewPromptCount, 0);
+    f.manager.submit(session.id, 'manual fallback');
+    await until(() => f.manager.interactions().length === 1);
+    const info = await read();
+    assert.equal(info.nativeReviewPromptCount, 1);
+    assert.equal(info.promptCounts[0].count, 2);
+    assert.equal(info.nativeState.reviewer, 'guardian_subagent');
+    assert.deepEqual(info.executionPolicy, policy('native-auto', 'workspace'));
+    f.manager.answer(session.id, f.manager.interactions()[0]!.id, { allow: false });
+    await f.manager.idle();
+    assert.deepEqual(replies, [{ allow: false }, { allow: false }]);
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()));
     await f.cleanup();
   }
 });

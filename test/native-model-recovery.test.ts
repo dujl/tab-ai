@@ -115,8 +115,9 @@ test('an inherited model ID from another provider is never accepted as the curre
   }
 });
 
-test('model fallback audit records the actual sent model and the failed native turn', async () => {
+test('model fallback audit records the actual sent model and the failed native turn', async (t) => {
   const f = await setup();
+  const updates = t.mock.method(f.store, 'updateEvent');
   try {
     (f.manager as unknown as { agents: Record<string, unknown> }).agents.codex = f.adapter;
     writeFileSync(join(f.dir, 'runtime-error'), '');
@@ -132,12 +133,17 @@ test('model fallback audit records the actual sent model and the failed native t
     const { until } = await import('./helpers.js');
     await until(() => f.store.taskRecord(task.id)?.state === 'blocked');
     await f.manager.idle();
-    const sending = f.store
-      .events(task.sessionId!)
-      .filter((e) => e.type === 'agent_input')
-      .map((e) => JSON.parse(e.text))
+    const inputs = f.store.events(task.sessionId!).filter((e) => e.type === 'agent_input');
+    assert.equal(inputs.length, 1);
+    const sending = updates.mock.calls
+      .filter(({ arguments: [id] }) => id === inputs[0]!.id)
+      .map(({ arguments: [, text] }) => JSON.parse(text))
       .find((e) => e.status === 'sending');
     assert.equal(sending.model, 'good-model');
+    const submitted = JSON.parse(inputs[0]!.text);
+    assert.equal(submitted.status, 'submitted');
+    assert.equal(submitted.model, sending.model);
+    assert.equal(submitted.receipt.nativeTurnId, 'native-turn');
     assert.equal(f.store.taskRecord(task.id)?.failure?.nativeTurnId, 'native-turn');
   } finally {
     await f.adapter.close();
@@ -186,6 +192,48 @@ test('an existing dynamic-tool native session refreshes task controls without re
     assert.ok(session.taskToolsSchema);
   } finally {
     await bridge?.close();
+    await f.adapter.close();
+    await f.cleanup();
+  }
+});
+
+test('TRAE clears inherited variant before resume and classifies rejection before turn dispatch', async () => {
+  const f = await setup();
+  const { TraecliAdapter } = await import('../src/agents/traecli.js');
+  const { taskFailure } = await import('../src/core/task-failure.js');
+  const adapter = new TraecliAdapter(join(f.dir, 'native-fixture.mjs'));
+  try {
+    f.session.agent = 'traecli';
+    f.session.settings = { model: 'good-model' };
+    f.session.nativeId = 'native-child';
+    writeFileSync(join(f.dir, 'variant-rejected'), '');
+    await assert.rejects(
+      adapter.run({
+        session: f.session,
+        text: 'continue',
+        signal: AbortSignal.timeout(5000),
+        hooks: f.hooks,
+      }),
+      (error) => {
+        const failure = taskFailure(f.session, error);
+        assert.equal(failure.kind, 'model');
+        assert.equal(failure.phase, 'preflight');
+        assert.equal(failure.effects, 'none');
+        assert.equal(taskFailure(f.session, error, true).effects, 'unknown');
+        return true;
+      },
+    );
+    const trace = f.trace();
+    assert.deepEqual(trace.find((r) => r.method === 'thread/resume')?.params.config, {
+      model_backend_variant: '',
+      model_reasoning_effort: 'none',
+    });
+    assert.equal(
+      trace.some((r) => r.method === 'turn/start'),
+      false,
+    );
+  } finally {
+    await adapter.close();
     await f.adapter.close();
     await f.cleanup();
   }

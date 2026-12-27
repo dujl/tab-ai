@@ -2,6 +2,7 @@ import {
   approvalAnswer,
   approvalDecisionText,
   approvalOptions,
+  isTurnScope,
   type ApprovalAction,
 } from '../core/approval-decisions.js';
 import { randomUUID } from 'node:crypto';
@@ -142,7 +143,7 @@ export class CardRegistry {
         if (!approvalOptions(prompt.request).some((o) => o.id === input.action))
           throw new Error('此请求不支持所选审批范围');
         const answer = approvalAnswer(input.action as ApprovalAction);
-        if ('allow' in answer && answer.scope === 'class')
+        if ('allow' in answer && isTurnScope(answer.scope))
           answer.offerId = prompt.request.approvalOffer?.id;
         batch.answer(actor.sender, answer);
         prompt.status = approvalDecisionText(answer);

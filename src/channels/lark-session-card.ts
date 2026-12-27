@@ -221,7 +221,7 @@ export function larkSessionCard(view: SessionCardView) {
     });
     if (view.settings?.state === 'ready') {
       const models = view.settings.models;
-      const chosen = card.draftSettings ?? session.settings;
+      const chosen = card.draftSettings ?? session.pendingSettings?.settings ?? session.settings;
       const model = models.find((m) => m.id === chosen?.model);
       const select = (
         action: 'model' | 'effort',
@@ -264,18 +264,18 @@ export function larkSessionCard(view: SessionCardView) {
             `待保存：${card.draftSettings.model} · ${card.draftSettings.effort ?? (model?.efforts.length ? '请选择思考深度' : '无思考档位')}`,
           ),
         });
-        const busy = view.active || ['running', 'waiting', 'detached'].includes(session.status);
+        const detached = session.status === 'detached';
         settings.push({
           tag: 'action',
           actions: [
-            ...(busy ? [] : [button('保存设置', 'save_settings', 'primary')]),
+            ...(detached ? [] : [button('保存设置', 'save_settings', 'primary')]),
             button('取消修改', 'cancel_settings'),
           ],
         });
-        if (busy)
+        if (detached)
           settings.push({
             tag: 'note',
-            elements: [plain('当前任务结束或退出原生终端后，才可保存设置。')],
+            elements: [plain('请等待退出原生终端，再修改设置。')],
           });
       }
     } else
@@ -418,7 +418,9 @@ export function larkSessionAction(
               : action.value.action === 'save_instructions'
                 ? '初始化设置已保存；有待执行任务时将立即开始'
                 : action.value.action === 'save_settings'
-                  ? '设置已保存，下轮生效'
+                  ? view.session.pendingSettings
+                    ? '模型设置已排队，下一轮生效'
+                    : '设置已保存，下轮生效'
                   : ['model', 'effort'].includes(action.value.action)
                     ? '已选择，请点击保存设置'
                     : action.value.action === 'cancel_settings'

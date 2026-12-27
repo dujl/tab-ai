@@ -1,3 +1,4 @@
+import { approvalOptions, isTurnScope } from '../core/approval-decisions.js';
 import { z } from 'zod';
 import {
   type CardPrompt,
@@ -13,6 +14,10 @@ import {
 // template is silently trusted to render permissions or answer choices.
 export function dingCardData(prompt: CardPrompt): Record<string, string> {
   const q = prompt.question;
+  const scope =
+    !q && !prompt.status
+      ? approvalOptions(prompt.request).find((o) => isTurnScope(o.id) || o.id === 'session')
+      : undefined;
   return {
     title: q ? prompt.request.title : approvalPreview(prompt, 55),
     body: q ? cardBody(prompt) : approvalCardText(prompt),
@@ -23,8 +28,10 @@ export function dingCardData(prompt: CardPrompt): Record<string, string> {
     multiSelect: String(q?.multiSelect ?? false),
     allowOther: String(!q?.options?.length || q.allowOther !== false),
     status: prompt.status ?? '待处理',
-    hint: q ? cardHint : `完整原文：/tab inspect ${prompt.request.id}。仅允许本次，超时不批准。`,
+    hint: q ? cardHint : `完整原文：/tab inspect ${prompt.request.id} · 超时不批准`,
     detailAction: 'details',
+    scopeAction: scope?.id ?? '',
+    scopeLabel: scope?.label ?? '',
     progress: `${prompt.index + 1}/${prompt.count}`,
   };
 }
@@ -39,7 +46,7 @@ const callback = z.object({
 const content = z.object({
   cardPrivateData: z.object({
     params: z.object({
-      action: z.enum(['allow', 'deny', 'submit', 'details']),
+      action: z.enum(['allow', 'class', 'session', 'directory', 'deny', 'submit', 'details']),
       selection: z.union([z.string(), z.array(z.string())]).nullish(),
       text: z.string().nullish(),
     }),

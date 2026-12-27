@@ -88,15 +88,20 @@ tab-ai doctor
 tab-ai serve
 ```
 
-`init --local` 创建本机配置，已有文件不会覆盖；它不会执行工作任务。`doctor` 检查本机配置和运行条件，不代表模型额度及每个 IM 租户均已验证。`serve` 在当前终端前台运行；保留该终端，另开终端执行：
+首次创建配置时，`tab-ai init` 在交互终端中提示确认默认工作目录，默认取当前目录。请确认选中实际项目。非交互的 `tab-ai init --local` 直接使用当前目录，也可用 `tab-ai init --local --workspace /path/to/project --agent claude` 指定已存在的目录和 Agent。已有配置不会被覆盖。
+
+自动选择按 codex、claude、traecli、agy、opencode、pi 的顺序检查 PATH 中的 `--version`，使用首个成功的 Agent。全部不可用时保留 codex 并提示安装。仅有 OpenCode 时，还需安装 Codex 或在配置中指定其他已安装的 `topicRouterAgent`。
+
+`doctor` 检查本机配置和运行条件，不代表模型额度及每个 IM 租户均已验证。`serve` 在当前终端前台运行；保留该终端，另开终端执行：
 
 ```sh
+tab-ai status
 tab-ai dashboard
 ```
 
 打开输出链接。新实例没有 Bot 时会显示接入向导，也可从界面进入 Tasks 创建本地任务。网页与 IM 都需要服务保持运行；终端 Ctrl+C 会停止这个服务。
 
-`init`、`setup` 和 `dashboard` 都不会自动留下持续运行的 Bot 服务。`dashboard` 只打印链接，已有 token 时也可能在服务停止后打印成功。需要长期使用 Bot 时，让 `serve` 持续运行或交给进程管理器，参见 [运行维护](operations.md)。
+`init`、`setup` 和 `dashboard` 都不会自动留下持续运行的 Bot 服务。`dashboard` 只打印链接，已有 token 时也可能在服务停止后打印成功。看到 `stopped` 时先启动同一配置的 `serve`。需要长期运行时，用 `tab-ai service template --systemd` 或 `tab-ai service template --launchd` 输出模板。诊断、局域网代理和服务管理见 [运行维护](operations.md)。
 
 默认配置 `~/.tab-ai/config.json`，数据 `~/.tab-ai/data`，HTTP 端口 4317。需要独立实例或不同目录时，在每条命令中使用同一个配置路径：
 

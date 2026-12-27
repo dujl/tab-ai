@@ -1039,3 +1039,51 @@ test('AGY does not infer questions from numbered text or completed tool calls', 
     await adapter.close();
   }
 });
+
+test('AGY risk selects an advertised mode and keeps complete evidence behind a short title', async () => {
+  const f = fixture();
+  const adapter = new AgyAdapter(installFakeAgy(f.dir));
+  try {
+    for (const mode of ['accept-edits', 'default']) {
+      if (mode === 'default') writeFileSync(join(f.dir, 'no-accept-edits'), '1');
+      const session = f.store.create(incoming('', 'alice', mode).route, 'agy', f.dir);
+      session.executionPolicy = { version: 1, preset: 'risk', boundary: 'inherit' };
+      let asked = false;
+      await adapter.run({
+        session,
+        text: 'long-approval',
+        signal: AbortSignal.timeout(5000),
+        hooks: {
+          approvalState(state) {
+            session.nativeApprovalState = { ...state, at: Date.now() };
+          },
+          nativeId() {},
+          text() {},
+          activity() {},
+          async ask(request) {
+            asked = true;
+            assert.match(request.title, /^Antigravity CLI 请求：echo hello x+…$/);
+            assert.ok(request.title.split('：')[1]!.length <= 80);
+            assert.equal(request.approvalEvidence?.cwd, session.workspace);
+            assert.equal(request.approvalEvidence?.command, 'echo hello\n' + 'x'.repeat(500));
+            return { allow: true };
+          },
+        },
+      });
+      assert.equal(
+        adapter.resumeCommand(session).includes('accept-edits'),
+        mode === 'accept-edits',
+      );
+      assert.ok(asked);
+      assert.equal(
+        readTrace(f.dir)
+          .filter((m) => m.method === 'session/set_config_option' && m.params.configId === 'mode')
+          .at(-1)?.params.value,
+        mode,
+      );
+    }
+  } finally {
+    await adapter.close();
+    await f.cleanup();
+  }
+});

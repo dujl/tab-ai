@@ -90,7 +90,10 @@ test('examples, comments, unknown scripts and dynamic targets are not presented 
     `python3 -c "import subprocess; label='com.example.worker'; label=lookup(); subprocess.run(['launchctl','kickstart','-k',label])"`,
   );
   assert.match(JSON.stringify(dynamic.approvalSummary), /动态目标/);
-  assert.doesNotMatch(JSON.stringify(dynamic.approvalSummary), /com\.example\.worker/);
+  assert.doesNotMatch(
+    JSON.stringify(dynamic.approvalSummary!.facts.filter((f) => f.label !== '命令预览')),
+    /com\.example\.worker/,
+  );
 });
 
 test('native file changes distinguish deletion and rename targets from generic edits', () => {
@@ -125,7 +128,7 @@ test('all card renderers preserve the semantic operation even when risk and poli
       version: '1',
       fingerprint: 'example',
     },
-    approvalContext: { label: '风险分级自动', description: '高风险转人工' },
+    approvalContext: { label: '常规操作自动批准', description: '高风险转人工' },
   };
   const p = new CardRegistry().open(incoming(''), r, () => {}).cards[0]!;
   const lark = larkCard(p) as any;

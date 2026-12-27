@@ -1,4 +1,9 @@
-import { executionSandbox, verifyAppServerExecution } from '../core/execution-policy.js';
+import { traeModelOverrides } from './app-server-models.js';
+import {
+  canonicalReviewer,
+  executionSandbox,
+  verifyAppServerExecution,
+} from '../core/execution-policy.js';
 import { appServerUsage } from './token-usage.js';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
@@ -88,6 +93,7 @@ export class AppServerMaintenance {
           await rpc.request('thread/resume', {
             threadId: session.nativeId,
             cwd: session.workspace,
+            config: traeModelOverrides(session),
             ...(executionSandbox(session) ? { sandbox: executionSandbox(session) } : {}),
             ...(nativeApprovalPolicy(session)
               ? { approvalPolicy: nativeApprovalPolicy(session) }
@@ -107,7 +113,8 @@ export class AppServerMaintenance {
       verifyAppServerExecution(session, result);
       if (
         nativeApprovalReviewer(session) === 'auto_review' &&
-        (result.approvalsReviewer !== 'auto_review' || result.approvalPolicy !== 'on-request')
+        (canonicalReviewer(result.approvalsReviewer) !== 'auto_review' ||
+          result.approvalPolicy !== 'on-request')
       )
         throw new Error(`${agentNames[this.provider]} 未确认本会话自动审查模式；未执行管理操作。`);
       if (

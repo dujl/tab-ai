@@ -120,7 +120,7 @@ test('card settings are drafts until save; main/topic and native history stay is
   }
 });
 
-test('settings reject foreign actors, stale dashboard revisions, invalid model/effort pairs and busy runs', async () => {
+test('settings reject foreign actors, stale dashboard revisions, invalid model/effort pairs and queue changes during busy runs', async () => {
   const f = setup();
   let finish!: () => void;
   try {
@@ -164,15 +164,16 @@ test('settings reject foreign actors, stale dashboard revisions, invalid model/e
       });
     await f.manager.receive(incoming('working'));
     await until(() => !!finish);
-    assert.throws(
-      () => f.manager.settings.save(session.id, { model: 'model-a', effort: 'low' }, 1),
-      /当前任务结束/,
+    assert.equal(
+      f.manager.settings.save(session.id, { model: 'model-a', effort: 'low' }, 1).queued,
+      true,
     );
+    assert.equal(f.store.get(session.id)?.settings?.model, 'no-effort');
     finish();
     await f.manager.idle();
     f.manager.detach(session.id);
     assert.throws(
-      () => f.manager.settings.save(session.id, { model: 'model-a', effort: 'low' }, 1),
+      () => f.manager.settings.save(session.id, { model: 'model-a', effort: 'low' }, 2),
       /原生终端/,
     );
   } finally {

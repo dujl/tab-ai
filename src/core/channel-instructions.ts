@@ -1,3 +1,4 @@
+import { getAdapterState } from './adapter-state.js';
 import type { Session } from './types.js';
 import { topicRoleInstructions } from './topic-control.js';
 
@@ -116,10 +117,7 @@ export function appServerInstructions(
     ]
       .filter(Boolean)
       .join('\n\n'),
-    snapshot =
-      session[
-        provider === 'traecli' ? 'traecliDeveloperInstructions' : 'codexDeveloperInstructions'
-      ];
+    snapshot = getAdapterState<string>(session, provider, 'developerInstructions');
   if (!channel) return snapshot;
   const custom = session.instructions;
   // Split only the exact user-instruction suffix; preserve the native text and stored snapshot.

@@ -429,6 +429,6 @@ export function commandEffectSummary(source: string, parse: (source: string) => 
     facts: operations[0]?.startsWith('系统服务')
       ? [...serviceFacts, { label: '操作明细', value: lines.join('\n') }]
       : [{ label: '操作明细', value: lines.join('\n') }, ...serviceFacts],
-    caution: '以上为从原生请求识别的操作，可能包含其他或动态行为；完整请求及审批范围保持不变。',
+    caution: '可能包含其他或动态行为，请核对完整请求。',
   };
 }

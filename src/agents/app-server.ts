@@ -1,4 +1,13 @@
-import { executionSandbox, verifyAppServerExecution } from '../core/execution-policy.js';
+import { exposeLegacyAdapterFields } from '../core/adapter-state.js';
+import { AGENT_DESCRIPTORS } from './registry.js';
+import { presetLabels } from '../web/public/approval-labels.js';
+import { nonLocalEnvironment, normalCommandKind } from '../core/approval-risk.js';
+import { isModelVariantError } from '../core/task-failure.js';
+import {
+  canonicalReviewer,
+  executionSandbox,
+  verifyAppServerExecution,
+} from '../core/execution-policy.js';
 import { appServerApprovalModes, appServerExecutionCapabilities } from './approval-capabilities.js';
 import { requestTurnPermissions } from './turn-permissions.js';
 import { approvalEvidence } from './approval-evidence.js';
@@ -6,7 +15,7 @@ import { AppServerUsageHistory } from './app-server-usage-history.js';
 import { appServerUsage } from './token-usage.js';
 import { TASK_MCP_SERVER } from '../brand.js';
 import { codexElicitation, elicitationEnvelope } from './codex-elicitation.js';
-import { approvalChoices, approvalAction } from '../core/approval-decisions.js';
+import { approvalChoices, approvalAction, isTurnScope } from '../core/approval-decisions.js';
 import {
   approvalPolicyContext,
   nativeApprovalPolicy,
@@ -22,9 +31,12 @@ import {
   appServerModelConfig,
   appServerModels,
   preflightAppServerModel,
+  traeModelOverrides,
 } from './app-server-models.js';
 import {
   AgentPreflightError,
+  getAdapterState,
+  setAdapterState,
   errorMessage,
   type AgentAdapter,
   agentNames,
@@ -45,7 +57,14 @@ const threadResult = z.object({
   thread: z.object({ id: z.string(), cwd: z.string().optional() }),
   approvalPolicy: z.unknown().optional(),
   approvalsReviewer: z.string().optional(),
-  sandbox: z.object({ type: z.string() }).passthrough().optional(),
+  sandbox: z
+    .object({
+      type: z.string(),
+      networkAccess: z.boolean().optional(),
+      writableRoots: z.array(z.string()).optional(),
+    })
+    .passthrough()
+    .optional(),
 });
 const itemEvent = z.object({
   item: z.object({ type: z.string(), text: z.string().optional() }).passthrough(),
@@ -94,20 +113,12 @@ const asyncQuestions = z.object({
 
 export class AppServerAdapter implements AgentAdapter {
   private usageHistory: AppServerUsageHistory;
-  private get instructionKey() {
-    return this.provider === 'traecli'
-      ? ('traecliDeveloperInstructions' as const)
-      : ('codexDeveloperInstructions' as const);
-  }
-  private get taskToolsKey() {
-    return this.provider === 'traecli'
-      ? ('traecliTaskTools' as const)
-      : ('codexTaskTools' as const);
-  }
   historicalUsage(session: Session) {
     return this.usageHistory.read(session);
   }
-  readonly supportsPlans = true;
+  get supportsPlans() {
+    return AGENT_DESCRIPTORS[this.provider].supports.plans;
+  }
   readonly supportsWorkspaceSwitch = true;
   private maintenance: AppServerMaintenance;
   private warm = new Map<
@@ -117,11 +128,7 @@ export class AppServerAdapter implements AgentAdapter {
       threadId: string;
       fingerprint: string;
       approvalContext?: Interaction['approvalContext'];
-      nativePolicy?: {
-        approvalPolicy?: unknown;
-        approvalsReviewer?: string;
-        sandbox?: { type: string; [key: string]: unknown };
-      };
+      nativePolicy?: Omit<z.infer<typeof threadResult>, 'thread'>;
       discard: (reason: string) => void;
     }
   >();
@@ -184,18 +191,27 @@ export class AppServerAdapter implements AgentAdapter {
     if (!live?.turnId || live.threadId !== session.nativeId) return false;
     // An expected turn ID prevents input from landing in an unrelated turn.
     const expectedTurnId = live.turnId;
-    const result = z.object({ turnId: z.string() }).parse(
-      await live.rpc.request('turn/steer', {
+    let response: unknown;
+    try {
+      response = await live.rpc.request('turn/steer', {
         threadId: live.threadId,
         expectedTurnId,
         input: [{ type: 'text', text, text_elements: [] }],
-      }),
-    );
+      });
+    } catch (error) {
+      // Older servers may not implement steering (JSON-RPC method not found).
+      if (error instanceof Error && 'rpcCode' in error && error.rpcCode === -32601) return false;
+      throw error;
+    }
+    const result = z.object({ turnId: z.string() }).parse(response);
     if (result.turnId !== expectedTurnId) throw new Error('原生回答未确认提交到预期轮次');
     return true;
   }
   resumeCommand(session: Session): string[] {
-    if (channelInstructions(session) && session[this.instructionKey] === undefined)
+    if (
+      channelInstructions(session) &&
+      getAdapterState(session, this.provider, 'developerInstructions') === undefined
+    )
       throw new Error(
         '此历史会话尚未加载原生指令快照；请先在 tab-ai 完成一轮任务，再交回终端，以保留原生指令和通道背景。',
       );
@@ -219,9 +235,14 @@ export class AppServerAdapter implements AgentAdapter {
             `developer_instructions=${JSON.stringify(appServerInstructions(session, this.provider))}`,
           ]
         : []),
-      ...(session.settings?.effort
-        ? ['-c', `model_reasoning_effort=${JSON.stringify(session.settings.effort)}`]
-        : []),
+      ...(this.provider === 'traecli'
+        ? Object.entries(traeModelOverrides(session) ?? {}).flatMap(([key, value]) => [
+            '-c',
+            `${key}=${JSON.stringify(value)}`,
+          ])
+        : session.settings?.effort
+          ? ['-c', `model_reasoning_effort=${JSON.stringify(session.settings.effort)}`]
+          : []),
     ];
   }
   async models(session: Session, signal: AbortSignal): Promise<AgentModel[]> {
@@ -527,42 +548,51 @@ export class AppServerAdapter implements AgentAdapter {
       }
       // Only explicit per-session choices override native model defaults.
       if (!prior) await prepareAppServerInstructions(session, rpc, this.provider);
+      const taskTools = getAdapterState<'dynamic' | 'mcp'>(session, this.provider, 'taskTools');
+      const threadConfig: Record<string, unknown> = { ...traeModelOverrides(session) };
+      if (
+        session.nativeId &&
+        taskBridge &&
+        (taskTools !== 'dynamic' || session.taskToolsSchema !== taskToolsSchema)
+      ) {
+        threadConfig[`mcp_servers.${TASK_MCP_SERVER}`] = {
+          url: taskBridge.url,
+          http_headers: { Authorization: `Bearer ${taskBridge.token}` },
+          enabled: true,
+        };
+      }
       const result = prior
         ? { thread: { id: prior.threadId, cwd: session.workspace }, ...prior.nativePolicy }
         : threadResult.parse(
-            await rpc.request(session.nativeId ? 'thread/resume' : 'thread/start', {
-              ...(session.nativeId ? { threadId: session.nativeId } : {}),
-              cwd: session.workspace,
-              ...(executionSandbox(session) ? { sandbox: executionSandbox(session) } : {}),
-              ...(!session.nativeId && dynamicTools ? { dynamicTools } : {}),
-              ...(session.nativeId &&
-              taskBridge &&
-              (session[this.taskToolsKey] !== 'dynamic' ||
-                session.taskToolsSchema !== taskToolsSchema)
-                ? {
-                    config: {
-                      [`mcp_servers.${TASK_MCP_SERVER}`]: {
-                        url: taskBridge.url,
-                        http_headers: { Authorization: `Bearer ${taskBridge.token}` },
-                        enabled: true,
-                      },
-                    },
-                  }
-                : {}),
-              ...(nativeApprovalPolicy(session)
-                ? { approvalPolicy: nativeApprovalPolicy(session) }
-                : {}),
-              ...(nativeApprovalReviewer(session)
-                ? { approvalsReviewer: nativeApprovalReviewer(session) }
-                : {}),
-              ...(session.settings ? { model: session.settings.model } : {}),
-              ...(this.provider === 'traecli' && session.settings?.provider
-                ? { modelProvider: session.settings.provider }
-                : {}),
-              ...(appServerInstructions(session, this.provider)
-                ? { developerInstructions: appServerInstructions(session, this.provider) }
-                : {}),
-            }),
+            await rpc
+              .request(session.nativeId ? 'thread/resume' : 'thread/start', {
+                ...(session.nativeId ? { threadId: session.nativeId } : {}),
+                cwd: session.workspace,
+                ...(executionSandbox(session) ? { sandbox: executionSandbox(session) } : {}),
+                ...(!session.nativeId && dynamicTools ? { dynamicTools } : {}),
+                ...(Object.keys(threadConfig).length ? { config: threadConfig } : {}),
+                ...(nativeApprovalPolicy(session)
+                  ? { approvalPolicy: nativeApprovalPolicy(session) }
+                  : {}),
+                ...(nativeApprovalReviewer(session)
+                  ? { approvalsReviewer: nativeApprovalReviewer(session) }
+                  : {}),
+                ...(session.settings ? { model: session.settings.model } : {}),
+                ...(this.provider === 'traecli' && session.settings?.provider
+                  ? { modelProvider: session.settings.provider }
+                  : {}),
+                ...(appServerInstructions(session, this.provider)
+                  ? { developerInstructions: appServerInstructions(session, this.provider) }
+                  : {}),
+              })
+              .catch((error) => {
+                if (this.provider === 'traecli' && isModelVariantError(errorMessage(error)))
+                  throw Object.assign(new AgentPreflightError(errorMessage(error)), {
+                    code: 'unsupported_model_variant',
+                    model: session.settings?.model,
+                  });
+                throw error;
+              }),
           );
       verifyAppServerExecution(session, result);
       nativePolicy = {
@@ -590,22 +620,21 @@ export class AppServerAdapter implements AgentAdapter {
           : undefined,
       });
       if (!prior && nativeApprovalReviewer(session) === 'auto_review') {
-        if (result.approvalsReviewer !== 'auto_review' || result.approvalPolicy !== 'on-request')
-          throw new Error(
+        if (
+          canonicalReviewer(result.approvalsReviewer) !== 'auto_review' ||
+          result.approvalPolicy !== 'on-request'
+        )
+          throw new AgentPreflightError(
             `${agentNames[this.provider]} 未确认本会话自动审查模式；未启动任务，请升级原生版本或选择其他审批模式。`,
           );
-        approvalContext = approvalPolicyContext(
-          this.provider,
-          selectedApprovalPolicy(session),
-          true,
-        );
-      } else if (!prior && result.approvalsReviewer === 'auto_review') {
+        approvalContext = approvalPolicyContext(this.provider, 'on-request-auto-review', true);
+      } else if (!prior && canonicalReviewer(result.approvalsReviewer) === 'auto_review') {
         if (nativeApprovalReviewer(session) === 'user')
-          throw new Error(
+          throw new AgentPreflightError(
             `${agentNames[this.provider]} 未恢复人工审批模式；未启动任务，请检查原生审批配置。`,
           );
         approvalContext = {
-          label: '原生自动审查',
+          label: presetLabels['native-auto'],
           description: `原生当前使用自动审查者；额外权限请求由 ${agentNames[this.provider]} 按风险和用户授权判断。`,
         };
       } else if (result.approvalPolicy !== undefined)
@@ -614,14 +643,21 @@ export class AppServerAdapter implements AgentAdapter {
         (session.nativeId && result.thread.id !== session.nativeId) ||
         (result.thread.cwd !== undefined && !sameWorkspace(result.thread.cwd, session.workspace))
       )
-        throw new Error(
+        throw new AgentPreflightError(
           `${agentNames[this.provider]} 原生会话或工作目录与请求不匹配；未创建替代上下文。`,
         );
-      if (taskBridge && session.nativeId && session.taskToolsSchema !== taskToolsSchema)
-        session[this.taskToolsKey] = 'mcp';
-      if (taskToolsSchema) session.taskToolsSchema = taskToolsSchema;
-      if (taskBridge && !session[this.taskToolsKey])
-        session[this.taskToolsKey] = session.nativeId ? 'mcp' : 'dynamic';
+      if (taskBridge) {
+        const changed = session.nativeId && session.taskToolsSchema !== taskToolsSchema;
+        if (changed || !taskTools)
+          setAdapterState(
+            session,
+            this.provider,
+            'taskTools',
+            session.nativeId ? 'mcp' : 'dynamic',
+          );
+        if (taskToolsSchema) session.taskToolsSchema = taskToolsSchema;
+      }
+      exposeLegacyAdapterFields(session);
       session.nativeId = result.thread.id;
       this.live.set(session.id, { rpc, threadId: result.thread.id });
       this.maintenance.attach(session.id, rpc);
@@ -775,6 +811,8 @@ export class AppServerAdapter implements AgentAdapter {
           threadId: z.string().optional(),
           turnId: z.string().optional(),
           availableDecisions: z.array(z.unknown()).nullish(),
+          proposedExecpolicyAmendment: z.array(z.string()).nullish(),
+          commandActions: z.array(z.unknown()).nullish(),
         })
         .passthrough()
         .parse(message.params);
@@ -786,12 +824,30 @@ export class AppServerAdapter implements AgentAdapter {
         deny: 'decline',
         cancel: 'cancel',
       };
+      const prefix = params.proposedExecpolicyAmendment;
+      const amend =
+        method === 'item/commandExecution/requestApproval' &&
+        !!prefix?.length &&
+        params.availableDecisions?.some(
+          (d) =>
+            d === 'acceptWithExecpolicyAmendment' ||
+            (!!d && typeof d === 'object' && Object.hasOwn(d, 'acceptWithExecpolicyAmendment')),
+        );
       const choices = approvalChoices(true, true).filter(
         (c) =>
           c.id !== 'auto' &&
-          c.id !== 'class' &&
-          (!params.availableDecisions || params.availableDecisions.includes(nativeActions[c.id])),
+          !isTurnScope(c.id) &&
+          (!params.availableDecisions ||
+            params.availableDecisions.includes(nativeActions[c.id]) ||
+            (c.id === 'session' && amend)),
       );
+      if (amend) {
+        const option = choices.find((c) => c.id === 'session')!;
+        option.label = '允许原生命令前缀';
+        option.description =
+          '向原生执行策略添加命令前缀规则，匹配此前缀的其他参数也可能获准。前缀为 ' +
+          prefix.join(' ');
+      }
       const active = [...this.live.values()].find((v) => v.rpc === rpc);
       if (params.turnId && (!active?.turnId || params.turnId !== active.turnId))
         throw Error('审批请求不属于当前原生轮次');
@@ -808,11 +864,11 @@ export class AppServerAdapter implements AgentAdapter {
       )
         throw Error('文件审批与原生提案不一致，未批准。');
       const requiresHuman =
-        (params.kind != null && params.kind !== 'command') ||
+        !normalCommandKind(params.kind) ||
         !params.turnId ||
         !params.threadId ||
         !params.itemId ||
-        params.environmentId != null;
+        nonLocalEnvironment(params.environmentId);
       if (params.kind === 'humanCommand')
         throw Error('当前接入未协商强制人工检查点，请在原生终端确认。');
       if (!choices.length) throw Error('原生请求没有支持的决定。');
@@ -826,14 +882,12 @@ export class AppServerAdapter implements AgentAdapter {
             payload,
             typeof params.itemId === 'string' ? params.itemId : undefined,
           ),
+          ...(amend ? { nativeScopedRule: true } : {}),
           ...(requiresHuman
             ? { requireHuman: '命令类型、调用归属或实际执行环境需要人工确认。' }
             : {}),
         },
-        approvalAutomation:
-          this.provider === 'traecli'
-            ? ('traecli-command-file' as const)
-            : ('codex-command-file' as const),
+        approvalAutomation: AGENT_DESCRIPTORS[this.provider].approvalAutomationTag,
         title: method.includes('commandExecution')
           ? `${agentNames[this.provider]} 请求执行命令`
           : `${agentNames[this.provider]} 请求修改文件`,
@@ -843,17 +897,15 @@ export class AppServerAdapter implements AgentAdapter {
       };
       const answer = await hooks.ask(request, signal),
         action = approvalAction(answer);
-      if (action === 'auto' || action === 'class' || !choices.some((c) => c.id === action))
+      if (action === 'auto' || isTurnScope(action) || !choices.some((c) => c.id === action))
         throw Error('原生请求不支持此审批范围');
       if (action === 'session') onSessionApproval?.();
       hooks.approvalResult?.(String(message.id), 'native_unconfirmed');
       result = {
-        decision: {
-          allow: 'accept',
-          session: 'acceptForSession',
-          deny: 'decline',
-          cancel: 'cancel',
-        }[action],
+        decision:
+          action === 'session' && amend
+            ? { acceptWithExecpolicyAmendment: { execpolicy_amendment: prefix } }
+            : nativeActions[action],
       };
     } else if (method === 'mcpServer/elicitation/request') {
       const parsed = elicitationEnvelope.safeParse(message.params),

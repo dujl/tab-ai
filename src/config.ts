@@ -105,7 +105,7 @@ const schema = z
       })
       .strict()
       .optional(),
-    maxConcurrentRuns: z.number().int().min(1).max(32).default(4),
+    maxConcurrentRuns: z.number().int().min(1).nullable().default(null),
     taskRecovery: z
       .object({
         transientRetries: z.number().int().min(0).max(3).default(3),
@@ -130,7 +130,18 @@ const schema = z
       .object({
         agents: z.array(agentKindSchema).optional(),
         categories: z
-          .array(z.enum(['workspace-read', 'workspace-edit', 'project-test']))
+          .array(
+            z.enum([
+              'workspace-read',
+              'workspace-edit',
+              'directory-read',
+              'directory-edit',
+              'project-test',
+              'process-inspection',
+              'local-inspection',
+              'bounded-commands',
+            ]),
+          )
           .optional(),
         percent: z.number().int().min(0).max(100).default(0),
       })
@@ -195,28 +206,57 @@ const schema = z
       .default([]),
   })
   .strict();
-export type Config = z.infer<typeof schema>;
+export type Config = z.infer<typeof schema> & {
+  unavailableWorkspaces?: Readonly<Record<string, string>>;
+};
+export type RuntimeConfig = Pick<
+  Config,
+  | 'workspaces'
+  | 'defaultWorkspace'
+  | 'defaultAgent'
+  | 'turnTimeoutMs'
+  | 'maxConcurrentRuns'
+  | 'unavailableWorkspaces'
+>;
+export function topicRouterAgent(config: Config) {
+  return (
+    config.topicRouterAgent ?? (config.defaultAgent === 'opencode' ? 'codex' : config.defaultAgent)
+  );
+}
 export type ChannelConfig = Config['channels'][number];
 
 // Path values are absolute, ~/ or relative to the configuration file's directory.
-function expandPath(value: string, base = process.cwd()): string {
+export function expandPath(value: string, base = process.cwd()): string {
   if (value === '~') return homedir();
   if (value.startsWith('~/')) return join(homedir(), value.slice(2));
   return resolve(base, value);
 }
 
 export function loadConfig(file: string): Config {
-  const raw = JSON.parse(readFileSync(file, 'utf8'));
+  return parseConfig(JSON.parse(readFileSync(file, 'utf8')), file);
+}
+
+export function parseConfig(raw: unknown, file: string): Config {
   const base = dirname(resolve(file));
-  if (raw.dataDir === undefined) raw.dataDir = DEFAULT_DATA_DIRECTORY;
-  const config = schema.parse(raw);
+  const config: Config = schema.parse(raw);
   config.dataDir = expandPath(config.dataDir, base);
+  const unavailable: Record<string, string> = {};
   for (const [key, value] of Object.entries(config.workspaces)) {
-    const path = realpathSync(expandPath(value, base));
-    if (!statSync(path).isDirectory()) throw new Error(`工作目录不是文件夹: ${key}`);
-    config.workspaces[key] = path;
+    const expanded = expandPath(value, base);
+    try {
+      const path = realpathSync(expanded);
+      if (!statSync(path).isDirectory()) throw new Error(`工作目录不是文件夹: ${key}`);
+      config.workspaces[key] = path;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (key === config.defaultWorkspace || (code !== 'ENOENT' && code !== 'ENOTDIR')) throw error;
+      delete config.workspaces[key];
+      unavailable[key] = expanded;
+      console.warn(`工作区 ${key} 暂不可用，已跳过：${expanded}`);
+    }
   }
-  if (!config.workspaces[config.defaultWorkspace])
+  if (Object.keys(unavailable).length) config.unavailableWorkspaces = unavailable;
+  if (!Object.hasOwn(config.workspaces, config.defaultWorkspace))
     throw new Error('defaultWorkspace 不在 workspaces 中');
   for (const channel of config.channels) {
     if (channel.defaultWorkspace)

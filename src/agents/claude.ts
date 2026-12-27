@@ -1,3 +1,12 @@
+import { AGENT_DESCRIPTORS } from './registry.js';
+import { isTaskBridgeToolName } from '../core/task-bridge.js';
+import { resolve } from 'node:path';
+import {
+  canonicalApprovalPath,
+  insideApprovalRoot,
+  protectedApprovalPath,
+  sensitiveSecretPath,
+} from '../core/approval-paths.js';
 import { executionNativePolicy, type ExecutionCapabilities } from '../core/execution-policy.js';
 import { approvalEvidence } from './approval-evidence.js';
 import { approvalControlMode, controlledNativePolicy } from '../core/approval-control.js';
@@ -8,6 +17,7 @@ import { approvalChoices, approvalAction } from '../core/approval-decisions.js';
 import {
   query,
   type Options,
+  type HookCallback,
   type SDKMessage,
   type ModelInfo,
 } from '@anthropic-ai/claude-agent-sdk';
@@ -16,6 +26,7 @@ import { ClaudePlans } from './claude-plans.js';
 import { approvalPresentation } from './approval.js';
 import { toolText } from './tool-events.js';
 import {
+  AgentPreflightError,
   type AgentAdapter,
   type AgentModel,
   type AgentRun,
@@ -26,6 +37,58 @@ import {
 import { agentEnvironment } from './environment.js';
 import { agentInstructions } from '../core/channel-instructions.js';
 import { InteractionTimeoutError } from '../core/interactions.js';
+
+const fileTools = new Set(['Read', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
+
+function fileBoundaryGuard(workspace: string, quiet: boolean): HookCallback {
+  return async (event) => {
+    if (event.hook_event_name !== 'PreToolUse' || !fileTools.has(event.tool_name)) return {};
+    const input = event.tool_input;
+    const paths =
+      input && typeof input === 'object'
+        ? Object.entries(input).filter(([key]) =>
+            ['file_path', 'path', 'notebook_path'].includes(key),
+          )
+        : [];
+    const mode = event.tool_name === 'Read' ? 'read' : 'write';
+    const protectedPath = (path: string) =>
+      quiet ? sensitiveSecretPath(path) : protectedApprovalPath(path, mode);
+    try {
+      const root = canonicalApprovalPath(workspace);
+      if (
+        paths.length &&
+        paths.every(([, path]) => {
+          if (
+            typeof path !== 'string' ||
+            !path.trim() ||
+            path.startsWith('~') ||
+            path.split('/').includes('..')
+          )
+            return false;
+          const absolute = resolve(workspace, path);
+          const resolved = canonicalApprovalPath(absolute);
+          return (
+            insideApprovalRoot(resolved, root) &&
+            !protectedPath(absolute) &&
+            !protectedPath(resolved)
+          );
+        })
+      )
+        return {};
+    } catch {
+      // Dangling links and unresolvable targets require the same boundary decision.
+    }
+    return {
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: quiet ? 'deny' : 'ask',
+        permissionDecisionReason: quiet
+          ? '沙箱边界禁止内置文件工具访问工作区外或受保护路径。'
+          : '目标路径超出工作区或属于受保护文件，需人工确认。',
+      },
+    };
+  };
+}
 
 const questionInput = z.object({
   questions: z.array(
@@ -57,7 +120,7 @@ export type ClaudeQuery = (
   input: Parameters<typeof query>[0],
 ) => AsyncIterable<SDKMessage> & { close(): void; supportedModels?(): Promise<ModelInfo[]> };
 export class ClaudeAdapter implements AgentAdapter {
-  readonly supportsPlans = true;
+  readonly supportsPlans = AGENT_DESCRIPTORS.claude.supports.plans;
   readonly requiresPlanDiscovery = true;
   private grants = new ScopedGrants();
   async release(id: string) {
@@ -81,7 +144,10 @@ export class ClaudeAdapter implements AgentAdapter {
     };
   }
   async approvalModes() {
-    return ['default', 'acceptEdits', 'dontAsk'];
+    return AGENT_DESCRIPTORS.claude
+      .approvalModes()
+      .map((m) => m.id)
+      .filter((id) => id !== 'native');
   }
   async compact(session: Session, signal: AbortSignal): Promise<CompactionResult> {
     signal.throwIfAborted();
@@ -273,9 +339,10 @@ export class ClaudeAdapter implements AgentAdapter {
         throw error;
       }
     };
-    const grantedRules = (
-      approvalControlMode(session) === 'risk-based' ? [] : this.grants.values(session)
-    ).flatMap((value) =>
+    const quietSandbox =
+      session.executionPolicy?.preset === 'quiet' && session.executionPolicy.boundary === 'sandbox';
+    const riskBased = approvalControlMode(session) === 'risk-based';
+    const grantedRules = (riskBased ? [] : this.grants.values(session)).flatMap((value) =>
       (
         value as {
           updates: Extract<
@@ -298,6 +365,24 @@ export class ClaudeAdapter implements AgentAdapter {
       inputAccepted = true;
       hooks.inputAccepted?.({ nativeId: session.nativeId, evidence });
     };
+    let validatedEffort: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | undefined;
+    if (session.settings?.effort) {
+      const parsed = z
+        .enum(['low', 'medium', 'high', 'xhigh', 'max'])
+        .safeParse(session.settings.effort);
+      if (!parsed.success) throw new AgentPreflightError('Claude 不支持所选思考深度；本轮未发送。');
+      validatedEffort = parsed.data;
+    }
+    let validatedPermissionMode:
+      'default' | 'acceptEdits' | 'dontAsk' | 'bypassPermissions' | 'auto' | undefined;
+    const rawPermissionMode = controlledNativePolicy(session) ?? session.approvalPolicy;
+    if (rawPermissionMode) {
+      const parsed = z
+        .enum(['default', 'acceptEdits', 'dontAsk', 'bypassPermissions', 'auto'])
+        .safeParse(rawPermissionMode);
+      if (!parsed.success) throw new AgentPreflightError('Claude 不支持所选审批模式；本轮未发送。');
+      validatedPermissionMode = parsed.data;
+    }
     hooks.input?.({
       text,
       nativeId: session.nativeId,
@@ -321,13 +406,7 @@ export class ClaudeAdapter implements AgentAdapter {
         ...(session.settings
           ? {
               model: session.settings.model,
-              ...(session.settings.effort
-                ? {
-                    effort: z
-                      .enum(['low', 'medium', 'high', 'xhigh', 'max'])
-                      .parse(session.settings.effort),
-                  }
-                : {}),
+              ...(validatedEffort ? { effort: validatedEffort } : {}),
             }
           : {}),
         abortController: controller,
@@ -342,13 +421,7 @@ export class ClaudeAdapter implements AgentAdapter {
               },
             }
           : {}),
-        ...((controlledNativePolicy(session) ?? session.approvalPolicy)
-          ? {
-              permissionMode: z
-                .enum(['default', 'acceptEdits', 'dontAsk', 'bypassPermissions', 'auto'])
-                .parse(controlledNativePolicy(session) ?? session.approvalPolicy),
-            }
-          : {}),
+        ...(validatedPermissionMode ? { permissionMode: validatedPermissionMode } : {}),
         ...(session.executionPolicy?.preset === 'quiet'
           ? { allowDangerouslySkipPermissions: true }
           : {}),
@@ -358,23 +431,10 @@ export class ClaudeAdapter implements AgentAdapter {
             ? { sandbox: { enabled: false } }
             : {}),
         ...(grantedRules.length ? { allowedTools: [...new Set(grantedRules)] } : {}),
-        ...(approvalControlMode(session) === 'risk-based'
+        ...(riskBased || quietSandbox
           ? {
               hooks: {
-                PreToolUse: [
-                  {
-                    hooks: [
-                      async () => ({
-                        hookSpecificOutput: {
-                          hookEventName: 'PreToolUse' as const,
-                          permissionDecision: 'ask' as const,
-                          permissionDecisionReason:
-                            'tab-ai 风险分级审批，交由宿主按本次完整请求决定。',
-                        },
-                      }),
-                    ],
-                  },
-                ],
+                PreToolUse: [{ hooks: [fileBoundaryGuard(session.workspace, quietSandbox)] }],
               },
             }
           : {}),
@@ -385,9 +445,7 @@ export class ClaudeAdapter implements AgentAdapter {
             options.mcpServer?.source === 'sdk' &&
             options.mcpServer.name === TASK_MCP_SERVER &&
             !options.decisionReason &&
-            /^mcp__tab_ai_tasks__(?:task_(list|create|report|review|cancel|answer|escalate|progress|report_read|experience)|topic_report)$/.test(
-              tool,
-            )
+            isTaskBridgeToolName(tool)
           )
             return { behavior: 'allow', updatedInput: input };
           if (tool === 'AskUserQuestion') {
@@ -439,8 +497,6 @@ export class ClaudeAdapter implements AgentAdapter {
           const proposal = { tool, updates },
             signalForTool = AbortSignal.any([signal, options.signal]);
           signalForTool.throwIfAborted();
-          // Native rules are reapplied through SDK options on later turns. Any
-          // callback that still arrives must be shown again (e.g. enforced ask).
           const presentation = approvalPresentation(
             {
               ...input,
@@ -467,13 +523,20 @@ export class ClaudeAdapter implements AgentAdapter {
                       : ['Edit', 'Write', 'MultiEdit'].includes(tool)
                         ? 'edit'
                         : 'unknown',
-                  input,
+                  {
+                    ...input,
+                    cwd: typeof input.cwd === 'string' && input.cwd ? input.cwd : session.workspace,
+                  },
                   options.toolUseID,
                   tool,
                 ),
-                requireHuman: options.blockedPath
-                  ? '原生报告受限路径，需人工确认。'
-                  : '原生权限回调无法排除强制询问，需本人确认。',
+                nativeScopedRule: updates.length > 0,
+                ...(options.blockedPath
+                  ? { requireHuman: '原生报告受限路径，需人工确认。' }
+                  : options.decisionReason &&
+                      /enforce|forced|deny|blocked|policy/i.test(options.decisionReason)
+                    ? { requireHuman: '原生权限规则要求人工确认。' }
+                    : {}),
               },
               title: `Claude Code 请求使用 ${tool}`,
               ...presentation,

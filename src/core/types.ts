@@ -1,22 +1,21 @@
+export { getAdapterState, setAdapterState, clearAdapterState } from './adapter-state.js';
+import {
+  AGENT_DESCRIPTORS,
+  allAgentDescriptors,
+  resolveAgentAlias,
+  type AgentKind,
+} from '../agents/registry.js';
+export type { AgentKind };
+import type { ChannelState } from '../channels/lifecycle.js';
 import type { GroupPermission } from './group-mode.js';
 export type Platform = 'lark' | 'dingtalk' | 'wecom' | 'wechat' | 'local';
-export const agentNames = {
-  codex: 'Codex',
-  claude: 'Claude Code',
-  opencode: 'OpenCode',
-  traecli: 'TRAE CLI',
-  agy: 'Antigravity CLI',
-  pi: 'Pi',
-} as const;
-export type AgentKind = keyof typeof agentNames;
-export const agentKinds = Object.keys(agentNames) as [AgentKind, ...AgentKind[]];
+export const agentNames = Object.fromEntries(
+  allAgentDescriptors().map(({ id, displayName }) => [id, displayName]),
+) as { readonly [K in AgentKind]: (typeof AGENT_DESCRIPTORS)[K]['displayName'] };
+export const agentKinds = Object.keys(AGENT_DESCRIPTORS) as [AgentKind, ...AgentKind[]];
 export function agentKind(name: string): AgentKind {
-  const normalized = name.toLowerCase().replace(/[\s_-]/g, '');
-  if (['traecli', 'traexcli', 'traex'].includes(normalized)) return 'traecli';
-  if (['agy', 'agycli', 'antigravity', 'antigravitycli'].includes(normalized)) return 'agy';
-  if (normalized === 'codex' || normalized === 'opencode') return normalized;
-  if (normalized === 'claude' || normalized === 'claudecode') return 'claude';
-  if (['pi', 'piagent', 'picodingagent'].includes(normalized)) return 'pi';
+  const id = resolveAgentAlias(name);
+  if (id) return id;
   throw new Error(
     `不支持指定的 Agent「${name}」。可选 ${agentKinds.join(' / ')}；未创建会话，也不会改用默认 Agent。`,
   );
@@ -73,6 +72,19 @@ export interface LocalAttachment {
   messageId: string;
   key?: string;
 }
+export interface TaskTemplate {
+  id: string;
+  name: string;
+  workspace?: string;
+  agent?: AgentKind;
+  settings?: AgentSettings;
+  executionPolicy?: import('./execution-policy.js').ExecutionPolicy;
+  instructions?: string;
+  criteria?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface Session {
   id: string;
   currentStageId?: string;
@@ -120,9 +132,14 @@ export interface Session {
     at: number;
     options: { messageId: string; key?: string; sourceId?: string; name: string }[];
   };
+  adapterState?: Record<string, Record<string, unknown>>;
+  /** @deprecated Use getAdapterState and setAdapterState. */
   codexDeveloperInstructions?: string;
+  /** @deprecated Use getAdapterState and setAdapterState. */
   codexTaskTools?: 'dynamic' | 'mcp';
+  /** @deprecated Use getAdapterState and setAdapterState. */
   traecliDeveloperInstructions?: string;
+  /** @deprecated Use getAdapterState and setAdapterState. */
   traecliTaskTools?: 'dynamic' | 'mcp';
   taskToolsEnabled?: boolean;
   taskToolsSchema?: string;
@@ -144,6 +161,8 @@ export interface Session {
   nativeApprovalState?: import('./approval-control.js').NativeApprovalState;
   settings?: AgentSettings;
   settingsRevision?: number;
+  pendingSettings?: { id: string; settings: AgentSettings; at: number };
+  settingsQueueResult?: { id: string; state: 'applied' | 'failed'; message: string; at: number };
   modelFallback?: { from: string; model: string; at: number };
   executionConfig?: AgentExecutionConfig;
   stopped?: boolean;
@@ -173,12 +192,20 @@ export interface Interaction {
   kind: 'approval' | 'question';
   // Set only by the trusted adapter for native command/file approval callbacks.
   approvalRunId?: string;
-  approvalOffer?: { id: string; epoch: number };
+  approvalOffer?: {
+    id: string;
+    epoch: number;
+    sessionOption?: { id: 'session'; label: string; description: string };
+  };
   futureTurnChoice?: { boundary: 'read-only' | 'workspace'; epoch: number };
   approvalEvidence?: import('./approval-risk.js').ApprovalEvidence;
   approvalRisk?: import('./approval-risk.js').ApprovalRisk;
+  approvalRuleCount?: number;
   approvalBoundary?: string;
-  approvalAutomation?: 'codex-command-file' | 'traecli-command-file' | 'agy-command-file';
+  approvalAutomation?: Extract<
+    (typeof AGENT_DESCRIPTORS)[AgentKind],
+    { approvalAutomationTag: string }
+  >['approvalAutomationTag'];
   title: string;
   detail: string;
   approvalOptions?: {
@@ -190,6 +217,7 @@ export interface Interaction {
   approvalSections?: { label: string; value: string }[];
   approvalSummary?: {
     operation: string;
+    preview?: { kind: 'command' | 'diff' | 'files'; text: string; truncated?: boolean };
     facts: { label: string; value: string }[];
     caution?: string;
   };
@@ -206,7 +234,7 @@ export interface InteractionDelivery {
 export type Answer =
   | {
       allow: boolean;
-      scope?: 'once' | 'session' | 'auto' | 'class';
+      scope?: 'once' | 'session' | 'auto' | 'class' | 'directory';
       offerId?: string;
       cancel?: boolean;
     }
@@ -319,6 +347,7 @@ export interface AgentAdapter {
   ): Promise<import('./execution-policy.js').ExecutionCapabilities>;
   models?(session: Session, signal: AbortSignal): Promise<AgentModel[]>;
   executionConfig?(session: Session, signal: AbortSignal): Promise<AgentExecutionConfig>;
+  // Return false only when not delivered. Throw if delivery is uncertain.
   steer?(session: Session, text: string, signal: AbortSignal): Promise<boolean>;
   compact?(session: Session, signal: AbortSignal): Promise<CompactionResult>;
   loops?(session: Session, signal: AbortSignal): Promise<NativeLoop[]>;
@@ -482,10 +511,31 @@ export type ManagementHandler = (
   mutation: boolean,
   scope?: ManagementView['scope'],
 ) => Promise<void>;
+export interface ChannelCapabilities {
+  readonly acknowledgeMessage: boolean;
+  readonly sendDocument: boolean;
+  readonly checkGroupPermission: boolean;
+  readonly managementCards: boolean;
+  readonly managementFallback: boolean;
+  readonly managementActions: boolean;
+  readonly downloadAttachments: boolean;
+  readonly recentAttachments: boolean;
+  readonly referencedAttachments: boolean;
+  readonly groupReferences: boolean;
+  readonly sessionCloseNotice: boolean;
+  readonly interactions: boolean;
+  readonly topicEntries: boolean;
+  readonly sessionCards: boolean;
+  readonly toolCards: boolean;
+}
 export interface Channel {
+  readonly capabilities?: ChannelCapabilities;
   id: string;
   platform: Platform;
-  start(onMessage: (message: Incoming) => Promise<void>): Promise<void>;
+  start(
+    onMessage: (message: Incoming) => Promise<void>,
+    onStateChange?: (state: ChannelState) => void,
+  ): Promise<void>;
   // Optional transport receipt; does not imply model submission or task completion.
   acknowledgeMessage?(message: Incoming): Promise<void>;
   send(message: Incoming, text: string, signal?: AbortSignal): Promise<void>;

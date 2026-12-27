@@ -1,7 +1,7 @@
 import type { Channel, Incoming } from '../core/types.js';
 
 export interface ChannelState {
-  state: 'starting' | 'ready' | 'error';
+  state: 'starting' | 'ready' | 'reconnecting' | 'error';
   at: number;
   detail: string;
 }
@@ -15,7 +15,16 @@ export async function startChannel(
   changed({ state: 'starting', at: Date.now(), detail: '正在连接' });
   let timer: NodeJS.Timeout | undefined,
     failed = false;
-  const started = Promise.resolve().then(() => channel.start(receive));
+  let ready = false;
+  let pending: ChannelState | undefined;
+  const started = Promise.resolve().then(() =>
+    channel.start(receive, (state) => {
+      if (failed) return;
+      // A fast first poll can finish before start() settles.
+      if (ready) changed(state);
+      else pending = state;
+    }),
+  );
   void started.then(
     () => {
       if (failed) void channel.stop().catch(() => {});
@@ -29,14 +38,21 @@ export async function startChannel(
         timer = setTimeout(() => reject(Error('timeout')), timeoutMs);
       }),
     ]);
-    changed({ state: 'ready', at: Date.now(), detail: '连接已启动；运行中重连由通道处理' });
+    ready = true;
+    changed(
+      pending ?? { state: 'ready', at: Date.now(), detail: '连接已启动；运行中重连由通道处理' },
+    );
   } catch {
     failed = true;
-    changed({
-      state: 'error',
-      at: Date.now(),
-      detail: '连接启动失败或超时；网页和其他通道仍可使用，请检查凭证、平台设置和网络',
-    });
+    changed(
+      pending?.state === 'error'
+        ? pending
+        : {
+            state: 'error',
+            at: Date.now(),
+            detail: '连接启动失败或超时；网页和其他通道仍可使用，请检查凭证、平台设置和网络',
+          },
+    );
     void channel.stop().catch(() => {});
   } finally {
     clearTimeout(timer);

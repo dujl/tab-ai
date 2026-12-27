@@ -28,15 +28,34 @@ export function insideApprovalRoot(path: string, root: string): boolean {
   const rel = relative(root, path);
   return rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel);
 }
-// The Pi extension is loaded in a separate process. Embed these same patterns
-// there so its short path cannot drift from the central approval policy.
-export const protectedApprovalPatterns = [
-  /(?:^|[/\\])(?:\.git|\.pi|\.tab-ai|\.cursor|\.vscode|\.idea|\.opencode|\.trae|\.antigravity|AGENTS\.md|CLAUDE\.md|GEMINI\.md|\.gitmodules|\.gitattributes|\.gitlab-ci\.yml|Dockerfile|Makefile|package(?:-lock)?\.json|pnpm-lock\.yaml|yarn\.lock|pyproject\.toml|pytest\.ini|conftest\.py|setup\.(?:py|cfg)|requirements[^/]*\.txt|uv\.lock|Cargo\.(?:toml|lock)|build\.rs|\.ssh|\.aws|\.kube|\.gnupg|\.codex|\.claude|\.agents|\.npmrc|\.netrc|\.env(?:\.[^/\\]+)?|credentials?(?:\.[^/\\]+)?|secrets?(?:\.[^/\\]+)?|keychains?|\.github)(?:[/\\]|$)/i,
-  /(?:^|[/\\])(?:id_(?:rsa|ed25519|ecdsa)|auth\.json|[^/\\]+\.(?:pem|key|p12|pfx|keystore))$/i,
-  /(?:^|[/\\])(?:\.bashrc|\.bash_profile|\.profile|\.zshrc|\.zshenv|\.gitconfig|\.envrc|\.docker|\.config|\.yarnrc(?:\.yml)?|\.pypirc|\.mcp\.json|mcp\.json|authorized_keys|id_dsa)(?:[/\\]|$)/i,
-  /(?:^|[/\\])(?:\.git-credentials|\.npm|\.direnv|\.husky|\.circleci|\.buildkite|\.devcontainer|\.ssh2|\.azure|\.terraform|\.vault|\.authinfo|\.local\/share\/keyrings|Jenkinsfile|\.pre-commit-config\.yaml|\.gitlab|\.npmignore|\.yarn|\.pnpmfile\.cjs|\.zprofile|\.bash_login|\.bash_logout|\.zlogin|\.zlogout|\.zsh_history|\.bash_history)(?:[/\\]|$)/i,
-  /(?:^|[/\\])(?:\.env[-_][^/\\]*|(?:[^/\\]*[-_.])?(?:tokens?|passwords?|secrets?|credentials?|private[-_]?key|api[-_]?key)(?:[-_.][^/\\]*)?|[^/\\]*\.(?:jks|kdbx|tfstate|ppk))$/i,
+// Pi embeds the read patterns in its separate extension process.
+export const sensitiveSecretPatterns = [
+  /(?:^|[/\\])\.env(?!\.(?:example|sample|template|dist)(?:[/\\]|$))(?:[._-][^/\\]*)?(?:[/\\]|$)/i,
+  /(?:^|[/\\])(?:id_(?:rsa|ed25519|ecdsa|dsa)[^/\\]*|authorized_keys|auth\.json|[^/\\]*\.(?:pem|key|p8|p12|pfx|keystore|jks|kdbx|tfstate|ppk|kubeconfig))$/i,
+  /(?:^|[/\\])(?:\.ssh2?|\.aws|\.azure|\.kube|\.gnupg|\.vault|\.terraform|\.npm|\.npmrc|\.netrc|\.pypirc|\.pgpass|\.git-credentials|\.authinfo|\.local[/\\]share[/\\]keyrings|keychains?)(?:[/\\]|$)/i,
+  /(?:^|[/\\])(?:\.bashrc|\.bash_profile|\.profile|\.zshrc|\.zshenv|\.zprofile|\.bash_login|\.bash_logout|\.zlogin|\.zlogout|\.zsh_history|\.bash_history|\.gitconfig|\.envrc|\.direnv|\.docker|\.config|\.yarnrc(?:\.yml)?|\.?mcp\.json)(?:[/\\]|$)/i,
+  /(?:^|[/\\])(?:\.git|\.pi|\.tab-ai|\.cursor|\.vscode|\.idea|\.opencode|\.trae|\.antigravity|\.codex|\.claude|\.agents)(?:[/\\]|$)/i,
+  /(?:^|[/\\])service-account[^/\\]*\.json$/i,
+  // Credential names describe ordinary source files too. Apply this exception
+  // only to the basename heuristic, never to explicit keys or secret directories.
+  /(?:^|[/\\])(?![^/\\]*\.(?:tsx?|mts|cts|jsx?|mjs|cjs|pyi?|go|rs|java|kt|scala|rb|php|c|cc|cpp|h|hpp|cs|swift|css|scss|less|html|vue|svelte|mdx?|sql|graphql|proto)$)[^/\\]*(?:token|password|secret|credential|private[-_]?key|api[-_]?key)[^/\\]*$/i,
 ] as const;
-export function protectedApprovalPath(path: string): boolean {
-  return protectedApprovalPatterns.some((pattern) => pattern.test(path));
+export const protectedConfigPatterns = [
+  /(?:^|[/\\])(?:AGENTS\.md|CLAUDE\.md|GEMINI\.md|\.gitmodules|\.gitattributes|\.gitlab-ci\.yml|\.gitlab|\.github|\.husky|\.circleci|\.buildkite|\.devcontainer|\.pre-commit-config\.yaml|\.npmignore|\.yarn|\.pnpmfile\.cjs)(?:[/\\]|$)/i,
+  /(?:^|[/\\])(?:Jenkinsfile|Dockerfile|(?:docker-)?compose[^/\\]*\.ya?ml|Makefile|package(?:-lock)?\.json|pnpm-lock\.yaml|yarn\.lock|pyproject\.toml|\.?pytest\.ini|conftest\.py|setup\.(?:py|cfg)|requirements[^/\\]*\.txt|uv\.lock|Cargo\.(?:toml|lock)|build\.rs|go\.(?:mod|sum))$/i,
+  /(?:^|[/\\])(?:(?:vite|vitest|jest|eslint|webpack|rollup|babel)\.config\.[^/\\]+|\.eslintrc[^/\\]*|tsconfig[^/\\]*\.json)$/i,
+] as const;
+export const protectedApprovalPatterns = [
+  ...sensitiveSecretPatterns,
+  ...protectedConfigPatterns,
+] as const;
+
+export function sensitiveSecretPath(path: string): boolean {
+  return sensitiveSecretPatterns.some((pattern) => pattern.test(path));
+}
+export function protectedConfigPath(path: string): boolean {
+  return protectedConfigPatterns.some((pattern) => pattern.test(path));
+}
+export function protectedApprovalPath(path: string, mode: 'read' | 'write' = 'write'): boolean {
+  return sensitiveSecretPath(path) || (mode === 'write' && protectedConfigPath(path));
 }

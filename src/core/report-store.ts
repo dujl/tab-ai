@@ -11,7 +11,10 @@ export const reportScope = (session: Pick<Session, 'route'>) =>
     session.route.sender,
   ]);
 export class ReportStore {
-  constructor(private db: DatabaseSync) {
+  constructor(
+    private db: DatabaseSync,
+    private readonly changed?: () => void,
+  ) {
     db.exec(
       `CREATE TABLE IF NOT EXISTS session_reports(id TEXT PRIMARY KEY,session_id TEXT NOT NULL,task_id TEXT,task_revision INTEGER,version INTEGER NOT NULL,source_key TEXT UNIQUE NOT NULL,trigger TEXT NOT NULL,state TEXT NOT NULL,scope TEXT NOT NULL,data TEXT NOT NULL,updated_at INTEGER NOT NULL,UNIQUE(session_id,version));CREATE INDEX IF NOT EXISTS reports_pending ON session_reports(state,updated_at);CREATE INDEX IF NOT EXISTS reports_task ON session_reports(task_id,task_revision,trigger);CREATE INDEX IF NOT EXISTS reports_scope ON session_reports(scope,state,updated_at);`,
     );
@@ -27,7 +30,17 @@ export class ReportStore {
     const old = this.db
       .prepare('SELECT data FROM session_reports WHERE source_key=?')
       .get(sourceKey);
-    if (old) return JSON.parse(String(old.data));
+    if (old) {
+      const existing = JSON.parse(String(old.data)) as SessionReport;
+      if (existing.state === 'failed') {
+        existing.state = 'pending';
+        existing.quality = 'pending';
+        delete existing.warning;
+        delete existing.body;
+        this.save(existing);
+      }
+      return existing;
+    }
     const now = Date.now(),
       version =
         Number(
@@ -84,6 +97,7 @@ export class ReportStore {
         JSON.stringify(report),
         now,
       );
+    this.changed?.();
     return report;
   }
   get(id: string): SessionReport | undefined {
@@ -94,6 +108,19 @@ export class ReportStore {
     return this.list(sessionId, 50).find(
       (r) => r.state === 'ready' && r.evidenceFingerprint === fingerprint && !!r.body,
     );
+  }
+  retry(id: string): SessionReport {
+    const report = this.get(id);
+    if (!report) throw Error('报告不存在');
+    if (report.state === 'pending' || report.state === 'running') return report;
+    if (report.state === 'failed' || (report.state === 'ready' && report.quality !== 'generated')) {
+      report.state = 'pending';
+      report.quality = 'pending';
+      delete report.warning;
+      delete report.body;
+      this.save(report);
+    }
+    return report;
   }
   use(id: string, kind: 'close' | 'agent_handoff', targetStageId?: string): void {
     const report = this.get(id);
@@ -118,10 +145,11 @@ export class ReportStore {
       .map((r) => JSON.parse(String(r.data)));
   }
   save(report: SessionReport): void {
-    report.updatedAt = Date.now();
+    report.updatedAt = Math.max(Date.now(), report.updatedAt + 1);
     this.db
       .prepare('UPDATE session_reports SET state=?,data=?,updated_at=? WHERE id=?')
       .run(report.state, JSON.stringify(report), report.updatedAt, report.id);
+    this.changed?.();
   }
   list(id: string, limit = 20, before = Number.MAX_SAFE_INTEGER): SessionReport[] {
     return this.db
@@ -178,7 +206,11 @@ export class ReportStore {
   statuses() {
     return this.db
       .prepare(
-        'SELECT session_id AS sessionId,max(updated_at) AS revision FROM session_reports GROUP BY session_id',
+        `SELECT session_id AS sessionId,max(revision) AS revision,max(received) AS received FROM (
+        SELECT session_id,max(updated_at) AS revision,0 AS received FROM session_reports GROUP BY session_id
+        UNION ALL
+        SELECT session_id,0,max(id) FROM events WHERE type='handoff_received' GROUP BY session_id
+      ) GROUP BY session_id`,
       )
       .all();
   }

@@ -3,16 +3,23 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { ApprovalRisk } from './approval-risk.js';
 
 export class ApprovalStore {
-  constructor(private db: DatabaseSync) {
+  constructor(
+    private db: DatabaseSync,
+    options: { recover?: boolean } = {},
+  ) {
     db.exec(`
       CREATE TABLE IF NOT EXISTS approval_requests(id TEXT PRIMARY KEY, session_id TEXT NOT NULL, boundary TEXT NOT NULL, fingerprint TEXT NOT NULL, state TEXT NOT NULL, data TEXT NOT NULL, at INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS approval_requests_session ON approval_requests(session_id,at);
+      CREATE INDEX IF NOT EXISTS approval_requests_session_state ON approval_requests(session_id,state);
       CREATE TABLE IF NOT EXISTS approval_evaluations(id TEXT PRIMARY KEY, request_id TEXT NOT NULL, data TEXT NOT NULL, at INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS approval_evaluations_request ON approval_evaluations(request_id);
       CREATE TABLE IF NOT EXISTS approval_decisions(request_id TEXT PRIMARY KEY, data TEXT NOT NULL, at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS approval_grants(id TEXT PRIMARY KEY, session_id TEXT NOT NULL, boundary TEXT NOT NULL, category TEXT NOT NULL, expires_at INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, data TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS approval_grants_session ON approval_grants(session_id,boundary,expires_at);
       CREATE TABLE IF NOT EXISTS approval_controls(session_id TEXT PRIMARY KEY, paused INTEGER NOT NULL DEFAULT 0, epoch INTEGER NOT NULL DEFAULT 0);
       CREATE TABLE IF NOT EXISTS approval_scopes(grant_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, scope_key TEXT NOT NULL, label TEXT NOT NULL, last_used INTEGER);
+      CREATE INDEX IF NOT EXISTS approval_scopes_run ON approval_scopes(run_id);
+      CREATE INDEX IF NOT EXISTS approval_scopes_key ON approval_scopes(scope_key,run_id);
       CREATE TABLE IF NOT EXISTS approval_notices(request_id TEXT NOT NULL, session_id TEXT NOT NULL, channel TEXT NOT NULL, kind TEXT NOT NULL, count INTEGER NOT NULL, state TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(request_id,kind));
       CREATE INDEX IF NOT EXISTS approval_notices_session ON approval_notices(session_id);
       CREATE TABLE IF NOT EXISTS approval_outbox(request_id TEXT PRIMARY KEY, state TEXT NOT NULL, data TEXT NOT NULL, at INTEGER NOT NULL);
@@ -27,6 +34,10 @@ export class ApprovalStore {
     db.exec(
       'CREATE UNIQUE INDEX IF NOT EXISTS approval_requests_scope ON approval_requests(scope_key) WHERE scope_key IS NOT NULL',
     );
+    if (options.recover !== false) this.recover();
+  }
+  recover(): void {
+    const db = this.db;
     // Decisions are historical facts; they never revive pending native RPCs.
     db.prepare(
       "UPDATE approval_requests SET state='interrupted' WHERE state IN ('evaluating','awaiting_human')",
@@ -96,6 +107,55 @@ export class ApprovalStore {
       .run(id, 'decided', JSON.stringify({ retry: false }), Date.now());
     this.state(id, 'decided');
   }
+  markNativeAcceptedByTool(
+    sessionId: string,
+    stageId: string | undefined,
+    runId: string,
+    toolId: string,
+  ): void {
+    const rows = this.db
+      .prepare(
+        `
+      SELECT id FROM approval_requests r
+      WHERE session_id=? AND state IN ('decided','native_submitted','native_unconfirmed')
+        AND json_extract(data,'$.stageId') IS ? AND json_extract(data,'$.runId')=?
+        AND json_extract(data,'$.toolId')=?
+        AND EXISTS (SELECT 1 FROM approval_decisions WHERE request_id=r.id)
+    `,
+      )
+      .all(sessionId, stageId ?? null, runId, toolId);
+    for (const row of rows) this.native(String(row.id), 'native_accepted');
+  }
+
+  markNativeAcceptedByRequest(
+    sessionId: string,
+    stageId: string | undefined,
+    runId: string,
+    nativeRequestId: string,
+    result?: { nativeId?: string; state: Parameters<ApprovalStore['native']>[1] },
+  ): void {
+    const row = this.db
+      .prepare(
+        `
+      SELECT id FROM approval_requests r
+      WHERE session_id=? AND json_extract(data,'$.stageId') IS ?
+        AND json_extract(data,'$.runId')=? AND json_extract(data,'$.nativeRequestId')=?
+        AND (? OR json_extract(data,'$.nativeId') IS ?)
+        AND EXISTS (SELECT 1 FROM approval_decisions WHERE request_id=r.id)
+      ORDER BY at DESC LIMIT 1
+    `,
+      )
+      .get(
+        sessionId,
+        stageId ?? null,
+        runId,
+        nativeRequestId,
+        Number(!result),
+        result?.nativeId ?? null,
+      );
+    if (row) this.native(String(row.id), result?.state ?? 'native_accepted');
+  }
+
   native(id: string, state: 'native_submitted' | 'native_accepted' | 'native_unconfirmed') {
     const row = this.db.prepare('SELECT state FROM approval_outbox WHERE request_id=?').get(id);
     if (!row || row.state === 'native_accepted') return;
@@ -131,12 +191,18 @@ export class ApprovalStore {
     requestId: string,
     runId: string,
     scope: NonNullable<ApprovalRisk['scope']>,
+    persistence: 'turn' | 'session' = 'turn',
   ): string {
-    if (!scope || !runId || this.control(sessionId).paused) throw Error('不能签发本轮授权');
+    if (!scope || !runId || runId === '*' || this.control(sessionId).paused)
+      throw Error('不能签发授权');
     // Two already pending cards can grant the same scope. Never leave a
     // second hidden copy active after the visible permission is revoked.
     const existing = this.match(sessionId, boundary, category, runId, scope.key);
-    if (existing) return existing;
+    if (existing) {
+      if (persistence === 'turn' || this.match(sessionId, boundary, category, '*', scope.key))
+        return existing;
+      this.db.prepare('UPDATE approval_grants SET revoked=1 WHERE id=?').run(existing);
+    }
     const id = randomUUID();
     this.db
       .prepare('INSERT INTO approval_grants VALUES (?,?,?,?,?,0,?)')
@@ -145,12 +211,12 @@ export class ApprovalStore {
         sessionId,
         boundary,
         category,
-        Date.now() + 4 * 60 * 60 * 1000,
-        JSON.stringify({ requestId, version: 3 }),
+        Date.now() + (persistence === 'session' ? 24 : 4) * 60 * 60 * 1000,
+        JSON.stringify({ requestId, version: 3, persistence }),
       );
     this.db
       .prepare('INSERT INTO approval_scopes VALUES (?,?,?,?,NULL)')
-      .run(id, runId, scope.key, scope.label);
+      .run(id, persistence === 'session' ? '*' : runId, scope.key, scope.label);
     return id;
   }
   match(
@@ -158,23 +224,26 @@ export class ApprovalStore {
     boundary: string,
     category: string,
     runId: string,
-    scopeKey: string,
+    scopeKeys: string | string[],
   ): string | undefined {
+    const keys = typeof scopeKeys === 'string' ? [scopeKeys] : scopeKeys;
+    if (!keys.length) return;
     const row = this.db
       .prepare(
         `
       SELECT id FROM approval_grants g JOIN approval_scopes s ON g.id=s.grant_id
-      WHERE session_id=? AND boundary=? AND category=? AND run_id=? AND scope_key=?
+      WHERE session_id=? AND boundary=? AND category=? AND (run_id=? OR run_id='*') AND scope_key IN (${keys.map(() => '?').join(',')})
       AND revoked=0 AND expires_at>? ORDER BY expires_at DESC LIMIT 1`,
       )
-      .get(sessionId, boundary, category, runId, scopeKey, Date.now());
+      .get(sessionId, boundary, category, runId, ...keys, Date.now());
     return row && String(row.id);
   }
   list(sessionId: string, boundary: string) {
     return this.db
       .prepare(
         `
-      SELECT id,label,category,expires_at,last_used,data FROM approval_grants g JOIN approval_scopes s ON g.id=s.grant_id
+      SELECT id,label,category,expires_at,last_used,json_extract(data,'$.requestId') AS request_id,
+        json_extract(data,'$.persistence') AS persistence FROM approval_grants g JOIN approval_scopes s ON g.id=s.grant_id
       WHERE session_id=? AND boundary=? AND revoked=0 AND expires_at>? ORDER BY expires_at DESC`,
       )
       .all(sessionId, boundary, Date.now())
@@ -184,7 +253,8 @@ export class ApprovalStore {
         category: String(row.category),
         expiresAt: Number(row.expires_at),
         lastUsed: row.last_used,
-        requestId: JSON.parse(String(row.data)).requestId,
+        requestId: String(row.request_id),
+        persistence: row.persistence === 'session' ? ('session' as const) : ('turn' as const),
       }));
   }
   used(id: string) {
@@ -200,7 +270,15 @@ export class ApprovalStore {
       )
       .run(sessionId);
   }
+  invalidateBoundary(sessionId: string, boundary: string | null) {
+    this.db
+      .prepare(
+        'UPDATE approval_grants SET revoked=1 WHERE session_id=? AND revoked=0 AND boundary IS NOT ?',
+      )
+      .run(sessionId, boundary);
+  }
   endRun(sessionId: string, runId: string) {
+    if (runId === '*') return;
     this.db
       .prepare(
         'UPDATE approval_grants SET revoked=1 WHERE session_id=? AND revoked=0 AND id IN (SELECT grant_id FROM approval_scopes WHERE run_id=?)',
@@ -218,6 +296,20 @@ export class ApprovalStore {
     this.db
       .prepare('INSERT OR IGNORE INTO approval_notices VALUES(?,?,?,?,?,?,?)')
       .run(requestId, sessionId, channel, kind, count, state, Date.now());
+  }
+  // Count prompts, including expired requests, without disclosing proposal contents.
+  promptCounts(sessionId: string, since = 0) {
+    const rows = this.db
+      .prepare(
+        `
+      SELECT json_extract(e.data,'$.rule') AS rule, count(*) AS n
+      FROM approval_requests r JOIN approval_evaluations e ON e.request_id=r.id
+      LEFT JOIN approval_decisions d ON d.request_id=r.id
+      WHERE r.session_id=? AND r.at>=? AND (d.request_id IS NULL OR json_extract(d.data,'$.source')='human')
+      GROUP BY rule ORDER BY n DESC, rule`,
+      )
+      .all(sessionId, since);
+    return rows.map((row) => ({ rule: String(row.rule), count: Number(row.n) }));
   }
   metrics(sessionId: string) {
     const row = this.db

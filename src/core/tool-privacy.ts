@@ -1,3 +1,4 @@
+import { MAX_INLINE_TOOL_CHARS, type BlobRef, type BlobStore } from './blob-store.js';
 import type { ToolActivity } from './types.js';
 
 const secretKey =
@@ -66,4 +67,42 @@ export function toolSummary({
   ...summary
 }: ToolActivity): ToolActivity {
   return summary;
+}
+
+type StoredTool = ToolActivity & { inputBlob?: BlobRef; outputBlob?: BlobRef; runId?: string };
+
+// Native completion messages can omit the input sent with the running event.
+export function storedToolActivity(
+  event: ToolActivity,
+  blobs: BlobStore,
+  prior?: StoredTool,
+): StoredTool {
+  const { input, output, ...metadata } = event;
+  const tool: StoredTool = { ...prior, ...sanitizeToolActivity(metadata, MAX_INLINE_TOOL_CHARS) };
+  delete tool.runId;
+  for (const [key, value] of [
+    ['input', input],
+    ['output', output],
+  ] as const) {
+    if (value === undefined) continue;
+    const text = redact(value);
+    const blobKey = `${key}Blob` as const;
+    if (text.length > MAX_INLINE_TOOL_CHARS) {
+      tool[blobKey] = blobs.put(text);
+      tool[key] = text.slice(0, MAX_INLINE_TOOL_CHARS) + '\n…内容已截断（完整输出已外置）';
+    } else {
+      delete tool[blobKey];
+      tool[key] = text;
+    }
+  }
+  return tool;
+}
+
+// Restore only at consumers that need the original content, e.g. JSON change evidence.
+export function restoreToolPayload(tool: StoredTool, blobs: BlobStore, maxBytes = Infinity): void {
+  for (const key of ['input', 'output'] as const) {
+    const blob = tool[`${key}Blob`];
+    if (blob?.ref && (blob.bytes ?? Infinity) <= maxBytes)
+      tool[key] = blobs.get(blob.ref, maxBytes) ?? tool[key];
+  }
 }

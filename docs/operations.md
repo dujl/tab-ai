@@ -26,9 +26,37 @@ ssh -L 4317:127.0.0.1:4317 user@server
 
 在服务器执行 `tab-ai dashboard`，然后在本机浏览器打开其 localhost 链接。令牌来自服务器数据目录；端口冲突时调整 SSH 本地转发端口并使用对应地址。不要直接开放管理端口到公网。
 
+## 健康检查和服务状态
+
+在运行服务的系统账号下使用同一份配置。自定义配置时，在子命令前加 `-c /path/to/config.json`。
+
+```sh
+tab-ai status
+tab-ai status --json
+tab-ai doctor
+tab-ai doctor --live --json
+curl -i http://127.0.0.1:4317/healthz
+```
+
+- `status` 结合实例锁和本机探针显示 PID、版本、运行秒数、活跃轮次、待审批和待答问题数（含委派中的问题）、各 Bot 连接状态及 SQLite、WAL、Blobs 字节数。每个 HTTP 请求超时 3 秒。没有存活的实例锁时显示 `stopped`，有锁但探针不可用时显示 `unreachable`。无法取得的计数在 JSON 中为 `null`。
+- `doctor` 检查 Node、配置、目录、六个 Agent 的版本、渠道凭证、实例锁和本机探针。配置了企微群上下文时还检查 `@wecom/cli`。Node 版本过低、配置无效、默认或实际路由 Agent 的 CLI 不可用、凭证缺失或不可读时退出码为 1。OpenCode 未显式指定路由时需要 Codex。其他未安装的 Agent、可选工作区缺失、服务尚未启动均只告警。即使 Claude SDK 可用，选择 Claude 作为默认或路由 Agent 仍需通过 CLI 版本检查。
+- `doctor --json` 输出 `ok` 和 `checks`，每条检查含 `name`、`status`、`detail`。加 `--live` 后还会显示运行中服务的渠道统计，并向凭证可读的渠道发起不带凭证的 HTTPS HEAD 请求。4xx 表示平台入口可达，5xx 或连接失败会告警。检查不创建任务、不发送业务消息，不能确认租户授权或实际收发。
+- 高频监控使用 [GET /healthz](api.md#健康探针和运行配置)。服务接受请求时返回 200，关闭期间仍能访问时返回 503，停止监听后连接会被拒绝。判断 Bot 是否可用还需看渠道计数。
+
+## 生成服务模板
+
+```sh
+tab-ai -c /path/to/config.json service template --systemd
+tab-ai -c /path/to/config.json service template --launchd
+```
+
+分别输出 systemd 用户 unit 或 macOS LaunchAgent plist。命令只写标准输出，不安装或启用服务。模板使用当前 Node、CLI 入口、PATH 和配置绝对路径，以 `serve --drain-timeout 15` 启动。部署前检查 PATH 和运行账号，单独配置环境变量凭证。升级 Node 或更换 CLI 安装位置后重新生成。
+
 ## 正常停止和升级
 
 需要静默维护时，可仅在本次进程启动时设置 `TAB_AI_SKIP_STARTUP_CARDS=1`，跳过启动阶段的历史会话卡片刷新。正常消息收发和用户操作不受影响。
+
+`tab-ai serve` 收到 SIGTERM 或 SIGINT 后停止接入新请求和调度新轮次，默认等待运行中的轮次最多 15 秒。可用 `tab-ai serve --drain-timeout 30` 调整等待秒数，范围为 0 到 300。设为 0 或在等待期间再次发送信号会立即中止排空。若从首次收到信号起超过配置的等待时间加 10 秒仍未关闭，进程会强制退出。
 
 1. 用 Dashboard 查看运行中 session 与待处理审批，等待任务结束或明确暂停。
 2. 对服务主进程发送 SIGTERM，或在前台按 Ctrl-C。
@@ -36,13 +64,28 @@ ssh -L 4317:127.0.0.1:4317 user@server
 4. 按原安装来源更新：源码使用目标分支并执行 `npm ci`、`npm run verify`；公共包安装目标发布版本；本地 tarball 安装指定构建包。安装方法见 [安装指南](installation.md#选择安装方式)。
 5. 启动同一配置对应的服务；确认 BOT 数、会话 ID、原生 ID 和工作目录没有变化。
 
-`dataDir/daemon.lock` 防止同一数据目录重复启动。不要在进程仍运行时盲目删除锁文件。运行中的任务在重启后不会自动重放；需要检查错误/中断状态后继续。
+`dataDir/daemon.lock` 防止同一数据目录重复启动。服务兼容旧版纯 PID 锁。清理陈旧锁时会短暂创建 `daemon.lock.cleanup` 目录。若异常退出留下该空目录，确认没有实例运行或启动后再移除它。不要在进程仍运行时盲目删除锁文件。运行中的任务在重启后不会自动重放；需要检查错误/中断状态后继续。
 
 修改源码本身不会更新已安装的公共 npm 包，也不会替换运行中的后端。源码方式需要重新 build；使用全局命令时还要确认它指向对应源码或安装包，然后重启原服务。`npm link` 只改变命令指向，不重启已有进程。开发预览使用不同端口、独立数据目录与专用 Bot，避免同一个 Bot 的消息被两个实例竞争消费。
 
 ## 任务记录回填
 
 先停止服务并预览 `tab-ai migrate-tasks`，确认计划后运行 `tab-ai migrate-tasks --apply`。写入全过程持有实例锁；自动生成权限 0600 的 SQLite 备份，事务检查备份期间数据未变化。保存 Session/nativeId、绑定、历史、既有编排成果，历史节点只登记不自动执行。再次执行无变化时不重复回填。
+
+## SQLite 运维
+
+使用与服务相同的配置。各命令输出 JSON，文件大小以字节为单位。统计和清理预览使用只读连接，不执行启动恢复。
+
+```sh
+tab-ai db stats
+tab-ai db backup
+tab-ai db prune --days 30 --dry-run
+```
+
+- `stats` 列出主库、WAL、页数、空闲页、表行数和外置文件统计。各事件类型的字节数只统计 `events.text`，不包含索引和外置文件。
+- `backup [outputPath]` 在线生成一致的 SQLite 快照，默认写入 `dataDir/backups/manual-<时间戳>.sqlite`，权限为 0600，已有文件不会被覆盖。要保留完整工具载荷，请在清理前另行备份 `dataDir/blobs/`。
+- 核对预览后运行 `tab-ai db prune --days 30`。保留期默认 30 天，至少 1 天。清理范围包括超过保留期的已完成或已取消作业、用量和活动等噪声事件、已关闭会话的工具记录、过期授权及无引用外置文件。已撤销授权和孤立授权范围也会清理。用户输入、回复、任务进展和原有输入快照保留。
+- 清理释放的页可由 SQLite 复用。需要缩小主库文件时，先停止服务，再运行 `tab-ai db vacuum`。命令持有实例锁，执行期间需要额外磁盘空间。
 
 ## 备份范围
 
@@ -106,9 +149,9 @@ ssh -L 4317:127.0.0.1:4317 user@server
 推荐设置配置的 `dashboardLanHost` 并在空闲时重启，由主服务提供入口。主服务保持默认回环监听时，也可单独启动代理入口（将示例 IP 替换为本机实际的内网 IPv4）：
 
 ```sh
-node scripts/dashboard-lan.mjs 192.168.1.10
+tab-ai lan-proxy 192.168.1.10
 ```
 
-入口与主服务使用同一个端口（默认 4317，可用第二个参数指定）。访问 `http://192.168.1.10:4317`，使用原 Dashboard 访问令牌登录。也可将 `tab-ai dashboard` 输出链接中的 `127.0.0.1` 替换成该 IP，保留其余内容。令牌拥有管理权限，不应公开转发。
+`tab-ai lan-proxy <host> [port]` 随 npm 包和 tarball 一起安装。入口与回环主服务使用同一个端口，省略端口时读取配置，未创建配置时用 4317。启用 `dashboardLanHost` 的实例已占用该入口，无需再启动代理。访问 `http://192.168.1.10:4317`，使用原 Dashboard 访问令牌登录。也可将 `tab-ai dashboard` 输出链接中的 `127.0.0.1` 替换成该 IP，保留其余内容。令牌拥有管理权限，不应公开转发。
 
-入口仅绑定指定的本机私网地址，校验 Host/Origin，并保留后端令牌校验；不会代用户填入令牌。只适用于可信局域网的 HTTP 访问，不是公网地址。跨网络使用 SSH 转发或有 HTTPS 和访问控制的网关。独立入口停止或机器重启后需要重新启动，IP 变化时也需要更新地址。
+入口仅绑定指定的本机私网地址，校验 Host/Origin，去除 Forwarded 和 X-Forwarded-* 请求头，透传 Bearer 令牌。按 Ctrl+C 或发送 SIGTERM 可停止代理。只适用于可信局域网的 HTTP 访问，不是公网地址。跨网络使用 SSH 转发或有 HTTPS 和访问控制的网关。独立入口停止或机器重启后需要重新启动，IP 变化时也需要更新地址。

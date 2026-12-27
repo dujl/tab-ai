@@ -127,3 +127,50 @@ test('approval refresh also retains the outer page position on a small screen', 
   assert.equal(transcript.scrollTop, 700);
   assert.equal(page.scrollTop, 500);
 });
+
+test('a new tool or status change leaves existing Markdown nodes mounted', async () => {
+  const { createTranscriptPatch } = await module();
+  const children: Row[] = [];
+  class Row {
+    dataset: { scrollKey?: string } = {};
+    open = false;
+    get nextElementSibling() {
+      return children[children.indexOf(this) + 1] ?? null;
+    }
+    remove() {
+      children.splice(children.indexOf(this), 1);
+    }
+  }
+  const container = {
+    children,
+    get firstElementChild() {
+      return children[0] ?? null;
+    },
+    insertBefore(row: Row, before: Row | null) {
+      assert.ok(!children.includes(row), 'unchanged nodes should not be moved');
+      children.splice(before ? children.indexOf(before) : children.length, 0, row);
+    },
+  };
+  let markdown = 0;
+  const render = (tools: string, prepend = false) => {
+    const { keep, commit } = createTranscriptPatch(container);
+    if (prepend) keep('older', 1, () => new Row());
+    for (let i = 0; i < 120; i++)
+      keep(String(i), i, () => {
+        markdown++;
+        return new Row();
+      });
+    if (tools) keep('tools:run', tools, () => new Row());
+    commit();
+  };
+  render('');
+  children[20]!.open = true;
+  const original = children.slice();
+  render('running');
+  const group = children.at(-1);
+  render('completed', true);
+  assert.notEqual(children.at(-1), group);
+  assert.equal(markdown, 120);
+  assert.ok(children[21]!.open);
+  for (const [i, row] of original.entries()) assert.equal(children[i + 1], row);
+});

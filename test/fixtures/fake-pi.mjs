@@ -65,7 +65,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       break;
     case 'prompt':
       if (config && command.message === '/' + config.command) {
-        notice({ type: 'ready', tools: config.requiredTools, uid: process.geteuid?.() });
+        notice({ type: 'ready', tools: config.allowedTools, uid: process.geteuid?.() });
         answer(command, { disposition: 'handled' });
         break;
       }
@@ -85,7 +85,10 @@ for await (const line of createInterface({ input: process.stdin })) {
           tool: 'bash',
           cwd: workspace,
           nativeId: sessionFile,
-          input: { command: 'printf ok', token: 'TEST_SENSITIVE_VALUE' },
+          input: {
+            command: command.message === 'deny tool' ? 'rm -rf output' : 'printf ok',
+            token: 'TEST_SENSITIVE_VALUE',
+          },
           expected: command.message === 'approve tool',
         };
         emit({

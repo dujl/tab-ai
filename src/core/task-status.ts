@@ -1,6 +1,7 @@
 import type { TurnWarning } from './turn-deadline.js';
 import type { TaskCatalogEntry } from './task-catalog.js';
-import type { TaskRecord, TaskJob } from './task-model.js';
+import { isUserMessageJob, type TaskRecord, type TaskJob } from './task-model.js';
+import { isQueuedMessage } from './task-queue.js';
 import type { Interaction, Session } from './types.js';
 
 export const taskLabels = {
@@ -36,6 +37,23 @@ export function statusText(p: TaskPresentation | { state?: undefined; warning: T
   return [p.label, p.detail, p.descendantActions ? '下级待处理 ' + p.descendantActions : '']
     .filter(Boolean)
     .join(' · ');
+}
+
+function recoveryDetail(session: Session, failure: TaskRecord['failure']) {
+  if (failure?.kind === 'model') {
+    const selected =
+      session.settings &&
+      !session.modelFallback &&
+      (failure.code === 'inherited_model_variant' ||
+        (failure.settingsRevision === undefined
+          ? session.settings.model !== failure.model
+          : (session.settingsRevision ?? 0) > failure.settingsRevision));
+    if (!selected) return '模型不可用，请更换模型';
+    return failure.effects === 'unknown' ? '模型已选择，请核对上轮结果' : '模型已选择，可继续任务';
+  }
+  if (failure?.kind === 'auth') return '登录或授权异常，请检查配置';
+  if (failure?.effects === 'unknown') return '上轮结果未确认，请核对后继续';
+  return session.status === 'interrupted' ? '执行中断，请核对进度后继续' : '核对上轮异常并恢复';
 }
 
 // A read-only projection. Only live jobs count as work, never a cached
@@ -98,11 +116,9 @@ export function projectTaskStatus(
         action,
         descendantActions,
         activeChildren,
-        queuedMessages: work.filter(
-          (j) => j.state === 'pending' && j.key?.startsWith(j.taskId + ':user:'),
-        ).length,
+        queuedMessages: work.filter(isQueuedMessage).length,
         queuedJobs: work.filter((j) => j.state === 'pending').length,
-        runningJobs: work.filter((j) => j.state === 'running').length,
+        runningJobs: work.filter((j) => j.state === 'running' && !j.mergedInto).length,
         history: state === 'completed' || state === 'archived' || s?.status === 'closed',
       };
     }
@@ -197,19 +213,7 @@ export function projectTaskStatus(
         t.executionMode !== 'interactive' &&
         !queued.some((j) => j.recoveryId)
       )
-        return view(
-          'attention',
-          t.failure?.kind === 'model'
-            ? '模型不可用，请更换模型'
-            : t.failure?.kind === 'auth'
-              ? '登录或授权异常，请检查配置'
-              : t.failure?.effects === 'unknown'
-                ? '上轮结果未确认，请核对后继续'
-                : s.status === 'interrupted'
-                  ? '执行中断，请核对进度后继续'
-                  : '核对上轮异常并恢复',
-          'recover',
-        );
+        return view('attention', recoveryDetail(s, t.failure), 'recover');
       if (held && s && t?.executionMode !== 'interactive' && t?.state !== 'completed')
         return view('attention', '核对暂存工作', 'held');
       if (!queued.length && (s?.status === 'error' || s?.status === 'interrupted'))
@@ -261,7 +265,7 @@ export function projectTaskStatus(
           return view('active', '等待父任务自动验收');
         return view('paused', '等待父任务验收');
       }
-      if (t?.questionTimedOut && !queued.some((j) => j.key?.startsWith(t.id + ':user:')))
+      if (t?.questionTimedOut && !queued.some(isUserMessageJob))
         return view('paused', '提问已超时，请发送回答后继续');
       if (queued.length && t) {
         const seen = new Set<string>();

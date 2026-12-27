@@ -115,7 +115,7 @@ test('execution menu discovers capabilities on first entry, preserves saved sett
     assert.ok(
       views.at(-1)!.buttons.some((b) => b.command === '/tab approval execution-menu quiet'),
     );
-    assert.match(views.at(-1)!.text, /免审批执行/);
+    assert.match(views.at(-1)!.text, /不再询问/);
     await f.manager.receive(incoming('/tab approval execution-menu quiet'));
     assert.equal(probes, 1);
     assert.ok(

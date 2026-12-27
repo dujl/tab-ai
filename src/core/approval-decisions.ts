@@ -1,5 +1,9 @@
 import type { Answer, Interaction } from './types.js';
-export type ApprovalAction = 'allow' | 'session' | 'auto' | 'class' | 'deny' | 'cancel';
+export type ApprovalAction =
+  'allow' | 'session' | 'auto' | 'class' | 'directory' | 'deny' | 'cancel';
+export function isTurnScope(value: string | undefined): value is 'class' | 'directory' {
+  return value === 'class' || value === 'directory';
+}
 export const approvalChoices = (
   session = false,
   cancel = false,
@@ -9,9 +13,9 @@ export const approvalChoices = (
     ? [
         {
           id: 'session' as const,
-          label: '本会话内允许',
+          label: '本会话允许此类',
           description:
-            '仅按当前原生请求的授权范围复用，不是允许所有工具，不共享给其他会话；关闭、重启或原生实例回收后失效。',
+            '本会话内仅按当前原生请求的授权范围复用，不是允许所有工具，不共享给其他会话；关闭、重启或原生实例回收后失效。',
         },
       ]
     : []),
@@ -29,13 +33,24 @@ export const approvalChoices = (
 export function approvalOptions(request: Pick<Interaction, 'approvalOptions'>) {
   return request.approvalOptions ?? approvalChoices();
 }
+// Older requests can include both negative actions or put a grant after deny.
+export function primaryApprovalOptions(
+  request: Pick<Interaction, 'approvalOptions' | 'elicitation'>,
+) {
+  const options = approvalOptions(request);
+  if (request.elicitation) return options;
+  const allow = options.find((o) => o.id === 'allow');
+  const scope = options.find((o) => isTurnScope(o.id)) ?? options.find((o) => o.id === 'session');
+  const negative = options.find((o) => o.id === 'deny') ?? options.find((o) => o.id === 'cancel');
+  return [allow, scope, negative].filter((o) => o !== undefined);
+}
 export function approvalAnswer(action: ApprovalAction): Answer {
   return action === 'allow'
     ? { allow: true }
     : action === 'auto'
       ? { allow: true, scope: 'auto' }
-      : action === 'class'
-        ? { allow: true, scope: 'class' }
+      : isTurnScope(action)
+        ? { allow: true, scope: action }
         : action === 'session'
           ? { allow: true, scope: 'session' }
           : action === 'cancel'
@@ -47,8 +62,8 @@ export function approvalAction(answer: Answer): ApprovalAction {
   return answer.allow
     ? answer.scope === 'auto'
       ? 'auto'
-      : answer.scope === 'class'
-        ? 'class'
+      : isTurnScope(answer.scope)
+        ? answer.scope
         : answer.scope === 'session'
           ? 'session'
           : 'allow'
@@ -60,9 +75,10 @@ export function approvalDecisionText(answer: Answer) {
   const action = approvalAction(answer);
   return {
     allow: '已允许本次操作',
-    auto: '已允许本次，并开启风险分级自动',
+    auto: '已允许本次，并开启常规操作自动批准',
     class: '已允许本次及本轮后续同范围操作',
-    session: '已允许本会话内的原生授权范围',
+    directory: '已允许本次及本轮后续同目录同类文件操作',
+    session: '已允许本会话内所选授权范围',
     deny: '已拒绝本次操作',
     cancel: '已取消当前请求，未批准',
   }[action];

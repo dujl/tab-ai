@@ -1,4 +1,4 @@
-import { relayKey } from './agent-relay.js';
+import { relayKey, confirmRelay, relayConfirmation } from './agent-relay.js';
 
 const $ = (id) => document.getElementById(id);
 const labels = { agent: 'Agent', model: '模型', effort: '思考深度' };
@@ -103,13 +103,14 @@ export function createWorkSettings({ api, refresh, el, button, name, effortNames
     if (detail) b.append(el('small', '', detail));
     menu.append(b);
   }
-  function block() {
+  function block(kind) {
     if (!node?.session) return '';
     const s = node.session;
     if (saving.has(s.id)) return '正在保存';
     if (stageId) return '请先确认或取消接力';
     if (s.status === 'closed' || node.task?.state === 'cancelled') return '会话已关闭或任务已取消';
     if (s.status === 'detached') return '请先从原生终端交回会话';
+    if (kind && kind !== 'agent' && !s.operation) return '';
     if (state.interactions.some((i) => i.sessionId === s.id)) return '请先处理审批或提问';
     if (s.operation || ['running', 'waiting'].includes(s.status)) return '本轮结束后可切换';
     return '';
@@ -117,14 +118,14 @@ export function createWorkSettings({ api, refresh, el, button, name, effortNames
   function controls() {
     if (!node?.session) return;
     const s = node.session,
-      settings = s.settings,
-      why = block();
+      settings = s.pendingSettings?.settings ?? s.settings;
     const values = {
       agent: name(s.agent),
-      model: settings?.model || '原生模型',
+      model: (s.pendingSettings ? '已排队 · ' : '') + (settings?.model || '原生模型'),
       effort: '思考 · ' + level(settings?.effort),
     };
     for (const [key, b] of Object.entries(buttons)) {
+      const why = block(key);
       const text = values[key] + ' ▾';
       if (b.textContent !== text) b.textContent = text;
       b.disabled = !!why || (key === 'agent' && (!state.agentRelay || !!s.pendingInitialTask));
@@ -137,19 +138,39 @@ export function createWorkSettings({ api, refresh, el, button, name, effortNames
     }
     const locked = saving.has(s.id) || !!stageId;
     composer.dataset.configLocked = String(locked);
-    if (locked) $('send').disabled = true;
-    if (why && anchor) close();
+    if (locked) {
+      $('send').disabled = true;
+      $('queue-send').disabled = true;
+      $('child-new').disabled = true;
+    }
+    if (anchor && block(anchor.dataset.setting)) close();
   }
   async function submit(id, path, payload, success) {
     if (node?.session?.id !== id || saving.has(id)) return;
     saving.add(id);
     close();
     controls();
-    feedback(payload.action === 'prepare' ? '正在核验目标 Agent，准备交接摘要…' : '正在保存…');
+    const confirming = payload.action === 'confirm';
+    feedback(
+      confirming
+        ? '正在接力…'
+        : payload.action === 'prepare'
+          ? '正在核验目标 Agent，准备交接摘要…'
+          : '正在保存…',
+    );
     const same = () => node?.session?.id === id;
     try {
-      await api('/sessions/' + id + '/' + path, payload);
-      if (same()) feedback(success);
+      if (confirming) {
+        const stage = await confirmRelay(api, id, payload.stageId, payload.acceptFacts);
+        if (same()) {
+          feedback(stage.transition?.continueTask && !stage.transition.error ? success : '');
+          if (!document.querySelector('dialog[open]')) $('prompt').focus();
+        }
+      } else {
+        const result = await api('/sessions/' + id + '/' + path, payload);
+        if (same())
+          feedback(path === 'settings' && result.queued ? '模型设置已排队，下一轮生效' : success);
+      }
     } catch (err) {
       if (same()) feedback(err.message, true);
     } finally {
@@ -162,7 +183,7 @@ export function createWorkSettings({ api, refresh, el, button, name, effortNames
     const b = buttons[kind],
       toggle = anchor === b;
     close();
-    if (toggle || block() || !node?.session) return;
+    if (toggle || block(kind) || !node?.session) return;
     anchor = b;
     anchor.setAttribute('aria-expanded', 'true');
     feedback();
@@ -172,14 +193,23 @@ export function createWorkSettings({ api, refresh, el, button, name, effortNames
       id = s.id;
     const title = el('p', '', labels[kind] + ' · 仅当前任务');
     menu.append(title);
+    if (kind !== 'agent' && (s.pendingSettings || ['running', 'waiting'].includes(s.status)))
+      menu.append(
+        el(
+          'p',
+          '',
+          s.pendingSettings
+            ? '模型设置已排队，下一轮生效'
+            : '当前轮保持原设置，修改将在下一轮生效。',
+        ),
+      );
     if (kind === 'agent') {
       const stage = state.agentStageStates?.[id]?.find((t) => t.id === s.currentStageId);
       const fresh =
-        node.task?.deferred &&
-        node.task.state === 'waiting' &&
+        (!node.task || (node.task.deferred && node.task.state === 'waiting')) &&
         !s.nativeId &&
-        stage?.reason === 'initial';
-      title.textContent += fresh ? ' · 首轮未开始' : ' · 选择后预览接力';
+        ['initial', 'reset'].includes(stage?.reason);
+      title.textContent += fresh ? ' · 尚未开始，直接切换' : ' · 选择后预览接力';
       for (const a of state.agentCatalog)
         option(a.name, a.id === s.agent, () => {
           try {
@@ -236,14 +266,14 @@ export function createWorkSettings({ api, refresh, el, button, name, effortNames
       }
       const { models, error } = data.capabilities;
       if (!models.length) throw Error(error || '当前 Agent 没有可选模型。');
-      const settings = data.settings,
+      const settings = data.pendingSettings?.settings ?? data.settings,
         model = models.find((m) => m.id === settings?.model);
       const apply = (next) =>
         void submit(
           id,
           'settings',
           { settings: next, revision: data.revision },
-          '已保存，当前任务下一轮生效。',
+          node.task?.failure?.kind === 'model' ? '' : '已保存，当前任务下一轮生效。',
         );
       if (kind === 'effort') {
         const levels = (target) => {
@@ -278,9 +308,11 @@ export function createWorkSettings({ api, refresh, el, button, name, effortNames
               : '';
           option(
             m.label || m.id,
-            m.id === settings?.model,
+            m.id === settings?.model && composer.dataset.recoveryAction !== 'choose',
             () => apply(next),
-            [m.provider, hint].filter(Boolean).join(' · '),
+            [m.provider, m.id === node.task?.failure?.model ? '上轮不可用，重新验证' : '', hint]
+              .filter(Boolean)
+              .join(' · '),
           );
         }
       }
@@ -318,7 +350,7 @@ export function createWorkSettings({ api, refresh, el, button, name, effortNames
       const report = t.report,
         ready = report?.state === 'ready',
         limited = ready && report.quality !== 'generated';
-      const signature = JSON.stringify([t, data.locked, block()]);
+      const signature = JSON.stringify([t, data.locked, block(), saving.has(id)]);
       if (signature === previewSignature) return;
       previewSignature = signature;
       preview.replaceChildren(
@@ -344,8 +376,7 @@ export function createWorkSettings({ api, refresh, el, button, name, effortNames
           'small',
           '',
           [
-            t.approval?.label,
-            t.executionLabel,
+            t.executionLabel || t.approval?.label,
             '新上下文，临时授权不继承，子任务配置保留',
             t.transition?.continueTask ? '确认后立即继续执行' : '确认后等待输入',
           ]
@@ -353,6 +384,8 @@ export function createWorkSettings({ api, refresh, el, button, name, effortNames
             .join(' · '),
         ),
       );
+      if (t.transition?.policyAdjustedNote)
+        preview.append(el('small', '', '策略调整：' + t.transition.policyAdjustedNote));
       if (report?.warning) preview.append(el('p', 'bad', report.warning));
       const tools = el('div', 'work-preview-actions');
       const facts = el('input');
@@ -363,30 +396,48 @@ export function createWorkSettings({ api, refresh, el, button, name, effortNames
         preview.append(label);
       }
       const confirm = button(
-        t.transition?.continueTask ? '确认接力并继续' : '确认接力',
+        '',
         () => {
-          void submit(
+          const request = submit(
             id,
             'relay',
             { action: 'confirm', stageId: stage, acceptFacts: facts.checked },
-            '接力已确认。',
+            '已切换到 ' + name(t.agent) + '，已请求继续任务。',
           );
+          update();
+          void request.finally(update);
         },
         'primary',
       );
+      const retryReport =
+        report?.state === 'failed' || limited
+          ? button(
+              '重新生成总结',
+              () =>
+                void submit(
+                  id,
+                  'relay',
+                  { action: 'retry-report', stageId: stage },
+                  '已重新排队生成交接报告。',
+                ),
+            )
+          : undefined;
       const update = () => {
-        confirm.disabled =
-          !ready || data.locked || t.stale || (limited && !facts.checked) || saving.has(id);
+        const status = relayConfirmation(t, data.locked || saving.has(id), facts.checked);
+        confirm.disabled = status.disabled;
+        confirm.textContent = status.label;
+        cancel.disabled = facts.disabled = data.locked || saving.has(id);
+        if (retryReport) retryReport.disabled = data.locked || saving.has(id);
       };
       facts.onchange = update;
-      update();
       const cancel = button(
         '取消接力',
         () => void submit(id, 'relay', { action: 'cancel', stageId: stage }, '已保留原 Agent。'),
       );
-      cancel.disabled = data.locked || saving.has(id);
+      update();
       tools.append(
         button('完整报告与设置…', () => $('agent-relay').click()),
+        ...(retryReport ? [retryReport] : []),
         cancel,
         confirm,
       );
@@ -403,6 +454,12 @@ export function createWorkSettings({ api, refresh, el, button, name, effortNames
   return function update(next, latest) {
     const s = next?.session;
     const changed = node?.session?.id !== s?.id;
+    if (
+      !changed &&
+      node?.session?.pendingSettings?.id &&
+      node.session.pendingSettings.id === s?.settingsQueueResult?.id
+    )
+      feedback(s.settingsQueueResult.message);
     node = next;
     state = latest;
     const key = JSON.stringify([

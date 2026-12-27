@@ -2,10 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { routeKey } from './types.js';
 import { z } from 'zod';
 import { type Store } from './store.js';
+import { AgentProbeCache } from './agent-probe-cache.js';
 import {
   type AgentAdapter,
   type AgentKind,
   type AgentSettings,
+  type Session,
   type SettingsView,
 } from './types.js';
 
@@ -47,6 +49,28 @@ export function resolveAgentSettings(
   return { ...settings, ...(model.provider ? { provider: model.provider } : {}) };
 }
 
+export function draftSession(agent: AgentKind, workspace: string): Session {
+  const id = randomUUID(),
+    now = Date.now();
+  const route = {
+    platform: 'local' as const,
+    account: 'dashboard',
+    conversation: id,
+    thread: '',
+    sender: 'local-owner',
+  };
+  return {
+    id,
+    route,
+    routeKey: routeKey(route),
+    agent,
+    workspace,
+    status: 'idle',
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
 export class SessionSettings {
   private drafts = new Map<string, Promise<SettingsView['models']>>();
   // A draft can query the adapter without allocating a task, a route binding or a native conversation.
@@ -58,32 +82,9 @@ export class SessionSettings {
     if (this.drafts.size + this.jobs.size >= 4) throw Error('模型列表正在加载，请稍后重试。');
     const adapter = this.agents[agent];
     if (!adapter?.models) throw Error('执行者不支持读取模型列表，可沿用原生配置。');
-    const id = randomUUID(),
-      now = Date.now();
-    const route = {
-      platform: 'local' as const,
-      account: 'dashboard',
-      conversation: id,
-      thread: '',
-      sender: 'local-owner',
-    };
     const signal = AbortSignal.any([this.abort.signal, AbortSignal.timeout(20_000)]);
     const job = Promise.resolve()
-      .then(() =>
-        adapter.models!(
-          {
-            id,
-            route,
-            routeKey: routeKey(route),
-            agent,
-            workspace,
-            status: 'idle',
-            createdAt: now,
-            updatedAt: now,
-          },
-          signal,
-        ),
-      )
+      .then(() => adapter.models!(draftSession(agent, workspace), signal))
       .then((result) => {
         signal.throwIfAborted();
         const models = modelsSchema.parse(result);
@@ -109,6 +110,7 @@ export class SessionSettings {
     private agents: Record<AgentKind, AgentAdapter>,
     private active: (id: string) => boolean,
     private refresh: (id: string) => void,
+    private probes = new AgentProbeCache(),
   ) {}
   snapshot(id: string): SettingsView {
     const cached = this.cache.get(id);
@@ -134,7 +136,9 @@ export class SessionSettings {
         const adapter = this.agents[session.agent];
         if (!adapter.models) throw new Error('unsupported');
         const signal = AbortSignal.any([this.abort.signal, AbortSignal.timeout(20_000)]);
-        const models = modelsSchema.parse(await adapter.models(session, signal));
+        const models = modelsSchema.parse(
+          await this.probes.models(session.agent, adapter, session, signal, force),
+        );
         if (
           this.store.get(id)?.agent !== session.agent ||
           this.store.get(id)?.currentStageId !== session.currentStageId
@@ -160,23 +164,30 @@ export class SessionSettings {
     this.jobs.set(id, job);
     return job;
   }
-  save(id: string, value: AgentSettings, revision: number): void {
+  save(id: string, value: AgentSettings, revision: number): { queued: boolean; session: Session } {
     if (this.abort.signal.aborted) throw new Error('服务正在关闭');
     const session = this.store.get(id);
     if (!session) throw new Error('会话不存在');
-    if (this.active(id) || ['running', 'waiting', 'detached'].includes(session.status))
-      throw new Error('请等待当前任务结束或退出原生终端，再修改设置。');
+    if (session.status === 'detached') throw new Error('请等待退出原生终端，再修改设置。');
     if ((session.settingsRevision ?? 0) !== revision)
       throw new Error('设置已被更新，请重新打开设置。');
     const settings = agentSettingsSchema.parse(value),
       catalog = this.snapshot(id);
     if (catalog.state !== 'ready') throw new Error('请先刷新模型列表再保存。');
-    session.settings = resolveAgentSettings(settings, catalog.models);
-    delete session.modelFallback;
+    const resolved = resolveAgentSettings(settings, catalog.models);
+    const queued = this.active(id) || ['running', 'waiting'].includes(session.status);
+    if (queued) session.pendingSettings = { id: randomUUID(), settings: resolved, at: Date.now() };
+    else {
+      session.settings = resolved;
+      delete session.modelFallback;
+      delete session.pendingSettings;
+    }
+    delete session.settingsQueueResult;
     session.settingsRevision = revision + 1;
     this.store.save(session);
     // Settings are not conversation events and never become user/assistant input.
     this.refresh(id);
+    return { queued, session };
   }
   async close(): Promise<void> {
     this.abort.abort();

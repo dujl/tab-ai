@@ -85,7 +85,7 @@ function defaultConfigOptions() {
       currentValue: 'default',
       options: [
         { value: 'default', name: 'Default' },
-        { value: 'accept-edits', name: 'Accept Edits' },
+        ...(modeFlag('no-accept-edits') ? [] : [{ value: 'accept-edits', name: 'Accept Edits' }]),
         { value: 'auto', name: 'Auto' },
         { value: 'plan', name: 'Plan' },
       ],
@@ -524,7 +524,8 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       return;
     }
 
-    if (text === 'need-approval') {
+    if (text === 'need-approval' || text === 'long-approval') {
+      const longCommand = 'echo hello\n' + 'x'.repeat(500);
       send({
         method: 'session/update',
         params: {
@@ -539,10 +540,13 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         sessionId: activeSessionId,
         toolCall: {
           toolCallId: 'perm-1',
-          title: 'Run npm test',
+          title: text === 'long-approval' ? longCommand : 'Run npm test',
           kind: 'execute',
           status: 'pending',
-          rawInput: { command: 'npm test', cwd: process.cwd() },
+          rawInput:
+            text === 'long-approval'
+              ? { CommandLine: longCommand }
+              : { command: 'npm test', cwd: process.cwd() },
         },
         options: [
           { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },

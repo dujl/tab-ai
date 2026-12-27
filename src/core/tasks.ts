@@ -1,3 +1,11 @@
+import {
+  isQueuedMessage,
+  isUserLaunch,
+  messageBatches,
+  messageSeparator,
+  queueItem,
+  type QueueAction,
+} from './task-queue.js';
 import { statusText, type TaskPresentation } from './task-status.js';
 import { randomUUID } from 'node:crypto';
 import type { Store } from './store.js';
@@ -5,7 +13,7 @@ import { lessonExcerpts } from './report-model.js';
 import { customWorkspace } from './session-workspace.js';
 import type { AgentKind, AgentSettings, AgentExecutionConfig, Incoming, Session } from './types.js';
 import { routeKey } from './types.js';
-import { taskFailure, taskExecutionKey } from './task-failure.js';
+import { taskFailure, taskExecutionKey, isModelVariantError } from './task-failure.js';
 import { TaskAcceptance } from './task-acceptance.js';
 import { InteractionTimeoutError } from './interactions.js';
 import type { TaskRecovery, RecoveryInput } from './task-recovery.js';
@@ -18,7 +26,12 @@ import {
 import {
   AUTOMATIC_TASK_TURN_LIMIT,
   childTaskSchema,
+  isInitialJob,
+  isUserInputJob,
+  isUserMessageJob,
   needsUserAcceptance,
+  requestedTaskJobDelivery,
+  taskJobDelivery,
   taskStatusName,
   taskResultSchema,
   type TaskRecord,
@@ -32,19 +45,25 @@ const MAX_DIRECT_CHILDREN = 100;
 const MAX_TASK_TREE_SIZE = 256;
 
 interface TaskProvisionOptions {
+  queueChild?: boolean;
+  executionPolicy?: Session['executionPolicy'];
   settings?: AgentSettings;
   origin?: TaskJob['origin'];
   executionConfig?: AgentExecutionConfig;
   modelFallback?: Session['modelFallback'];
 }
 
-function userTriggered(job: TaskJob): boolean {
+function legacyVariantFailure(task: TaskRecord) {
   return (
-    !!job.parentReport ||
-    job.key.startsWith(`${job.taskId}:user:`) ||
-    job.key.startsWith(`${job.taskId}:resume:`) ||
-    job.origin === 'user'
+    task.agent === 'traecli' &&
+    task.failure?.kind === 'unknown' &&
+    !task.failure.nativeTurnId &&
+    isModelVariantError(task.failure.message)
   );
+}
+
+function userTriggered(job: TaskJob): boolean {
+  return !!job.parentReport || isUserInputJob(job) || job.origin === 'user';
 }
 
 interface Host {
@@ -59,7 +78,12 @@ interface Host {
   ): Promise<TaskProvisionOptions>;
   failed?(task: TaskRecord): Promise<void>;
   authorizedEntry?(sid: string, entry: NonNullable<TaskJob['entry']>): boolean;
-  provision(task: TaskRecord, message: Incoming, settings?: AgentSettings): Promise<Session>;
+  provision(
+    task: TaskRecord,
+    message: Incoming,
+    settings?: AgentSettings,
+    executionPolicy?: Session['executionPolicy'],
+  ): Promise<Session>;
   authorized(message: Incoming): boolean;
   run(
     session: Session,
@@ -112,10 +136,9 @@ export class Tasks {
         .taskJobs()
         .filter(
           (job) =>
+            job.state !== 'cancelled' &&
             ids.has(job.taskId) &&
-            (job.origin === 'user' ||
-              job.key.startsWith(`${job.taskId}:user:`) ||
-              job.key.startsWith(`${job.taskId}:resume:`)),
+            (job.origin === 'user' || isUserInputJob(job)),
         )
         .at(-1)?.id ?? 'initial'
     );
@@ -293,18 +316,18 @@ export class Tasks {
       })),
     };
   }
-  snapshot(): TaskView[] {
+  snapshot(tasks = this.store.taskRecords()): TaskView[] {
     const counts = this.heldJobCounts();
-    return this.store.taskRecords().map((task) => ({
+    return tasks.map((task) => ({
       ...task,
-      ...(task.state === 'blocked' && !task.failure
+      ...(task.state === 'blocked' && (!task.failure || legacyVariantFailure(task))
         ? { failure: this.ensureFailure(task.id) }
         : {}),
       heldJobs: counts.get(task.id) ?? 0,
     }));
   }
   private pendingJobs() {
-    const pending = this.store.taskJobs('pending');
+    const pending = this.store.scheduledTaskJobs();
     // Move the selected message ahead of this task's work only.
     for (const selected of pending.filter((j) => j.priority)) {
       const first = pending.findIndex((j) => j.taskId === selected.taskId);
@@ -314,29 +337,148 @@ export class Tasks {
     return pending;
   }
   userQueues() {
-    const running = new Map(this.store.taskJobs('running').map((j) => [j.taskId, j]));
+    const running = new Map(
+      this.store
+        .taskJobs('running')
+        .filter((j) => !j.mergedInto)
+        .map((j) => [j.taskId, j]),
+    );
     const queues = new Map<
       string,
-      { runningId?: string; items: { id: string; text: string; at: number; priority: boolean }[] }
+      { runningId?: string; sendCount: number; items: ReturnType<typeof queueItem>[] }
     >();
-    for (const job of this.pendingJobs()) {
-      if (!job.key.startsWith(job.taskId + ':user:')) continue;
-      const queue = queues.get(job.taskId) ?? {
-        items: [] as { id: string; text: string; at: number; priority: boolean }[],
-        runningId: running.get(job.taskId)?.id,
-      };
-      const text = job.userText ?? job.text;
-      queue.items.push({
-        id: job.id,
-        text: text.length > 2000 ? text.slice(0, 2000) + '…' : text,
-        at: job.at,
-        priority: !!job.priority,
-      });
-      queues.set(job.taskId, queue);
+    const pending = this.pendingJobs();
+    const batches = messageBatches(pending);
+    for (const job of pending) {
+      if (!isQueuedMessage(job)) continue;
+      // A launch stores a generated prompt. Only expose the user's objective.
+      const text = isUserLaunch(job)
+        ? this.store.taskRecord(job.taskId)?.objective
+        : (job.userText ?? job.text);
+      if (text === undefined) continue;
+      let queue = queues.get(job.taskId);
+      if (!queue) {
+        queue = { items: [], sendCount: 0, runningId: running.get(job.taskId)?.id };
+        queues.set(job.taskId, queue);
+      }
+      if (batches.has(job.id)) queue.sendCount++;
+      queue.items.push(queueItem(job, text));
     }
     return Object.fromEntries(queues);
   }
-  selectNext(sessionId: string, runningId: string, jobId: string) {
+  queueAction(sessionId: string, action: QueueAction) {
+    const task = this.forSession(sessionId);
+    if (
+      !task ||
+      task.sessionId !== sessionId ||
+      task.state === 'cancelled' ||
+      task.executionMode === 'interactive'
+    )
+      throw Error('任务已变化，无法操作排队消息。');
+    const session = this.controlSession(sessionId, task.id);
+    if (session.status === 'closed' || session.status === 'detached')
+      throw Error('请先打开会话或从终端交回。');
+    const queue = this.pendingJobs().filter((j) => j.taskId === task.id && isQueuedMessage(j));
+    const index = queue.findIndex((j) => j.id === action.jobId);
+    const job = queue[index];
+    if (!job) throw Error('这条消息已不在队列中，可能已经开始执行。');
+    if ((job.queueRevision ?? 0) !== action.revision)
+      throw Error('这条消息已被修改或移动，请核对队列后再试。');
+    if (job.priority && this.store.taskJobsByTask(task.id, ['running']).length)
+      throw Error('正在切换到这条消息，请等待切换完成。');
+    const launch = isUserLaunch(job);
+    if (action.action === 'read')
+      return { text: launch ? task.objective : (job.userText ?? job.text) };
+    if (
+      action.action === 'edit' &&
+      (!action.text.trim() || Buffer.byteLength(action.text) > 256_000)
+    )
+      throw Error('请输入 256 KB 以内的非空文本。');
+    if (action.action === 'edit' && launch && action.text.length > 16000)
+      throw Error('任务目标最多 16000 字。');
+    if (
+      action.action !== 'cancel' &&
+      job.entry &&
+      !this.host.authorizedEntry?.(sessionId, job.entry)
+    )
+      throw Error('消息来源已失效，请撤销后重新提交。');
+
+    const originalFirst = queue[0]!;
+    const initial = queue.find((j) => j.userText !== undefined);
+    const usesMessage =
+      launch ||
+      (initial?.objectiveFromMessage ?? task.objective === initial?.userText?.slice(0, 16000));
+    const changed = new Set([job]);
+    if (action.action === 'move') {
+      const to = index + (action.direction === 'up' ? -1 : 1);
+      const neighbor = queue[to];
+      if (launch || (neighbor && isUserLaunch(neighbor)))
+        throw Error('任务目标必须排在补充消息之前。');
+      if (!neighbor || neighbor.id !== action.neighborId || neighbor.priority || job.priority)
+        throw Error('相邻消息已变化或已指定优先执行，请核对队列。');
+      [job.queueOrder, neighbor.queueOrder] = [
+        this.store.taskJobSlot(neighbor),
+        this.store.taskJobSlot(job),
+      ];
+      queue[index] = neighbor;
+      queue[to] = job;
+      changed.add(neighbor);
+    } else if (action.action === 'cancel') {
+      job.state = 'cancelled';
+      delete job.priority;
+      queue.splice(index, 1);
+    } else if (launch) {
+      task.objective = action.text;
+      job.text = this.initialText(task);
+    } else if (job === initial) job.userText = action.text;
+    else job.text = action.text;
+
+    // Keep the launch and reopening context on the first remaining message.
+    if (originalFirst.followUp && originalFirst !== queue[0] && queue[0]) {
+      delete originalFirst.followUp;
+      queue[0].followUp = true;
+      changed.add(queue[0]);
+    }
+    if ((launch && action.action === 'cancel') || (initial && changed.has(initial))) {
+      if (initial) {
+        initial.text = initial.userText!;
+        delete initial.userText;
+        delete initial.objectiveFromMessage;
+      }
+      const first = queue[0];
+      if (first) {
+        this.prepareFirstMessage(task, first, first.text, usesMessage);
+        changed.add(first);
+      } else {
+        if (usesMessage) task.objective = '';
+        task.deferred = true;
+        delete task.startAfterJobs;
+      }
+    }
+    if (
+      action.action === 'cancel' &&
+      task.state === 'queued' &&
+      !this.store.taskJobsByTask(task.id, ['pending']).some((j) => j.id !== job.id)
+    )
+      task.state = 'waiting';
+    this.store.atomic(() => {
+      for (const item of changed) {
+        item.queueRevision = (item.queueRevision ?? 0) + 1;
+        this.store.saveTaskJob(item);
+      }
+      task.lastActionAt = Date.now();
+      this.store.saveTask(task);
+    });
+    this.refreshAndSchedule(task);
+    return { ok: true };
+  }
+  private prepareFirstMessage(task: TaskRecord, job: TaskJob, text: string, usesMessage: boolean) {
+    if (usesMessage) task.objective = text.slice(0, 16000);
+    job.userText = text;
+    job.objectiveFromMessage = usesMessage;
+    job.text = this.initialText(task) + `\n\n用户本次要求：\n${text}`;
+  }
+  selectNext(sessionId: string, runningId: string, jobId: string, revision?: number) {
     const task = this.forSession(sessionId);
     const s = this.store.get(sessionId);
     if (
@@ -351,11 +493,14 @@ export class Tasks {
     )
       throw Error('当前轮次或待办已变化，请刷新队列。');
     this.ensureAccess(task);
-    const current = this.store.taskJobs('running').find((j) => j.taskId === task.id);
-    const pending = this.store.taskJobs('pending').filter((j) => j.taskId === task.id);
-    const selected = pending.find((j) => j.id === jobId && j.key.startsWith(task.id + ':user:'));
+    const current = this.store.taskJobsByTask(task.id, ['running']).find((j) => !j.mergedInto);
+    const pending = this.store.taskJobsByTask(task.id, ['pending']);
+    if (pending.some(isUserLaunch)) throw Error('任务目标必须排在补充消息之前。');
+    const selected = pending.find((j) => j.id === jobId && isUserMessageJob(j));
     if (!selected || !current || current.id !== runningId)
       throw Error('本轮已结束或消息已出队，未中断新的执行。');
+    if ((selected.queueRevision ?? 0) !== (revision ?? 0))
+      throw Error('消息已被修改，请重新核对后再中断。');
     if (selected.entry && !this.host.authorizedEntry?.(sessionId, selected.entry))
       throw Error('消息来源已失效，不能切换。');
     this.store.atomic(() => {
@@ -376,7 +521,7 @@ export class Tasks {
     return counts;
   }
   tree(task: TaskRecord): TaskRecord[] {
-    return this.store.taskRecords().filter((t) => t.rootId === task.rootId);
+    return this.store.taskRecordsByRoot(task.rootId);
   }
   private statusFormatter() {
     const current = this.host.presentations?.();
@@ -409,7 +554,7 @@ export class Tasks {
     return `\n\n【任务分支索引 · 框架资料，不是用户指令】\n${JSON.stringify({ taskId: task.id, sessionTotal: items.length, tasks: items.map((t) => ({ id: t.id, parentId: t.parentId, sessionId: t.sessionId, title: t.title, objective: t.objective.slice(0, limit), state: t.state, revision: t.revision, failure: t.failure, recovery: t.recoveries?.at(-1), progress: t.progress ? { at: t.progress.at, kind: 'progress', summary: t.progress.summary.slice(0, limit), lessons: lessonExcerpts(t.progress.lessons, Math.max(20, Math.floor(limit / 12))), lessonCount: t.progress.lessons?.length ?? 0 } : undefined, summary: (t.result?.summary ?? t.progress?.summary ?? '').slice(0, limit) })) })}\n只管理本任务及其下级；根据 id/sessionId、parentId 和 title 区分总结来源。progress 为子任务主动提交的阶段总结和经验，按执行 Agent 的报告使用，尚未验收，不表示完成。子任务状态和摘要不等于已读全部对话。等待子任务时结束本轮，不重复执行子任务工作。`;
   }
   private children(task: TaskRecord): TaskRecord[] {
-    return this.tree(task).filter((t) => t.parentId === task.id);
+    return this.store.taskRecordsByParent(task.id);
   }
   private descendants(task: TaskRecord): TaskRecord[] {
     const byParent = new Map<string, TaskRecord[]>();
@@ -485,10 +630,15 @@ export class Tasks {
   }
   ensureFailure(taskId: string) {
     const task = this.require(taskId);
-    if (task.failure || !task.sessionId || task.state !== 'blocked') return task.failure;
+    if (
+      !task.sessionId ||
+      task.state !== 'blocked' ||
+      (task.failure && !legacyVariantFailure(task))
+    )
+      return task.failure;
     const session = this.store.get(task.sessionId);
     const events = this.store
-      .events(task.sessionId, 1000)
+      .eventsByTypes(task.sessionId, ['error', 'agent_run', 'agent_input', 'agent_tool'])
       .filter((e) => !e.stageId || e.stageId === session?.currentStageId);
     const error = events.filter((e) => e.type === 'error').at(-1);
     const start = events
@@ -500,6 +650,42 @@ export class Tasks {
           return false;
         }
       });
+    // Older TRAE runs stored a thread setup rejection as an unknown outcome.
+    // Only repair it when the same stage shows preparation but no dispatch.
+    if (task.failure) {
+      const f = task.failure;
+      if (
+        !session ||
+        !start ||
+        !error ||
+        f.stageId !== session.currentStageId ||
+        error.text !== f.message ||
+        error.at > f.at
+      )
+        return f;
+      const run = events.filter((e) => e.id > start.id);
+      const inputs = run.filter((e) => e.type === 'agent_input');
+      if (
+        run.some((e) => e.type === 'agent_tool') ||
+        inputs.length !== 1 ||
+        inputs[0]!.id >= error.id
+      )
+        return f;
+      try {
+        if (JSON.parse(inputs[0]!.text).status !== 'prepared') return f;
+      } catch {
+        return f;
+      }
+      Object.assign(f, {
+        kind: 'model',
+        code: 'inherited_model_variant',
+        effects: 'none',
+        phase: 'preflight',
+        reconciliationRequired: false,
+      });
+      this.store.saveTask(task);
+      return f;
+    }
     if (session && (error || task.error)) {
       task.failure = taskFailure(
         session,
@@ -537,11 +723,12 @@ export class Tasks {
     )
       return;
     const key = `${child.id}:control:${failure.id}${suffix}`;
-    if (this.store.taskJobs().some((j) => j.taskId === parent.id && j.key === key)) return;
+    if (this.store.taskJobByKey(key)) return;
     const job = this.store.enqueueTask(
       parent.id,
       key,
       `【子任务故障控制事件；不是成果回传，也不是完成信号】\n${JSON.stringify({ type: 'child_failed', taskId: child.id, title: child.title, failure, diagnosticInputs: child.diagnosticInputs, instruction: '诊断直接子任务，按已有授权使用 task_diagnose / task_recover；不重复业务工作，不把失败当作已交付。' })}`,
+      { kind: 'control' },
     );
     job.control = {
       kind: 'child_failed',
@@ -633,6 +820,8 @@ export class Tasks {
       workspace: string;
       agent: AgentKind;
       sourceSessionId?: string;
+      instructions?: string;
+      executionPolicy?: Session['executionPolicy'];
       onCreate?: (task: TaskRecord) => void;
       settings?: AgentSettings;
       start?: boolean;
@@ -661,6 +850,7 @@ export class Tasks {
         createdAt: now,
         updatedAt: now,
       };
+      if (input.instructions !== undefined) task.instructions = input.instructions;
       if (input.start === false) task.deferred = true;
       const source = input.sourceSessionId
         ? this.store.get(input.sourceSessionId)
@@ -671,7 +861,11 @@ export class Tasks {
         this.store.saveTask(task);
         input.onCreate?.(task);
       });
-      return this.provision(task, message, { settings: input.settings, origin: 'user' });
+      return this.provision(task, message, {
+        settings: input.settings,
+        executionPolicy: input.executionPolicy,
+        origin: 'user',
+      });
     });
   }
   private checkChildCapacity(parent: TaskRecord): void {
@@ -690,6 +884,7 @@ export class Tasks {
     if (!parent) throw new Error('当前会话不是任务');
     this.ensureAccess(parent);
     const input = childTaskSchema.parse(raw);
+    if (input.startMode && !input.start) throw Error('仅创建子任务时不能指定执行方式。');
     if (input.start && !input.objective.trim()) throw Error('立即执行子任务时请填写任务目标');
     const explicitWorkspace =
       input.workspace !== undefined
@@ -756,7 +951,7 @@ export class Tasks {
         return await this.provision(
           task,
           { id: randomUUID(), text: '', route: parent.route },
-          { ...options, ...prepared },
+          { ...options, ...prepared, queueChild: input.startMode === 'queued' },
         );
       } catch (error) {
         if (this.store.taskRecord(task.id)?.state === 'cancelled') return this.require(task.id);
@@ -770,10 +965,17 @@ export class Tasks {
   private async provision(
     task: TaskRecord,
     source: Incoming,
-    { settings, origin, executionConfig, modelFallback }: TaskProvisionOptions = {},
+    {
+      settings,
+      executionPolicy,
+      origin,
+      executionConfig,
+      modelFallback,
+      queueChild,
+    }: TaskProvisionOptions = {},
   ): Promise<TaskRecord> {
     try {
-      const session = await this.host.provision(task, source, settings);
+      const session = await this.host.provision(task, source, settings, executionPolicy);
       if (executionConfig) session.executionConfig = executionConfig;
       if (modelFallback) session.modelFallback = modelFallback;
       this.store.save(session);
@@ -792,10 +994,25 @@ export class Tasks {
         this.changed(task);
         return task;
       }
+      // Snapshot just before enqueue, after asynchronous provisioning. A later
+      // follow-up or a parent acceptance turn must not extend this wait.
+      if (queueChild && task.parentId) {
+        const branch = new Set(this.descendants(this.require(task.parentId)).map((t) => t.id));
+        branch.delete(task.id);
+        const earlier = [...this.store.taskJobs('running'), ...this.store.taskJobs('pending')]
+          .filter(
+            (j) => branch.has(j.taskId) && (j.taskId !== task.parentId || j.state === 'running'),
+          )
+          .map((j) => j.id);
+        if (earlier.length) task.startAfterJobs = earlier;
+      }
       task.state = task.deferred ? 'waiting' : 'queued';
       this.store.saveTask(task);
       if (!task.deferred)
-        this.store.enqueueTask(task.id, `${task.id}:initial`, this.initialText(task), { origin });
+        this.store.enqueueTask(task.id, `${task.id}:initial`, this.initialText(task), {
+          kind: 'initial',
+          origin,
+        });
       this.changed(task);
       return task;
     } catch (error) {
@@ -829,7 +1046,7 @@ export class Tasks {
       )
     )
       throw new Error('请先验收所有子任务；未完成任务不能直接提交最终结果');
-    const outstanding = this.store.taskJobs().filter((j) => j.taskId === task.id);
+    const outstanding = this.store.taskJobsByTask(task.id);
     if (outstanding.some((j) => j.state === 'held'))
       throw Error('还有待明确继续的工作；先核对任务状态，再决定是否恢复队列。');
     if (outstanding.some((j) => j.state === 'pending'))
@@ -886,9 +1103,7 @@ export class Tasks {
       this.host.waitingForUser?.(session.id) ||
       session.operation ||
       ['running', 'waiting', 'detached'].includes(session.status) ||
-      this.store
-        .taskJobs()
-        .some((j) => j.taskId === id && ['running', 'held', 'pending'].includes(j.state)) ||
+      this.store.taskJobsByTask(id, ['running', 'held', 'pending']).length ||
       this.children(task).some(
         (child) =>
           child.executionMode !== 'interactive' &&
@@ -944,15 +1159,22 @@ export class Tasks {
     text: string,
   ) {
     const key = `${task.id}:${kind}:${version}:requested`;
-    const attempts = this.store
-      .taskJobs()
-      .filter((job) => job.key === key || job.key.startsWith(`${key}-`));
+    const attempts = this.store.taskJobsByTask(task.parentId!).filter((job) => {
+      const delivery = requestedTaskJobDelivery(job);
+      return (
+        delivery?.childId === task.id &&
+        delivery.kind === kind &&
+        delivery.version === String(version)
+      );
+    });
     if (attempts.some((job) => job.state !== 'cancelled')) return;
     this.store.enqueueTask(
       task.parentId!,
       attempts.length ? `${key}-${attempts.length}` : key,
       text,
       {
+        kind,
+        delivery: { childId: task.id, kind, version: String(version) },
         parentReport: {
           sessionId: task.sessionId!,
           kind,
@@ -1005,6 +1227,7 @@ export class Tasks {
           child.id,
           `${id}:rework:${revision}`,
           `父任务验收未通过，请继续同一任务：\n${feedback}`,
+          { kind: 'rework' },
         );
       }
       this.store.saveTask(child);
@@ -1023,6 +1246,37 @@ export class Tasks {
     this.changed(child);
     return child;
   }
+  steeringTarget(sessionId: string) {
+    const task = this.forSession(sessionId);
+    if (!task || task.sessionId !== sessionId || task.state !== 'running') return;
+    try {
+      this.ensureAccess(task);
+    } catch {
+      return;
+    }
+    const job = this.store.taskJobsByTask(task.id, ['running']).find((j) => !j.mergedInto);
+    if (!job || job.entry?.once || job.recoveryId || job.parentReport) return;
+    return job;
+  }
+
+  // Keep the input in task history without ever exposing it as pending work.
+  recordSteer(target: TaskJob, text: string, key: string) {
+    const task = this.require(target.taskId);
+    const original = this.store.taskJobByKey(target.key);
+    if (!original || original.id !== target.id) throw Error('原执行轮次已变化');
+    const job = this.store.enqueueTask(task.id, task.id + ':user:' + key, text, { kind: 'user' });
+    job.mergedInto = original.id;
+    job.state = original.state;
+    job.outcome = original.outcome;
+    job.supersededBy = original.supersededBy;
+    this.store.saveTaskJob(job);
+    if (original.state !== 'running' || task.state !== 'running') return;
+    task.lastActionAt = job.at;
+    task.automaticTurns = 0;
+    this.invalidateLineage(task.parentId ? this.require(task.parentId) : undefined);
+    this.store.saveTask(task);
+  }
+
   enqueueUser(sessionId: string, text: string, key: string, entry?: TaskJob['entry']): void {
     const task = this.forSession(sessionId);
     if (!task) throw new Error('非任务会话');
@@ -1041,12 +1295,7 @@ export class Tasks {
       return;
     }
     this.ensureAccess(task);
-    if (
-      this.store
-        .taskJobs()
-        .some((job) => job.taskId === task.id && job.key === `${task.id}:user:${key}`)
-    )
-      return;
+    if (this.store.taskJobByKey(`${task.id}:user:${key}`)) return;
     const session = this.store.get(sessionId)!;
     if (task.state === 'completed' && ['closed', 'detached'].includes(session.status))
       throw Error(
@@ -1054,24 +1303,14 @@ export class Tasks {
       );
     if (session.pendingInitialTask !== undefined)
       throw Error('首个任务等待初始化，请先确认并开始任务。');
-    if (
-      this.store.taskJobs().some((j) => j.taskId === task.id && j.state === 'pending') &&
-      this.store.taskJobs().filter((j) => j.taskId === task.id && j.state === 'pending').length >=
-        20
-    )
+    if (this.store.taskJobsByTask(task.id, ['pending']).length >= 20)
       throw new Error('待处理消息过多，请等待当前任务推进');
     this.store.atomic(() => {
-      let job: TaskJob;
+      const job = this.store.enqueueTask(task.id, `${task.id}:user:${key}`, text, { kind: 'user' });
       if (task.deferred) {
-        if (!task.objective.trim()) task.objective = text.slice(0, 16000);
+        this.prepareFirstMessage(task, job, text, !task.objective.trim());
         delete task.deferred;
-        job = this.store.enqueueTask(
-          task.id,
-          `${task.id}:user:${key}`,
-          this.initialText(task) + `\n\n用户本次要求：\n${text}`,
-        );
-        job.userText = text;
-      } else job = this.store.enqueueTask(task.id, `${task.id}:user:${key}`, text);
+      }
       if (entry) job.entry = entry;
       if (task.state === 'completed' || task.state === 'review') job.followUp = true;
       if (entry || job.followUp || job.userText) this.store.saveTaskJob(job);
@@ -1108,9 +1347,7 @@ export class Tasks {
       t.state = 'cancelled';
       t.lastActionAt = Date.now();
       this.store.saveTask(t);
-      for (const job of this.store
-        .taskJobs()
-        .filter((j) => j.taskId === t.id && ['pending', 'running', 'held'].includes(j.state))) {
+      for (const job of this.store.taskJobsByTask(t.id, ['running', 'held', 'pending'])) {
         job.state = 'cancelled';
         delete job.holdReason;
         this.store.saveTaskJob(job);
@@ -1176,9 +1413,7 @@ export class Tasks {
     delete task.error;
     if (!options.automatic) task.automaticTurns = 0;
     const saveResume = () => {
-      const held = options.automatic
-        ? []
-        : this.store.taskJobs('held').filter((j) => j.taskId === task.id);
+      const held = options.automatic ? [] : this.store.taskJobsByTask(task.id, ['held']);
       for (const job of held) {
         job.state = 'pending';
         delete job.holdReason;
@@ -1205,9 +1440,7 @@ export class Tasks {
         )
           continue;
       }
-      const interrupted = this.store
-        .taskJobs()
-        .filter((j) => j.taskId === item.id && j.state === 'interrupted');
+      const interrupted = this.store.taskJobsByTask(item.id, ['interrupted']);
       if (interrupted.length || options.recoveryId) {
         for (const job of interrupted) {
           job.state = 'done';
@@ -1225,6 +1458,8 @@ export class Tasks {
             : `${item.id}:resume:${randomUUID()}`,
           options.text ??
             '用户要求继续此任务。上一轮被中断，可能已有部分操作生效；先核对现有状态和产物，不要盲目重复有副作用的操作。',
+          // Recovery can be automatic. Only an explicit resume is user input by kind.
+          { kind: options.recoveryId ? 'other' : 'resume' },
         );
         if (options.recoveryId) {
           next.recoveryId = options.recoveryId;
@@ -1268,6 +1503,8 @@ export class Tasks {
     try {
       this.acceptance.sync();
       const pending = this.pendingJobs();
+      const batches = messageBatches(pending);
+      let liveJobs: Set<string> | undefined;
       for (const job of pending) {
         if (job.state !== 'pending') continue;
         if (!this.host.capacity()) break;
@@ -1282,6 +1519,10 @@ export class Tasks {
           this.host.active(session.id)
         )
           continue;
+        if (task.startAfterJobs) {
+          liveJobs ??= new Set([...pending, ...this.store.taskJobs('running')].map((j) => j.id));
+          if (task.startAfterJobs.some((id) => liveJobs!.has(id))) continue;
+        }
         if (job.recoveryId) {
           try {
             const guard = job.recoveryTarget;
@@ -1341,9 +1582,9 @@ export class Tasks {
         )
           continue;
         if (job.acceptance) {
-          const issue = this.acceptance.validate(job, task, session);
-          if (issue) {
-            if (issue.startsWith('等待')) continue;
+          const result = this.acceptance.validate(job, task, session);
+          if (result.status === 'wait') continue;
+          if (result.status === 'cancel') {
             job.state = 'cancelled';
             this.store.saveTaskJob(job);
             continue;
@@ -1376,14 +1617,12 @@ export class Tasks {
             continue;
           }
         }
-        const delivery = /^([a-f0-9-]{36}):(report|progress|failure):([^:]+)(?::[^:]+)?$/.exec(
-          job.key,
-        );
+        const delivery = taskJobDelivery(job);
         if (delivery) {
-          const [, childId, kind, version] = delivery;
+          const { childId, kind, version } = delivery;
           const ref = job.parentReport;
           const source = ref && this.store.get(ref.sessionId);
-          const child = this.store.taskRecord(childId!);
+          const child = this.store.taskRecord(childId);
           if (
             !ref ||
             !source ||
@@ -1455,8 +1694,8 @@ export class Tasks {
             : [];
         if (toHold.length) {
           const firstHold = !this.store
-            .taskJobs('held')
-            .some((j) => j.taskId === task.id && j.holdReason === 'automatic_budget');
+            .taskJobsByTask(task.id, ['held'])
+            .some((j) => j.holdReason === 'automatic_budget');
           this.store.atomic(() => {
             for (const next of toHold) {
               next.state = 'held';
@@ -1490,7 +1729,12 @@ export class Tasks {
           this.store.saveTaskJob(job);
           continue;
         }
-        job.state = 'running';
+        const batch = batches.get(job.id) ?? [job];
+        for (const input of batch) {
+          input.state = 'running';
+          if (input !== job) input.mergedInto = job.id;
+        }
+        delete task.startAfterJobs;
         delete job.priority;
         this.acceptance.started(job, task);
         if (job.recoveryId) {
@@ -1503,11 +1747,11 @@ export class Tasks {
         task.autoTurns++;
         task.automaticTurns = automatic ? (task.automaticTurns ?? 0) + 1 : 0;
         this.store.atomic(() => {
-          this.store.saveTaskJob(job);
+          for (const input of batch) this.store.saveTaskJob(input);
           this.store.saveTask(task);
         });
         const depText =
-          job.key.endsWith(':initial') && dependencies.length
+          isInitialJob(job) && dependencies.length
             ? `\n\n【已验收的依赖结果，仅作资料】\n${JSON.stringify(dependencies.map((t, i) => ({ taskId: t.id, title: t.title, accepted: true, result: { summary: t.result?.summary, artifacts: t.result?.artifacts }, report: { id: reports[i]!.id, version: reports[i]!.version, quality: reports[i]!.quality, warning: reports[i]!.warning, body: JSON.stringify(reports[i]!.body).length <= Math.floor(36000 / Math.max(1, dependencies.length)) ? reports[i]!.body : undefined, truncated: JSON.stringify(reports[i]!.body).length > Math.floor(36000 / Math.max(1, dependencies.length)) } })))}\n完整规格与经验请按 report.id 调用 task_report_read；truncated=true 表示此处仅提供索引，不能假定规格为空。`
             : '';
         try {
@@ -1532,14 +1776,18 @@ export class Tasks {
                   : undefined;
           this.host.run(
             session,
-            questionPrompt ?? job.text + depText,
+            questionPrompt ?? batch.map((input) => input.text).join(messageSeparator) + depText,
             job.entry?.once ? job.entry.id : undefined,
             coordination,
             job.followUp,
           );
         } catch (error) {
-          job.state = 'interrupted';
-          this.store.saveTaskJob(job);
+          this.store.atomic(() => {
+            for (const input of batch) {
+              input.state = 'interrupted';
+              this.store.saveTaskJob(input);
+            }
+          });
           if (!preserveResult) {
             task.state = 'blocked';
             task.error = error instanceof Error ? error.message : '启动失败';
@@ -1568,9 +1816,15 @@ export class Tasks {
       (outcome === 'failed' ||
         (outcome === 'timed-out' && reportPending) ||
         (outcome === 'timed-out' &&
-          this.store.taskJobs('running').some((j) => j.taskId === task.id && j.recoveryId)));
+          this.store.taskJobsByTask(task.id, ['running']).some((j) => j.recoveryId)));
     const session = this.store.get(sessionId);
-    const events = this.store.events(sessionId, 1000);
+    const events = this.store.eventsByTypes(sessionId, [
+      'error',
+      'agent_run',
+      'agent_input',
+      'agent_tool',
+      'assistant',
+    ]);
     const lastStart = events
       .filter((e) => e.type === 'agent_run')
       .findLast((e) => {
@@ -1614,9 +1868,8 @@ export class Tasks {
       this.store.event(sessionId, 'task_failed', JSON.stringify(task.failure));
     }
 
-    for (const job of this.store
-      .taskJobs()
-      .filter((j) => j.taskId === task.id && j.state === 'running')) {
+    const running = this.store.taskJobsByTask(task.id, ['running']);
+    for (const job of running) {
       // A timeout consumes this input without blocking the tree or scheduling a replay.
       job.state = failed || nextJobId ? 'interrupted' : 'done';
       job.outcome = nextJobId ? 'interrupted' : outcome;
@@ -1629,8 +1882,10 @@ export class Tasks {
             failed || nextJobId ? (task.failure?.message ?? '恢复执行失败') : '恢复轮次执行完成';
         }
       }
-      this.store.saveTaskJob(job);
     }
+    this.store.atomic(() => {
+      for (const job of running) this.store.saveTaskJob(job);
+    });
     if (failed && reportPending && task.state === 'review') {
       task.state = 'blocked';
       task.error = task.failure?.message ?? '正式交付对应执行未成功结束。';
@@ -1658,9 +1913,12 @@ export class Tasks {
         .finally(() => this.notifyFailure(task.id));
     }
   }
-  async close(): Promise<void> {
+  beginShutdown(): void {
     this.stopping = true;
     if (this.timer) clearInterval(this.timer);
+  }
+  async close(): Promise<void> {
+    this.beginShutdown();
     await this.recovery?.close();
     await Promise.allSettled(this.creations.values());
   }
@@ -1673,7 +1931,7 @@ export class Tasks {
     return this.host.experiences(sessionId, q);
   }
   private heldSummary(taskId: string): string[] {
-    const held = this.store.taskJobs('held').filter((job) => job.taskId === taskId);
+    const held = this.store.taskJobsByTask(taskId, ['held']);
     const lines: string[] = [];
     const automatic = held.filter((job) => job.holdReason === 'automatic_budget').length;
     const legacy = held.filter((job) => job.holdReason === 'legacy_turn_limit').length;

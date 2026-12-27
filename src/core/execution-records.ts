@@ -1,3 +1,4 @@
+import { isTurnScope } from './approval-decisions.js';
 import { currentUsage, usageInformation } from './token-usage.js';
 import type { Store, StoredEvent } from './store.js';
 import type { Interaction, ToolActivity, Session } from './types.js';
@@ -117,12 +118,12 @@ export function interactionDetailsText(record: ReturnType<typeof interactionReco
   };
   const scope =
     request.kind === 'approval' && status === 'allowed'
-      ? `\n授权范围：${answer?.scope === 'auto' ? '已开启风险分级自动（高风险和未知仍确认）' : answer?.scope === 'class' ? (request.approvalOffer ? '本轮授权 · ' + request.approvalRisk?.scope?.label : '本会话当前阶段内这一类受限操作') : answer?.scope === 'session' ? '本会话内（以原生 Agent 实际授权范围为准）' : '仅本次'}`
+      ? `\n授权范围：${record.decisionSource === 'grant' && record.risk?.scope ? '已复用框架授权 · ' + record.risk.scope.label : answer?.scope === 'auto' ? '已开启常规操作自动批准（高风险和未知仍确认）' : isTurnScope(answer?.scope) ? (request.approvalOffer ? '本轮授权 · ' + request.approvalRisk?.scope?.label : '本会话当前阶段内这一类受限操作') : answer?.scope === 'session' ? '本会话内（见所选授权范围）' : '仅本次'}`
       : '';
   const risk = record.risk;
   const audit = [
     record.decisionSource
-      ? `决定来源：${({ human: '用户', rule: '风险规则自动', grant: risk?.version === '3' ? '本轮授权' : '本会话类别授权', 'native-grant': '原生精确授权' } as Record<string, string>)[record.decisionSource] ?? record.decisionSource}`
+      ? `决定来源：${({ human: '用户', rule: '风险规则自动', grant: risk?.version === '3' ? '框架授权' : '本会话类别授权', 'native-grant': '原生精确授权' } as Record<string, string>)[record.decisionSource] ?? record.decisionSource}`
       : '',
     risk
       ? `风险：${{ low: '低', medium: '中', high: '高', unknown: '待判断' }[risk.level]} · ${risk.reason}\n依据：${risk.rule} · v${risk.version}`

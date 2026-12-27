@@ -4,6 +4,8 @@
 
 ## 表与职责
 
+`task_templates_updated` 索引按 `task_templates.updated_at` 降序排列。模板 JSON 包含创建时间 `createdAt` 和修改时间 `updatedAt`。
+
 | 表                      | 职责                                                                                                |
 | ----------------------- | --------------------------------------------------------------------------------------------------- |
 | `agent_stages`          | 每个 Session 的执行阶段、原生绑定、接力状态与持久消息队列                                           |
@@ -15,6 +17,7 @@
 | `session_cards`         | 飞书持久会话卡片身份、状态和版本                                                                    |
 | `group_messages`        | 已接收群参考，按聊天与权限限定使用                                                                  |
 | `group_context_cursors` | Session 已消费群参考的位置                                                                          |
+| `task_templates`        | 可复用任务模板，最多 100 条。主键 id、名称 name、完整 JSON data 和最近修改时间 updated_at           |
 | `task_records`          | Task ID、root/parent、创建 key、目标、依赖、状态、revision 和结果                                   |
 | `task_jobs`             | 持久待执行输入、去重 key、状态及所用报告版本                                                        |
 | `topic_updates`         | 关联话题报告的逐级回传队列                                                                          |
@@ -61,9 +64,11 @@ Task 目标完成、Session 空闲/关闭、报告就绪、审批允许是不同
 
 ## 事务与恢复
 
-Session 写入及对应任务同步、任务结果/队列变化使用同一 SQLite 事务；嵌套操作采用 savepoint。单节点变动同步相关祖先与必要子树，避免每次扫描整个图。迁移持有与服务相同的目录锁，先备份，再在写事务内核对快照，没有变化才整体提交。
+`Store.atomic()` 在最外层使用 `BEGIN IMMEDIATE`，嵌套调用自动建立保存点。回滚到保存点时只丢弃该层的写入和通知。最外层提交后，按顺序发布已提交的事件，并将状态变更合并为一次通知。Session 和对应任务在同一事务中更新，单节点变动只同步相关祖先与必要子树。
 
-`Store` 构造会执行恢复：活动 Session 和工作队列改为中断/待核对，不自动重做已可能生效的操作；报告生成队列可在原版本上恢复。线上只读检查用 API 或 `DatabaseSync` 的 readOnly 模式，不额外实例化 Store。
+`new Store(directory)` 默认执行恢复。工具和测试可用 `new Store(directory, { recover: false })` 推迟恢复，按需调用 `store.recover()`。恢复在同一事务内处理会话、执行阶段、用量、审批、任务队列、收件箱、话题回传和报告。重复调用不会重放中断的操作。推迟恢复时仍会初始化表、索引和阶段元数据，线上只读检查请使用 API 或 `DatabaseSync` 的 readOnly 模式。
+
+新任务的 `task_jobs.data` 用 `kind` 记录工作类型，回传给父任务的 `delivery` 记录子任务 ID、回传类型和版本。旧记录缺少这些字段时，调度器从已有元数据和去重键推断，无需迁移。
 
 活的审批 Promise 和授权实例在内存中；事件保存审计，重启不将旧批准恢复为有效请求。凭证、Dashboard token、附件、向导草稿和平台轮询/引用恢复文件位于数据目录文件中，备份需一并保护。详见 [运行维护](operations.md)。
 

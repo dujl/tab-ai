@@ -11,6 +11,7 @@ export interface TaskFailure {
   phase: 'preflight' | 'execution';
   effects: 'none' | 'unknown';
   reconciliationRequired?: boolean;
+  settingsRevision?: number;
   executionKey: string;
   fingerprint: string;
   stageId?: string;
@@ -33,6 +34,12 @@ export interface TaskRecoveryAttempt {
   at: number;
   source?: 'explicit' | 'automatic';
 }
+export function isModelVariantError(message: string) {
+  return /^(?:error resuming thread: )?model `[^`\r\n]+` does not provide backend variant `[^`\r\n]+`$/.test(
+    message,
+  );
+}
+
 export function taskExecutionKey(session: Session): string {
   return createHash('sha256')
     .update(
@@ -65,6 +72,7 @@ export function taskFailure(
   const message = (detail.message ?? raw).slice(0, 4000);
   const kind =
     code === 'model_not_found' ||
+    code === 'unsupported_model_variant' ||
     detail.subreason === 'model_not_in_accessible_catalog' ||
     /model.*(?:not supported|not found|not available)|模型.*(?:不可用|不在)|显式指定的模型/i.test(
       message,
@@ -101,6 +109,7 @@ export function taskFailure(
       !hasTools && (error instanceof AgentPreflightError || kind === 'model' || kind === 'auth')
         ? 'none'
         : 'unknown',
+    ...(kind === 'model' ? { settingsRevision: session.settingsRevision ?? 0 } : {}),
     executionKey,
     fingerprint,
     stageId: session.currentStageId,

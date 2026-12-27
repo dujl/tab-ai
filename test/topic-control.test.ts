@@ -134,6 +134,7 @@ test('auto is inherited in both main and child routes; context and mention chang
   try {
     await mainSession(f);
     await f.manager.receive(message('主任务')!);
+    await f.manager.idle();
     await f.manager.receive(message('话题任务', 'om_child')!);
     await f.manager.idle();
     assert.equal(f.agent.inputs.length, 2);

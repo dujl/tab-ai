@@ -34,6 +34,7 @@ export class ToolProgress {
   }
   private view: ToolRunView;
   private entries = new Map<string, ToolActivity>();
+  private eventIds = new Map<string, number>();
   private seen = new Set<string>();
   private timer?: ReturnType<typeof setTimeout>;
   private flight?: Promise<void>;
@@ -64,18 +65,16 @@ export class ToolProgress {
     if (this.finished || !event.id || !event.name) return;
     const prior = this.entries.get(event.id);
     if (prior && !isPendingTool(prior) && isPendingTool(event)) return;
-    const next = sanitizeToolActivity({
-      ...prior,
-      ...event,
-      name: clip(event.name, 100),
-      ...(event.input !== undefined ? { input: clip(event.input) } : {}),
-      ...(event.output !== undefined ? { output: clip(event.output) } : {}),
-    });
+    const next = sanitizeToolActivity({ ...prior, ...event });
     if (prior && JSON.stringify(prior) === JSON.stringify(next)) return;
     this.seen.add(event.id);
     this.entries.set(event.id, next);
     if (this.entries.size > 200) this.entries.delete(this.entries.keys().next().value!);
-    this.store.event(this.session.id, 'tool', JSON.stringify({ runId: this.view.id, ...next }));
+    const payload = JSON.stringify({ runId: this.view.id, ...next });
+    const id = this.eventIds.get(event.id);
+    if (id === undefined)
+      this.eventIds.set(event.id, this.store.event(this.session.id, 'tool', payload).id);
+    else this.store.updateEvent(id, payload);
     this.dirty = true;
     if (!this.timer)
       this.timer = setTimeout(

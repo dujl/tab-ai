@@ -1,3 +1,4 @@
+import type { ChannelState } from '../channels/lifecycle.js';
 import { larkPermissionUrl } from '../core/group-mode.js';
 import { wechatBase, wechatQrUrl } from '../channels/wechat-api.js';
 import { wecomQrUrl } from './wecom-registration.js';
@@ -79,6 +80,7 @@ interface Dependencies {
   providers: SetupProviders;
   channel(config: ChannelConfig, resolver: SecretResolver): Channel;
   receive?(message: Incoming): Promise<void>;
+  onStateChange?(id: string, state: ChannelState): void;
   adopt?(config: ChannelConfig, channel: Channel): void;
   timeoutMs?: number;
 }
@@ -354,10 +356,15 @@ export class SetupService {
     const values = { ...attempt.values };
     const channel = this.deps.channel(channelConfig, (key) => values[key]!);
     attempt.channel = channel;
-    await channel.start(async (message) => {
-      if (attempt.adopted) return this.deps.receive?.(message);
-      await this.pair(attempt, message);
-    });
+    await channel.start(
+      async (message) => {
+        if (attempt.adopted) return this.deps.receive?.(message);
+        await this.pair(attempt, message);
+      },
+      (state) => {
+        if (attempt.adopted) this.deps.onStateChange?.(channel.id, state);
+      },
+    );
     if (signal.aborted) {
       await channel.stop();
       return;

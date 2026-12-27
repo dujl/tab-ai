@@ -1,6 +1,8 @@
+import { appServerAgents } from '../agents/registry.js';
 import { randomUUID } from 'node:crypto';
 import { type Store } from './store.js';
 import {
+  clearAdapterState,
   type Channel,
   type Session,
   type SessionCardClick,
@@ -143,13 +145,15 @@ export class SessionControls {
         this.actions.settings.invalidateWorkspace(session.id);
         session.workspace = workspace;
         delete session.settings;
+        delete session.pendingSettings;
+        delete session.settingsQueueResult;
         session.settingsRevision = (session.settingsRevision ?? 0) + 1;
         delete card.draftSettings;
         delete card.draftSettingsRevision;
       }
       session.instructions = instructions;
-      delete session.codexDeveloperInstructions;
-      delete session.traecliDeveloperInstructions;
+      for (const agent of appServerAgents)
+        clearAdapterState(session, agent, 'developerInstructions');
       this.store.save(session);
     }
     if (
@@ -183,7 +187,7 @@ export class SessionControls {
           };
           card.draftSettingsRevision = session.settingsRevision ?? 0;
         } else {
-          const draft = card.draftSettings ?? session.settings;
+          const draft = card.draftSettings ?? session.pendingSettings?.settings ?? session.settings;
           const model = catalog.models.find((m) => m.id === draft?.model);
           if (!draft || !model?.efforts.some((e) => e.id === click.selection))
             throw new Error('请先选择模型及其支持的思考深度。');

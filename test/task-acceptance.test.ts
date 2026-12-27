@@ -971,3 +971,42 @@ test('a fresh parent check after an explicit retry recognizes native pytest evid
     await f.cleanup();
   }
 });
+
+test('acceptance reuses unchanged hashes, skips queued snapshots and flags a same-size replacement', async (t) => {
+  const f = fixture();
+  t.after(() => f.cleanup());
+  f.agent.handler = async () => {};
+  const parent = await root(f);
+  await until(() => f.store.taskRecord(parent.id)?.state === 'waiting');
+  const c = await f.manager.tasks.createChild(parent.sessionId!, { ...child(), start: false });
+  f.config.maxConcurrentRuns = 0;
+  const path = join(f.dir, 'cached.txt');
+  writeFileSync(path, 'first');
+  f.manager.tasks.report(c.sessionId!, result('ready', [path]));
+  const report = f.store.reports.task(c.id, 1)!;
+  report.state = 'ready';
+  f.store.reports.save(report);
+  const acceptance = f.manager.tasks.acceptance;
+  const cached = acceptance['fileHashes'].get(path);
+  assert.ok(cached);
+  const scan = t.mock.method(f.store, 'taskRecords');
+  const jobs = t.mock.method(f.store, 'taskJobs');
+  const snapshots = t.mock.method(acceptance, 'snapshot');
+  acceptance.sync();
+  assert.equal(scan.mock.callCount(), 1);
+  assert.equal(jobs.mock.callCount(), 0);
+  assert.equal(snapshots.mock.callCount(), 1);
+  assert.equal(acceptance['fileHashes'].get(path), cached);
+  const job = f.store.taskJobById(f.store.taskRecord(c.id)!.acceptance!.jobId!)!;
+  assert.equal(job.acceptance?.stale, false);
+  acceptance.sync();
+  assert.equal(snapshots.mock.callCount(), 1);
+  const { renameSync, symlinkSync, unlinkSync } = await import('node:fs');
+  writeFileSync(path + '.new', 'other');
+  renameSync(path + '.new', path);
+  acceptance.validate(job, f.store.taskRecord(parent.id)!, f.store.get(parent.sessionId!)!);
+  assert.equal(f.store.taskJobById(job.id)?.acceptance?.stale, true);
+  unlinkSync(path);
+  symlinkSync(process.execPath, path);
+  assert.equal(acceptance['snapshot'](f.store.taskRecord(c.id)!)[0]?.hash, undefined);
+});

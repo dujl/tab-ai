@@ -17,7 +17,13 @@ import { randomUUID } from 'node:crypto';
 import { groupModeInput, type GroupMode } from '../core/group-mode.js';
 import { z } from 'zod';
 import { sessionWorkspace } from '../core/session-workspace.js';
-import { loadConfig, type ChannelConfig, type Config } from '../config.js';
+import {
+  loadConfig,
+  parseConfig,
+  type RuntimeConfig,
+  type ChannelConfig,
+  type Config,
+} from '../config.js';
 
 const secretsSchema = z.record(z.string(), z.string());
 export type SecretResolver = (key: string) => string;
@@ -76,6 +82,38 @@ export class SetupStorage {
   constructor(readonly configFile: string) {}
   config(): Config {
     return loadConfig(this.configFile);
+  }
+  updateRuntimeConfig(patch: Partial<Omit<RuntimeConfig, 'unavailableWorkspaces'>>) {
+    const changes = z
+      .object({
+        workspaces: z.record(z.string().min(1), z.string().min(1)).optional(),
+        defaultWorkspace: z.string().min(1).optional(),
+        defaultAgent: z.string().optional(),
+        turnTimeoutMs: z.number().optional(),
+        maxConcurrentRuns: z.number().int().min(1).nullable().optional(),
+      })
+      .strict()
+      .refine((value) => Object.keys(value).length > 0)
+      .parse(patch);
+    const raw = JSON.parse(readFileSync(this.configFile, 'utf8'));
+    const next = { ...raw, ...changes };
+    const config = parseConfig(next, this.configFile);
+    for (const key of Object.keys(config.unavailableWorkspaces ?? {})) {
+      if (changes.workspaces && changes.workspaces[key] !== raw.workspaces?.[key])
+        throw new Error(`工作目录不存在：${key}`);
+    }
+    atomicJson(this.configFile, next);
+    const { workspaces, defaultWorkspace, defaultAgent, turnTimeoutMs, unavailableWorkspaces } =
+      config;
+    return {
+      workspaces,
+      defaultWorkspace,
+      defaultAgent,
+      turnTimeoutMs,
+      maxConcurrentRuns: config.maxConcurrentRuns,
+      unavailableWorkspaces: unavailableWorkspaces ?? {},
+      channelDefaults: new Map(config.channels.map((c) => [c.id, c.defaultWorkspace])),
+    };
   }
   setManager(id: string, manager: boolean): void {
     const raw = JSON.parse(readFileSync(this.configFile, 'utf8')) as { channels: ChannelConfig[] };

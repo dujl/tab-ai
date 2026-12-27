@@ -1,5 +1,5 @@
 import { elicitationValue } from './mcp-elicitation.js';
-import { approvalAction, approvalOptions } from './approval-decisions.js';
+import { approvalAction, approvalOptions, isTurnScope } from './approval-decisions.js';
 import { approvalSummaryText } from './approvals.js';
 import { type Answer, type Interaction, type Question } from './types.js';
 
@@ -60,18 +60,26 @@ export function validateValues(question: Question, values: string[]): void {
   )
     throw new Error('请选择问题提供的选项。');
 }
+function offeredOptions(request: Interaction) {
+  const options = approvalOptions(request);
+  const session = request.approvalOffer?.sessionOption;
+  return session ? [...options, session] : options;
+}
 export function validateAnswer(request: Interaction, answer: Answer): void {
   if (request.kind === 'approval') {
     if (!('allow' in answer) || typeof answer.allow !== 'boolean')
       throw new Error('此请求需要允许或拒绝。');
     if (
       answer.scope === 'auto' ||
-      (answer.scope === 'class' &&
+      (isTurnScope(answer.scope) &&
         (!request.approvalOffer || answer.offerId !== request.approvalOffer.id)) ||
-      (answer.scope !== 'class' && answer.offerId !== undefined)
+      (!isTurnScope(answer.scope) && answer.offerId !== undefined)
     )
       throw Error('不支持此授权或授权选项已失效，请刷新审批。');
-    if (answer.scope !== undefined && !['once', 'session', 'auto', 'class'].includes(answer.scope))
+    if (
+      answer.scope !== undefined &&
+      !['once', 'session', 'auto', 'class', 'directory'].includes(answer.scope)
+    )
       throw Error('无效的审批范围');
     if (
       (!answer.allow && answer.scope !== undefined) ||
@@ -79,7 +87,7 @@ export function validateAnswer(request: Interaction, answer: Answer): void {
       (answer.cancel && answer.scope !== undefined)
     )
       throw Error('审批决定与范围不一致');
-    if (!approvalOptions(request).some((o) => o.id === approvalAction(answer)))
+    if (!offeredOptions(request).some((o) => o.id === approvalAction(answer)))
       throw Error('此原生请求不支持所选审批范围');
     return;
   }
@@ -106,10 +114,10 @@ export function interactionText(request: Interaction): string {
     .join('\n\n');
   const commands =
     request.kind === 'approval'
-      ? approvalOptions(request)
+      ? offeredOptions(request)
           .map(
             (o) =>
-              `${o.label}：/tab approve ${request.id} ${o.id}${o.id === 'class' ? ' ' + request.approvalOffer?.id : ''}`,
+              `${o.label}：/tab approve ${request.id} ${o.id}${isTurnScope(o.id) ? ' ' + request.approvalOffer?.id : ''}`,
           )
           .join('\n')
       : `/tab answer ${request.id} ${JSON.stringify(Object.fromEntries((request.questions ?? []).map((q) => [q.id, ['你的回答']])))}`;

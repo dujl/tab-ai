@@ -4,7 +4,9 @@ import { lockDirectory } from './instance-lock.js';
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { type Config } from './config.js';
+import type { TopicRouter } from './core/topic-router.js';
+import type { ReportWriter } from './core/session-reports.js';
+import { type Config, topicRouterAgent } from './config.js';
 import { Store } from './core/store.js';
 import { Manager } from './core/manager.js';
 import { type Channel } from './core/types.js';
@@ -41,7 +43,11 @@ export function accessToken(config: Config): string {
   return token;
 }
 export { lockDirectory } from './instance-lock.js';
-export async function serve(config: Config, configFile?: string): Promise<() => Promise<void>> {
+export async function serve(
+  config: Config,
+  configFile?: string,
+  { drainTimeoutMs = 0 }: { drainTimeoutMs?: number } = {},
+): Promise<(force?: boolean) => Promise<void>> {
   const unlock = lockDirectory(config.dataDir);
   let store: Store | undefined;
   let manager: Manager | undefined;
@@ -50,7 +56,8 @@ export async function serve(config: Config, configFile?: string): Promise<() => 
   const channels = new Map<string, Channel>();
   const channelErrors = new Map<string, ChannelState>();
   try {
-    store = new Store(config.dataDir);
+    store = new Store(config.dataDir, { recover: false });
+    store.recover();
     if (!store.list().length && !store.taskRecords().length && !store.taskModelUnified())
       store.enableEmptyTaskModel();
     const keys = credentialKeys(config);
@@ -67,17 +74,29 @@ export async function serve(config: Config, configFile?: string): Promise<() => 
         });
       }
     }
-    // Routing uses its own classifier; this never selects or overrides the requested work Agent.
-    const routerAgent =
-      config.topicRouterAgent ??
-      (config.defaultAgent === 'opencode' ? 'codex' : config.defaultAgent);
-    const routerOptions = { model: config.topicRouterModel, piRunAs: config.agents.pi.runAs };
-    const reportWriter = new NativeTopicRouter(
-      routerAgent,
-      config.agents[routerAgent].command,
-      keys,
-      routerOptions,
-    );
+    // Resolve at dispatch so a default change never interrupts in-flight requests.
+    function router(): TopicRouter & ReportWriter {
+      const instances = new Map<string, NativeTopicRouter>();
+      function current() {
+        const kind = topicRouterAgent(config);
+        let instance = instances.get(kind);
+        if (!instance) {
+          instance = new NativeTopicRouter(kind, config.agents[kind].command, keys, {
+            model: config.topicRouterModel,
+            piRunAs: config.agents.pi.runAs,
+          });
+          instances.set(kind, instance);
+        }
+        return instance;
+      }
+      return {
+        classify: (...args) => current().classify(...args),
+        generate: (...args) => current().generate(...args),
+        async close() {
+          await Promise.all([...instances.values()].map((instance) => instance.close()));
+        },
+      };
+    }
     manager = new Manager(
       config,
       store,
@@ -94,27 +113,34 @@ export async function serve(config: Config, configFile?: string): Promise<() => 
         pi: new PiAdapter(config.agents.pi.command, keys, config.agents.pi.runAs),
       },
       channels,
-      new NativeTopicRouter(routerAgent, config.agents[routerAgent].command, keys, routerOptions),
+      router(),
       configFile ? (id, role) => new SetupStorage(configFile).setManager(id, role) : undefined,
       configFile
         ? (id, chat, mode) => new SetupStorage(configFile).setGroupMode(id, chat, mode)
         : undefined,
       undefined,
-      reportWriter,
+      router(),
     );
     if (configFile)
       setup = new SetupService(configFile, {
         receive: (message) => manager!.receive(message),
+        onStateChange: (id, state) => manager!.channelStates.set(id, state),
         adopt: (channelConfig, channel) => {
           config.channels.push(channelConfig);
           manager!.registerChannel(channel);
+          manager!.channelStates.set(channel.id, {
+            state: 'ready',
+            at: Date.now(),
+            detail: '已在线接入并启动连接',
+          });
         },
       });
     server = createDashboard(manager, accessToken(config), setup);
     const readyServer = server;
+    const host = config.dashboardLanHost ? '0.0.0.0' : '127.0.0.1';
     await new Promise<void>((resolve, reject) => {
       readyServer.once('error', reject);
-      readyServer.listen(config.port, config.dashboardLanHost ? '0.0.0.0' : '127.0.0.1', resolve);
+      readyServer.listen(config.port, host, resolve);
     });
     for (const [id, state] of channelErrors) manager.channelStates.set(id, state);
     await Promise.all(
@@ -131,26 +157,75 @@ export async function serve(config: Config, configFile?: string): Promise<() => 
     if (process.env.TAB_AI_SKIP_STARTUP_CARDS !== '1') manager.refreshSessionCards();
     manager.tasks.start();
     void manager.resumeInbox();
-    console.log(`tab-ai listening on http://127.0.0.1:${config.port}`);
+    const address = readyServer.address();
+    const port = address && typeof address === 'object' ? address.port : config.port;
+    console.log(`tab-ai listening on http://${host}:${port}`);
+    if (config.dashboardLanHost)
+      console.log(
+        `本机 http://127.0.0.1:${port} · 局域网 http://${config.dashboardLanHost}:${port}`,
+      );
     console.log('Run tab-ai dashboard to get the authenticated local URL.');
   } catch (error) {
-    await setup?.close();
-    for (const channel of channels.values()) await channel.stop().catch(() => {});
-    server?.close();
-    await manager?.close();
-    store?.close();
-    unlock();
+    await shutdown();
     throw error;
   }
-  let stopping = false;
+
+  const forceStop = new AbortController();
+  let stopping: Promise<void> | undefined;
+  return (force = false) => {
+    if (force) forceStop.abort();
+    return (stopping ??= shutdown(forceStop.signal));
+  };
+
+  async function shutdown(signal?: AbortSignal): Promise<void> {
+    const errors: unknown[] = [];
+    const record = (error: unknown) => {
+      errors.push(error);
+    };
+    try {
+      await setup?.close().catch(record);
+      manager?.beginShutdown();
+      for (const channel of channels.values()) await channel.stop().catch(() => {});
+      const finishHttp = server && stopListening(server);
+      if (signal && !signal.aborted && drainTimeoutMs > 0 && manager?.activeCount()) {
+        console.log(
+          `正在关闭，等待 ${manager.activeCount()} 个活跃轮次完成（最多 ${drainTimeoutMs} ms）`,
+        );
+        await manager.waitDrain(drainTimeoutMs, signal).catch(record);
+      }
+      await manager?.close().catch(record);
+      await finishHttp?.();
+      if (errors.length) throw errors[0];
+    } finally {
+      try {
+        store?.close();
+      } finally {
+        unlock();
+      }
+    }
+  }
+}
+
+// Stop admission now, but allow in-flight HTTP requests to finish during the drain.
+function stopListening(server: ReturnType<typeof createDashboard>) {
+  let closed = false;
+  server.closeIdleConnections?.();
+  const done = new Promise<void>((resolve) => {
+    server.close(() => {
+      closed = true;
+      resolve();
+    });
+  });
   return async () => {
-    if (stopping) return;
-    stopping = true;
-    await setup?.close();
-    await manager!.close();
-    for (const channel of channels.values()) await channel.stop().catch(() => {});
-    await new Promise<void>((resolve) => server!.close(() => resolve()));
-    store!.close();
-    unlock();
+    if (closed) return;
+    server.closeAllConnections?.();
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([
+      done,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, 3000);
+      }),
+    ]);
+    clearTimeout(timer);
   };
 }

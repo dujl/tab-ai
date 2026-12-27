@@ -1,27 +1,23 @@
+import { ManagerEventBus, type ManagerStreamEvent } from './manager/event-bus.js';
+import { applyTaskAction } from './manager/batch-operations.js';
+import { ExecutionPolicyController } from './manager/execution-policy-controller.js';
+import { InteractionCoordinator } from './manager/interaction-coordinator.js';
+import { channelCapabilities } from '../channels/capabilities.js';
+import { appServerAgents, agentDescriptor } from '../agents/registry.js';
+import { mergeAdapterState } from './adapter-state.js';
 import {
   executionPolicySchema,
-  DEFAULT_TRAE_EXECUTION_POLICY,
-  DEFAULT_CODEX_EXECUTION_POLICY,
-  executionPresets,
-  executionLabel,
+  defaultExecutionPolicyFor,
   executionPlan,
   executionControl,
-  executionBoundaries,
-  validateExecutionPolicy,
-  type ExecutionCapabilities,
   type ExecutionPolicy,
 } from './execution-policy.js';
 import { executeIsolatedTests, testSnapshot, type TestSelection } from './isolated-tests.js';
-import { eligibleApproval } from './approval-risk.js';
 import { ApprovalService } from './approval-service.js';
-import {
-  approvalBoundary,
-  approvalControlMode,
-  approvalControlModes,
-  type ApprovalMode,
-} from './approval-control.js';
+import { type ApprovalMode } from './approval-control.js';
 import { agentKindSchema } from './agent-kind.js';
 import { AgentRelay } from './agent-relay.js';
+import { AgentProbeCache } from './agent-probe-cache.js';
 import { SessionUsage } from './session-usage.js';
 import { sessionInformation } from './session-information.js';
 import {
@@ -37,13 +33,7 @@ import { reportNotification, reportNotificationStatus } from './report-notificat
 import { reportPresentation } from './report-document.js';
 import type { SessionReport, ReportNotification } from './report-model.js';
 import { needsExplicitManagement, fallbackDecision } from './routing-fallback.js';
-import {
-  approvalModes,
-  approvalPolicyContext,
-  selectedApprovalPolicy,
-  supportsAutoApproval,
-  manualApprovalPolicy,
-} from './approval-policy.js';
+import { manualApprovalPolicy } from './approval-policy.js';
 import { agentPlanSchema, agentPlansText, priorAgentPlan } from './agent-plans.js';
 import { setMaxListeners } from 'node:events';
 import { deliveryDeadline } from './delivery-deadline.js';
@@ -56,12 +46,7 @@ import {
   compactionText,
   type CompactionRecord,
 } from './maintenance-diagnostics.js';
-import {
-  approvalAnswer,
-  approvalDecisionText,
-  approvalOptions,
-  type ApprovalAction,
-} from './approval-decisions.js';
+import { approvalAnswer, isTurnScope, type ApprovalAction } from './approval-decisions.js';
 import QRCode from 'qrcode';
 import { Tasks, type TaskTurnOutcome } from './tasks.js';
 import { TaskRecovery } from './task-recovery.js';
@@ -79,9 +64,14 @@ import {
 } from './topic-control.js';
 import { sessionParentId } from './session-hierarchy.js';
 import { projectTaskStatus } from './task-status.js';
-import { taskCatalog } from './task-catalog.js';
+import { taskCatalog, type TaskCatalogEntry } from './task-catalog.js';
 import { z } from 'zod';
-import { rootTaskSchema, type TaskRecord, type TaskJob } from './task-model.js';
+import {
+  childStartModeSchema,
+  rootTaskSchema,
+  type TaskRecord,
+  type TaskJob,
+} from './task-model.js';
 import {
   groupModeInput,
   groupModeNames,
@@ -93,7 +83,7 @@ import { summarizeTaskTitle } from './task-title.js';
 import { virtualSessions, sameChat, sessionLabel, findChatSession } from './virtual-sessions.js';
 import { basename } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { type Config } from '../config.js';
+import { type Config, type RuntimeConfig } from '../config.js';
 import { Store, InboxCapacityError } from './store.js';
 import {
   type AgentAdapter,
@@ -104,21 +94,16 @@ import {
   type Channel,
   type Incoming,
   type Interaction,
-  type InteractionDelivery,
   type Session,
   errorMessage,
   routeKey,
+  clearAdapterState,
   agentKind,
   agentKinds,
   agentNames,
   AgentPreflightError,
 } from './types.js';
-import {
-  interactionText,
-  validateAnswer,
-  InteractionTimeoutError,
-  interactionTimeoutText,
-} from './interactions.js';
+import { interactionText, InteractionTimeoutError } from './interactions.js';
 import { SessionControls } from './session-controls.js';
 import {
   isSessionCountQuery,
@@ -134,7 +119,11 @@ import {
 import { sessionWorkspace } from './session-workspace.js';
 import { sessionIdentity } from './session-identity.js';
 import { SessionSettings, agentSettingsSchema, resolveAgentSettings } from './session-settings.js';
-import { creationOptions, sessionInstructions } from './session-instructions.js';
+import {
+  creationOptions,
+  dashboardInstructionsSchema,
+  sessionInstructions,
+} from './session-instructions.js';
 import { agentInstructions } from './channel-instructions.js';
 import { instructionsText } from './instructions-view.js';
 import {
@@ -144,8 +133,9 @@ import {
   attachmentChoice,
   attachmentReplyText,
 } from './session-attachments.js';
-import { ToolProgress, toolsText } from './tool-progress.js';
-import { sanitizeToolActivity } from './tool-privacy.js';
+import { ToolProgress, toolsText, isPendingTool } from './tool-progress.js';
+import type { BlobStore } from './blob-store.js';
+import { storedToolActivity } from './tool-privacy.js';
 import { inspectInteraction, interactionDetailsText } from './execution-records.js';
 import {
   executeManagementApi,
@@ -169,8 +159,8 @@ import {
 } from './management-view.js';
 import { recognizeSessionControl, sessionControlCommand } from './session-control-intent.js';
 import type { ManagementButton } from './types.js';
+export type { ManagerStreamEvent } from './manager/event-bus.js';
 
-type Pending = { request: Interaction; settle: (answer: Answer) => void; cancel: () => void };
 const chatAccessSchema = z.enum(['private', 'personal', 'manual']).optional();
 const HELP = `tab-ai 管理命令（不会发送给 agent）：
 /tab menu — 本会话设置（仅当前 session）
@@ -215,7 +205,7 @@ const HELP = `tab-ai 管理命令（不会发送给 agent）：
 /tab history — 查看最近对话
 /tab tools [序号] — 查看最近一轮工具调用、状态和结果
 /tab files — 查看附件及下载状态；/tab files download <序号|all> 按需下载；/tab files sync 仅同步旧附件列表
-/tab approve <请求ID> allow|session|class <授权ID>|deny|cancel — 本次、原生范围或本轮授权
+/tab approve <请求ID> allow|session|class <授权ID>|directory <授权ID>|deny|cancel — 本次、本会话或本轮授权
 /tab approval [策略|clear|grants|pause|resume] — 当前会话审批策略与临时授权
 /tab todos — 查看 Agent 原生待办与执行步骤
 /tab answer <请求ID> {"问题ID":["答案"]} — 回答原生提问
@@ -229,27 +219,45 @@ const HELP = `tab-ai 管理命令（不会发送给 agent）：
 群内可 @BOT 说“把本群改成 context”或“这个群现在是什么模式”，由系统管理接口处理。
 其他普通消息原样交给 agent；群聊参考仅在显式配置 context / auto 后提供。`;
 
+class ChannelStates extends Map<string, ChannelState> {
+  constructor(private readonly changed: (id: string, value: ChannelState) => void) {
+    super();
+  }
+  override set(id: string, value: ChannelState): this {
+    super.set(id, value);
+    this.changed(id, value);
+    return this;
+  }
+}
+
 export class Manager {
+  private readonly streamListeners: ManagerEventBus;
+  private readonly policies: ExecutionPolicyController;
+  private readonly interaction: InteractionCoordinator;
+  private get pending() {
+    return this.interaction.pending;
+  }
+  subscribe(listener: (event: ManagerStreamEvent) => void): () => void {
+    return this.streamListeners.subscribe(listener);
+  }
+  streamStateVersion(): number {
+    return this.streamListeners.streamVersion();
+  }
   private active = new Map<
     string,
     {
       controller: AbortController;
       promise: Promise<void>;
       kind?: 'compact';
+      steerRunId?: string;
       followUp?: boolean;
       interruptRequested?: boolean;
       nextJobId?: string;
       deadline?: TurnDeadline;
+      run?: { startedAt: number; tools: Map<string, string> };
     }
   >();
-  private pending = new Map<string, Pending>();
   private taskErrors = new Map<string, unknown>();
-  private approvalBatches = new Map<
-    string,
-    Array<{ request: Interaction; finish: (grouped: boolean) => void }>
-  >();
-  private releaseAfterRun = new Set<string>();
-  private interactionJobs = new Set<Promise<void>>();
   private closing = false;
   private usageRefreshTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private closedSessions = new Set<string>();
@@ -270,15 +278,22 @@ export class Manager {
   private closeNotices = new Map<string, string>();
   private relayQueueTimer?: ReturnType<typeof setInterval>;
   private relayQueueJobs = new Map<string, Promise<void>>();
-  private nativeApprovalModes = new Map<string, string[]>();
   readonly approvals: ApprovalService;
   readonly tasks: Tasks;
   readonly questions: TaskQuestions;
   readonly reports: SessionReports;
+  readonly probes = new AgentProbeCache();
   readonly relay: AgentRelay;
-  readonly channelStates = new Map<string, ChannelState>();
+  readonly channelStates = new ChannelStates((channelId, { state }) =>
+    this.streamListeners.emit({ type: 'channel_state', channelId, state }),
+  );
+  updateChannelState(channelId: string, value: ChannelState): void {
+    this.channelStates.set(channelId, value);
+  }
   readonly topics: Topics;
   private usage: SessionUsage;
+  private usageEventIds = new Map<string, number>();
+  private blobs: BlobStore;
   readonly controls: SessionControls;
   readonly settings: SessionSettings;
   readonly continuity: TaskContinuity;
@@ -293,6 +308,8 @@ export class Manager {
     private managementPolicy?: ManagementPolicy,
     reportWriter?: ReportWriter,
   ) {
+    this.blobs = store.blobs;
+    this.streamListeners = new ManagerEventBus(store);
     this.approvals = new ApprovalService(store, config.approvalReuse);
     this.continuity = new TaskContinuity(
       this,
@@ -306,7 +323,7 @@ export class Manager {
         if (target.groupMessage || target.route.thread) delete view.navigation;
         await deliveryDeadline(
           (signal) =>
-            channel.sendManagement
+            channelCapabilities(channel).managementCards && channel.sendManagement
               ? channel.sendManagement(target, view, signal)
               : channel.send(
                   target,
@@ -344,11 +361,11 @@ export class Manager {
             .filter((n) => n.taskId)
             .map((n) => [n.taskId!, n.presentation!]),
         ),
-      waitingForUser: (id) =>
-        [...this.pending.values()].some(({ request }) => request.sessionId === id),
+      waitingForUser: (id) => this.interaction.hasPending(id),
       questionPrompt: (sid, batch) => this.questions.prompt(sid, batch),
       resolveWorkspace: (value) => sessionWorkspace(value, this.config.workspaces),
-      provision: (task, message, settings) => this.provisionTask(task, message, settings),
+      provision: (task, message, settings, policy) =>
+        this.provisionTask(task, message, settings, policy),
       completed: (id) => this.releaseCompleted(id),
       run: (session, text, notifyEntry, taskCoordination, followUp) =>
         this.start(
@@ -367,7 +384,7 @@ export class Manager {
         this.releasing.has(id) ||
         this.publishingTaskEntries.has(id) ||
         !!this.relay?.locked(id),
-      capacity: () => !this.closing && this.active.size < this.config.maxConcurrentRuns,
+      capacity: () => !this.closing && this.hasRunCapacity(),
       interrupt: (id) => {
         this.interruptRun(id, new Error('任务已暂停或取消'));
       },
@@ -384,7 +401,7 @@ export class Manager {
     });
     this.questions = new TaskQuestions(store, this.tasks, {
       active: (sid) => this.active.get(sid)?.controller.signal,
-      capacity: () => !this.closing && this.active.size < this.config.maxConcurrentRuns,
+      capacity: () => !this.closing && this.hasRunCapacity(),
       steer: (s, text, signal) => this.agents[s.agent].steer?.(s, text, signal),
       settle: (request, answers, parent, reason) => {
         const pending = this.pending.get(request.id);
@@ -416,7 +433,7 @@ export class Manager {
       store,
       {
         active: (id) => this.active.has(id),
-        capacity: () => !this.closing && this.active.size < this.config.maxConcurrentRuns,
+        capacity: () => !this.closing,
         refresh: (id) => this.controls?.refresh(id),
         inlineLimit: () => this.config.handoffInlineLimit ?? 50,
         notify: (report, recipient, role, signal, assertCurrent) =>
@@ -424,45 +441,51 @@ export class Manager {
       },
       reportWriter,
     );
-    this.relay = new AgentRelay(store, this.reports, agents, {
-      assertIdle: (id) => {
-        const session = store.get(id);
-        if (
-          !session ||
-          this.closing ||
-          this.active.has(id) ||
-          this.downloading.has(id) ||
-          (session && this.receiving.has(session.routeKey) && !this.relay?.locked(id)) ||
-          this.publishingTaskEntries.has(id) ||
-          session.operation ||
-          ['closed', 'detached', 'running', 'waiting'].includes(session.status) ||
-          this.interactions().some((i) => i.sessionId === id) ||
-          session.pendingInitialTask !== undefined ||
-          store.current(session.route)?.id !== id
-        )
-          throw Error('请先结束当前任务、审批、压缩或初始化，并从原生终端交回后再接力');
-        if (
-          session.taskId &&
-          store
-            .taskJobs()
-            .some((j) => j.taskId === session.taskId && ['pending', 'running'].includes(j.state))
-        )
-          throw Error('此任务仍有待执行输入，请先处理队列再接力');
+    this.relay = new AgentRelay(
+      store,
+      this.reports,
+      agents,
+      {
+        assertIdle: (id) => {
+          const session = store.get(id);
+          if (
+            !session ||
+            this.closing ||
+            this.active.has(id) ||
+            this.downloading.has(id) ||
+            (session && this.receiving.has(session.routeKey) && !this.relay?.locked(id)) ||
+            this.publishingTaskEntries.has(id) ||
+            session.operation ||
+            ['closed', 'detached', 'running', 'waiting'].includes(session.status) ||
+            this.interactions().some((i) => i.sessionId === id) ||
+            session.pendingInitialTask !== undefined ||
+            store.current(session.route)?.id !== id
+          )
+            throw Error('请先结束当前任务、审批、压缩或初始化，并从原生终端交回后再接力');
+          if (
+            session.taskId &&
+            store
+              .taskJobs()
+              .some((j) => j.taskId === session.taskId && ['pending', 'running'].includes(j.state))
+          )
+            throw Error('此任务仍有待执行输入，请先处理队列再接力');
+        },
+        release: (id, agent) => this.releaseRuntime(id, agent),
+        refresh: (id) => this.controls?.refresh(id),
+        changed: (id) => {
+          this.interaction.cancelAsyncQuestions(id);
+          this.settings.invalidate(id);
+        },
+        continue: (id) =>
+          this.submit(
+            id,
+            '请依据本阶段交接报告和有效用户要求，核对实际产物并继续尚未完成的任务，不重复执行已完成操作。',
+          ),
+        inlineLimit: () => this.config.handoffInlineLimit ?? 1500,
+        usage: (session) => this.usage.enrich(session),
       },
-      release: (id, agent) => this.releaseRuntime(id, agent),
-      refresh: (id) => this.controls?.refresh(id),
-      changed: (id) => {
-        this.cancelAsyncQuestions(id);
-        this.settings.invalidate(id);
-      },
-      continue: (id) =>
-        this.submit(
-          id,
-          '请依据本阶段交接报告和有效用户要求，核对实际产物并继续尚未完成的任务，不重复执行已完成操作。',
-        ),
-      inlineLimit: () => this.config.handoffInlineLimit ?? 50,
-      usage: (session) => this.usage.enrich(session),
-    });
+      this.probes,
+    );
     this.topics = new Topics(store, {
       summary: (source, result, key, eventId) =>
         this.reports.recordSummary(source.id, result, key, eventId, result.kind === 'final'),
@@ -490,7 +513,7 @@ export class Manager {
       authorized: (s) => this.authorized({ id: '', text: '', route: s.route }),
       completed: (id) => this.releaseCompleted(id),
       active: (id) => this.active.has(id) || this.relay.locked(id),
-      capacity: () => !this.closing && this.active.size < this.config.maxConcurrentRuns,
+      capacity: () => !this.closing && this.hasRunCapacity(),
       run: (s, job, text) =>
         this.start(s, { id: randomUUID(), text, route: s.route, topicUpdateId: job.id }),
     });
@@ -500,6 +523,7 @@ export class Manager {
       agents,
       (id) => this.active.has(id) || this.relay.locked(id),
       (id) => this.controls.refresh(id),
+      this.probes,
     );
     this.tasks.recovery = new TaskRecovery(
       store,
@@ -519,10 +543,40 @@ export class Manager {
       open: (id) => this.openSession(id),
       startInitial: (id) => this.startInitial(id),
       settings: this.settings,
-      workspaces: config.workspaces,
+      get workspaces() {
+        return config.workspaces;
+      },
       taskBoard: (id) => this.tasks.board(id),
       information: (s) => sessionInformation(this.usage.enrich(s), this.usageInformation(s.id)),
       pendingCount: (id) => this.interactions().filter((r) => r.sessionId === id).length,
+    });
+    const context = {
+      signal: this.routingAbort.signal,
+      closing: () => this.closing,
+      authorized: (message: Incoming) => this.authorized(message),
+      refresh: (id: string) => this.controls.refresh(id),
+      send: this.send.bind(this),
+    };
+    this.policies = new ExecutionPolicyController(store, agents, {
+      ...context,
+      active: (id) => this.active.has(id),
+      locked: (id) => this.relay.locked(id),
+      request: (id) => this.pending.get(id)?.request,
+      sendManagement: this.sendManagement.bind(this),
+    });
+    this.interaction = new InteractionCoordinator(store, this.approvals, {
+      ...context,
+      config,
+      agents,
+      channels,
+      tasks: this.tasks,
+      questions: this.questions,
+      continuity: this.continuity,
+      events: this.streamListeners,
+      policies: this.policies,
+      active: (id) => this.active.get(id),
+      start: (session, message) => this.start(session, message),
+      save: (session) => this.save(session),
     });
     for (const channel of channels.values()) {
       this.controls.register(channel);
@@ -541,7 +595,7 @@ export class Manager {
         this.active.has(session.id) ||
         this.receiving.has(session.routeKey) ||
         this.downloading.has(session.id) ||
-        this.active.size >= this.config.maxConcurrentRuns ||
+        !this.hasRunCapacity() ||
         this.relay.locked(session.id)
       )
         continue;
@@ -604,6 +658,7 @@ export class Manager {
     task: TaskRecord,
     source: Incoming,
     settings?: AgentSettings,
+    policy?: ExecutionPolicy,
   ): Promise<Session> {
     const channel = this.channels.get(source.route.account);
     let destination: Incoming, imEntry: Session['imEntry'];
@@ -646,6 +701,7 @@ export class Manager {
       task.workspace,
       task.instructions ?? this.config.defaultInstructions,
       task.id,
+      policy,
     );
     session.channelContext = this.channelContext(
       destination,
@@ -766,21 +822,40 @@ export class Manager {
       },
     );
   }
-  taskCatalog() {
-    const sessions = this.store.list(),
-      tasks = this.store.taskRecords();
+  activeRun(id: string) {
+    const run = this.active.get(id)?.run;
+    if (run) return { startedAt: run.startedAt, tool: [...run.tools.values()].at(-1) };
+  }
+  dashboardActivity() {
+    return {
+      active: [...this.active].map(([id, run]) => [id, run.deadline?.alert, this.activeRun(id)]),
+      retries: this.tasks.recovery?.retryingIds(),
+      usage: this.usage.revision,
+      autoReview: this.config.taskAcceptance?.enabled,
+    };
+  }
+  taskCatalog({
+    sessions = this.store.list(),
+    tasks = this.store.taskRecords(),
+    interactions = this.interactions(),
+    delegatedQuestions = this.questions.views(),
+  }: {
+    sessions?: Session[];
+    tasks?: TaskRecord[];
+    interactions?: Interaction[];
+    delegatedQuestions?: ReturnType<TaskQuestions['views']>;
+  } = {}) {
+    const progress = this.store.progressBySession();
     const entries = taskCatalog(
       sessions,
       tasks,
       (id) => this.store.task(id, 'first'),
-      (id) => this.store.latestEvent(id, 'user')?.at,
-      (id) => this.store.lastProgressAt(id),
+      (id) => progress.get(id)?.lastUser,
+      (id) => progress.get(id)?.stamp,
     );
-    const jobs = (['running', 'pending', 'held'] as const).flatMap((state) =>
-      this.store.taskJobs(state),
-    );
-    const delegated = new Set(this.questions.views().map((q) => q.sessionId));
-    projectTaskStatus(entries, sessions, tasks, jobs, this.interactions(), Date.now(), {
+    const jobs = this.store.activeTaskJobs();
+    const delegated = new Set(delegatedQuestions.map((q) => q.sessionId));
+    projectTaskStatus(entries, sessions, tasks, jobs, interactions, Date.now(), {
       waitingForParent: (id) => delegated.has(id),
       warning: (id) => this.active.get(id)?.deadline?.alert,
       autoReview: this.config.taskAcceptance?.enabled !== false,
@@ -834,8 +909,7 @@ export class Manager {
         canListPlans: !!this.agents[id].supportsPlans,
       }));
   }
-  agentPlansSupported(id: string): boolean {
-    const session = this.store.get(id);
+  agentPlansSupported(id: string, session = this.store.get(id)): boolean {
     if (!session) return false;
     const adapter = this.agents[session.agent];
     if (!adapter.supportsPlans) return false;
@@ -859,9 +933,9 @@ export class Manager {
     } catch {}
     return !adapter.requiresPlanDiscovery;
   }
-  sessionCapabilities() {
+  sessionCapabilities(sessions = this.store.list()) {
     return Object.fromEntries(
-      this.store.list().map((s) => [s.id, { plans: this.agentPlansSupported(s.id) }]),
+      sessions.map((s) => [s.id, { plans: this.agentPlansSupported(s.id, s) }]),
     );
   }
   async dashboardModels(raw: unknown) {
@@ -880,11 +954,14 @@ export class Manager {
         key: z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/),
         title: z.string().trim().max(60).default(''),
         objective: z.string().max(8000).default(''),
+        instructions: dashboardInstructionsSchema.optional(),
+        executionPolicy: executionPolicySchema.optional(),
         criteria: z.string().max(4000).default('按目标完成并提供可核验成果'),
         agent: agentKindSchema.optional(),
         workspace: z.string().max(4096).optional(),
         sourceSessionId: z.string().uuid().optional(),
         discoverLink: z.string().uuid().optional(),
+        startMode: childStartModeSchema.optional(),
         chatAccess: chatAccessSchema,
         mobile: chatAccessSchema, // Compatibility with older workbench clients.
         settings: agentSettingsSchema.optional(),
@@ -894,6 +971,8 @@ export class Manager {
       .parse(raw);
     if (!input.title && !input.objective.trim()) throw Error('请填写任务标题或目标');
     if (input.start && !input.objective.trim()) throw Error('立即执行时请先填写任务目标');
+    if (input.startMode && (!parentKey || !input.start))
+      throw Error('只有创建并启动子任务时才能选择执行方式。');
     if (input.chatAccess && input.mobile && input.chatAccess !== input.mobile)
       throw Error('聊天接续策略冲突，请只指定一种策略。');
     const chatAccess = input.chatAccess ?? input.mobile;
@@ -917,6 +996,8 @@ export class Manager {
       const settings = input.settings
         ? resolveAgentSettings(input.settings, await this.settings.draftModels(agent, directory))
         : undefined;
+      if (input.executionPolicy)
+        await this.policies.validateDraftPolicy(agent, directory, input.executionPolicy);
       this.tasks.adoptSession(parent.sessionId);
       const title =
         input.title ||
@@ -932,12 +1013,18 @@ export class Manager {
           key: input.key,
           title,
           objective: input.objective,
+          instructions: input.instructions,
           criteria: input.criteria || '按目标完成并提供可核验成果',
-          agent: settings ? agent : input.agent,
-          ...(settings ? { workspace: directory } : workspace ? { workspace } : {}),
+          agent: settings || input.executionPolicy ? agent : input.agent,
+          ...(settings || input.executionPolicy
+            ? { workspace: directory }
+            : workspace
+              ? { workspace }
+              : {}),
           start: input.start,
+          startMode: input.startMode,
         },
-        { settings, origin: 'user' },
+        { settings, executionPolicy: input.executionPolicy, origin: 'user' },
       );
       return this.taskCatalog().find((n) => n.taskId === task.id)!;
     }
@@ -955,6 +1042,8 @@ export class Manager {
       input.workspace || source?.workspace || this.config.defaultWorkspace,
       this.config.workspaces,
     );
+    if (input.executionPolicy)
+      await this.policies.validateDraftPolicy(agent, workspace, input.executionPolicy);
     const settings = input.settings
       ? resolveAgentSettings(input.settings, await this.settings.draftModels(agent, workspace))
       : undefined;
@@ -972,10 +1061,12 @@ export class Manager {
         key: input.key,
         title,
         objective: input.objective,
+        instructions: input.instructions,
         criteria: input.criteria || '按目标完成并提供可核验成果',
         agent,
         workspace,
         settings,
+        executionPolicy: input.executionPolicy,
         start: input.start,
         ...(source
           ? { sourceSessionId: source.id }
@@ -1065,14 +1156,13 @@ export class Manager {
     workspace: string,
     instructions?: string,
     taskId?: string,
+    executionPolicy?: ExecutionPolicy,
   ): Session {
-    let executionPolicy: ExecutionPolicy | undefined;
-    if (agent === 'traecli' || agent === 'codex') {
-      const configured = this.config.agents[agent].defaultExecutionPolicy;
-      if (configured !== null)
-        executionPolicy =
-          configured ??
-          (agent === 'traecli' ? DEFAULT_TRAE_EXECUTION_POLICY : DEFAULT_CODEX_EXECUTION_POLICY);
+    if (!executionPolicy) {
+      const config = this.config.agents[agent];
+      const configured =
+        'defaultExecutionPolicy' in config ? config.defaultExecutionPolicy : undefined;
+      if (configured !== null) executionPolicy = configured ?? defaultExecutionPolicyFor(agent);
     }
     return this.store.create(
       message.route,
@@ -1380,6 +1470,7 @@ export class Manager {
     runId: string,
     status: 'completed' | 'failed' | 'interrupted',
   ): void {
+    this.usageEventIds.delete(`${id}:${runId}`);
     this.store.atomic(() => {
       const current = this.store.get(id)!;
       this.store.usage.finish(current, runId, status);
@@ -1429,15 +1520,17 @@ export class Manager {
           : at,
     };
     if (parsed.data.contextTokens !== undefined) delete current.contextUsageInvalidated;
-    this.store.atomic(() => {
+    const key = `${session.id}:${runId}`;
+    const eventId = this.store.atomic(() => {
       this.store.usage.record(current, parsed.data, runId);
       this.store.save(current);
-      this.store.event(
-        session.id,
-        'usage',
-        JSON.stringify({ ...parsed.data, runId, nativeId: session.nativeId }),
-      );
+      const payload = JSON.stringify({ ...parsed.data, runId, nativeId: session.nativeId });
+      const id = this.usageEventIds.get(key);
+      if (id === undefined) return this.store.event(session.id, 'usage', payload).id;
+      this.store.updateEvent(id, payload);
+      return id;
     });
+    this.usageEventIds.set(key, eventId);
     session.tokenUsage = current.tokenUsage;
     session.contextUsageInvalidated = current.contextUsageInvalidated;
     session.tokenLedger = current.tokenLedger;
@@ -1449,8 +1542,10 @@ export class Manager {
       this.usageRefreshTimers.set(session.id, timer);
     }
   }
+  private adapterSnapshots = new WeakMap<Session, Session['adapterState']>();
   private save(session: Session): void {
     const current = this.store.get(session.id);
+    if (current) mergeAdapterState(session, current, this.adapterSnapshots.get(session));
     if (current)
       for (const key of [
         'taskId',
@@ -1464,6 +1559,8 @@ export class Manager {
         'approvalControl',
         'executionPolicy',
         'pendingExecutionPolicy',
+        'pendingSettings',
+        'settingsQueueResult',
         'executionPolicyQueueResult',
         'nativeApprovalState',
         'topicReportsPaused',
@@ -1481,370 +1578,49 @@ export class Manager {
         if (current[key] === undefined) delete session[key];
         else (session as any)[key] = current[key];
       }
+    // Native model fallback can also advance the revision during a run.
+    if ((current?.settingsRevision ?? 0) > (session.settingsRevision ?? 0))
+      session.settingsRevision = current?.settingsRevision;
     if (this.closedSessions.has(session.id)) session.status = 'closed';
+    this.store.save(session);
+    this.adapterSnapshots.set(session, structuredClone(session.adapterState));
+  }
+
+  loadExecutionCapabilities(id: string) {
+    return this.policies.loadExecutionCapabilities(id);
+  }
+  setFutureTurnPolicy(
+    id: string,
+    requestId: string,
+    preset: 'native-auto' | 'quiet' | 'risk' | 'ask',
+    revision: string,
+  ) {
+    return this.policies.setFutureTurnPolicy(id, requestId, preset, revision);
+  }
+  setExecutionPolicy(id: string, input: ExecutionPolicy, revision: string) {
+    return this.policies.setExecutionPolicy(id, input, revision);
+  }
+  private applyPendingSettings(sessionId: string): void {
+    const session = this.store.get(sessionId);
+    if (!session?.pendingSettings) return;
+    const { id, settings } = session.pendingSettings;
+    session.settings = settings;
+    delete session.pendingSettings;
+    delete session.modelFallback;
+    session.settingsQueueResult = {
+      id,
+      state: 'applied',
+      message: '排队的模型设置已生效。',
+      at: Date.now(),
+    };
     this.store.save(session);
   }
 
-  private executionCapabilities = new Map<string, ExecutionCapabilities>();
-  private executionKey(session: Session) {
-    return JSON.stringify([session.id, session.agent, session.currentStageId, session.workspace]);
-  }
-  async loadExecutionCapabilities(id: string) {
-    const session = this.store.get(id);
-    if (!session) throw Error('会话不存在');
-    const adapter = this.agents[session.agent];
-    const caps = adapter.executionCapabilities
-      ? await adapter.executionCapabilities(
-          session,
-          AbortSignal.any([this.routingAbort.signal, AbortSignal.timeout(15_000)]),
-        )
-      : {
-          presets: ['inherit'] as const,
-          boundaries: ['inherit'] as const,
-          source: 'unavailable',
-          detail: '此适配器尚未提供执行策略能力；可继续使用现有审批设置。',
-        };
-    const current = this.store.get(id);
-    if (!current || this.executionKey(current) !== this.executionKey(session))
-      throw Error('会话已变化，请重新读取执行能力');
-    this.executionCapabilities.set(this.executionKey(session), {
-      ...caps,
-      presets: [...caps.presets],
-      boundaries: [...caps.boundaries],
-    });
-    return this.approvalPolicyInfo(id);
-  }
-  private async showExecutionPolicy(
-    message: Incoming,
-    sessionId: string,
-    selectedPreset?: string,
-    refresh = false,
-    valid: () => boolean = () => true,
-  ): Promise<void> {
-    let info = this.approvalPolicyInfo(sessionId);
-    let probeFailed = false;
-    if (refresh || !info.executionCapabilities) {
-      try {
-        await this.loadExecutionCapabilities(sessionId);
-      } catch {
-        probeFailed = true;
-      }
-    }
-    // Capability discovery is asynchronous. Never deliver a stale card to a
-    // successor session/stage after an approval has ended or its route changed.
-    if (!valid()) return;
-    info = this.approvalPolicyInfo(sessionId);
-    const caps = probeFailed ? undefined : info.executionCapabilities;
-    if (selectedPreset && !caps?.presets.includes(selectedPreset as ExecutionPolicy['preset']))
-      selectedPreset = undefined;
-    const session = this.store.get(sessionId)!;
-    const active = this.active.has(sessionId);
-    const unavailable =
-      this.unavailableForExecutionPolicy(session) ||
-      (!active && ['running', 'waiting'].includes(session.status));
-    const choices: ManagementButton[] = caps
-      ? selectedPreset
-        ? executionBoundaries
-            .filter(
-              (b) =>
-                caps.boundaries.includes(b.id) &&
-                !caps.unsupported?.some(
-                  (x) => x.preset === selectedPreset && x.boundary === b.id,
-                ) &&
-                (selectedPreset !== 'inherit' || b.id === 'inherit'),
-            )
-            .map((b) => ({
-              label: b.label,
-              command: `/tab approval execution ${selectedPreset} ${b.id}`,
-              mutation: true,
-              ...(unavailable
-                ? { disabledReason: '请先结束维护、接力或原生接管，并打开会话。' }
-                : {}),
-            }))
-        : executionPresets
-            .filter((p) => caps.presets.includes(p.id))
-            .map((p) => ({ label: p.label, command: `/tab approval execution-menu ${p.id}` }))
-      : [];
-    return this.sendManagement(
-      message,
-      `本会话执行策略：${info.executionLabel}\n${selectedPreset ? executionPresets.find((p) => p.id === selectedPreset)?.description + '\n请选择执行范围，点击后保存。' : '先选择策略，再选择执行范围；只影响本会话。'}\n${info.pendingExecutionLabel ? `待应用：${info.pendingExecutionLabel}。\n` : ''}${unavailable ? '当前暂不能修改策略。\n' : active ? '当前轮执行中，提交的新策略将排队，不改变本轮审批。打开设置不会批准当前请求。\n' : ''}${probeFailed ? '读取 Agent 能力失败，原设置未改变；请刷新重试或查看现有审批设置。' : (caps?.detail ?? '未核验选项不提供。')}\n最近原生回执：${info.nativeState?.policy ?? '未确认'} · 沙箱 ${info.nativeState?.sandbox ?? '未上报'}\n${info.nativeState?.verification === 'launch-configured' ? '仅确认启动配置，原生未提供完整边界回执。' : ''}`,
-      sessionId,
-      'approval',
-      [
-        ...choices,
-        { label: '刷新 Agent 能力', command: '/tab approval execution-options' },
-        { label: '更多审批设置', command: '/tab approval' },
-      ],
-    );
-  }
-  private unavailableForExecutionPolicy(session: Session): boolean {
-    return (
-      this.closing ||
-      !!session.operation ||
-      ['detached', 'closed'].includes(session.status) ||
-      this.relay.locked(session.id)
-    );
-  }
-  async setFutureTurnPolicy(
-    id: string,
-    requestId: string,
-    preset: 'quiet' | 'risk' | 'ask',
-    revision: string,
-  ) {
-    const request = this.pending.get(requestId)?.request;
-    const choice = request?.futureTurnChoice;
-    const session = this.store.get(id);
-    const control = this.store.approvals.control(id);
-    if (
-      !session ||
-      !choice ||
-      !request ||
-      request.sessionId !== id ||
-      request.kind !== 'approval' ||
-      !this.active.has(id) ||
-      session.pendingExecutionPolicy ||
-      control.paused ||
-      control.epoch !== choice.epoch ||
-      request.approvalBoundary !== approvalBoundary(session) ||
-      !request.expiresAt ||
-      request.expiresAt <= Date.now()
-    )
-      throw Error('审批请求或会话状态已变化，未设置后续轮次。');
-    const caps = this.executionCapabilities.get(this.executionKey(session));
-    if (!caps) throw Error('请先核验当前 Agent 的审批能力');
-    const policy = { version: 1, preset, boundary: choice.boundary } as const;
-    validateExecutionPolicy(policy, caps);
-    // Queue only. The native RPC still requires its own independent answer.
-    return this.setExecutionPolicy(id, policy, revision);
-  }
-  async setExecutionPolicy(id: string, input: ExecutionPolicy, revision: string) {
-    const initial = this.store.get(id);
-    if (!initial) throw Error('会话不存在');
-    if (managementRevision(initial) !== revision) throw Error('会话已变化，请刷新执行策略');
-    if (this.unavailableForExecutionPolicy(initial))
-      throw Error('请先结束维护、接力或原生接管，并打开会话后再修改执行策略');
-    const policy = executionPolicySchema.parse(input);
-    if (this.active.has(id)) {
-      const pending = {
-        id: randomUUID(),
-        policy,
-        executionKey: this.executionKey(initial),
-        routeKey: initial.routeKey,
-      };
-      initial.pendingExecutionPolicy = pending;
-      delete initial.executionPolicyQueueResult;
-      this.store.atomic(() => {
-        this.store.save(initial);
-        this.store.event(
-          id,
-          'system',
-          JSON.stringify({
-            type: 'execution_policy_queued',
-            requestId: pending.id,
-            policy,
-            label: executionLabel(policy),
-          }),
-        );
-      });
-      this.controls.refresh(id);
-      return this.approvalPolicyInfo(id);
-    }
-    if (['running', 'waiting'].includes(initial.status))
-      throw Error('请先结束当前执行、审批或原生接管后再修改执行策略');
-    await this.applyExecutionPolicy(
-      id,
-      policy,
-      (current) => managementRevision(current) === revision && !this.active.has(id),
-    );
-    return this.approvalPolicyInfo(id);
-  }
-  private async applyExecutionPolicy(
-    id: string,
-    policy: ExecutionPolicy,
-    currentAllowed: (s: Session) => boolean,
-    requestId?: string,
-  ) {
-    const requireCurrent = () => {
-      const current = this.store.get(id);
-      if (
-        !current ||
-        this.unavailableForExecutionPolicy(current) ||
-        ['running', 'waiting'].includes(current.status) ||
-        !currentAllowed(current)
-      )
-        throw Error('会话状态已变化；设置未改变');
-      return current;
-    };
-    requireCurrent();
-    await this.loadExecutionCapabilities(id);
-    const current = requireCurrent();
-    validateExecutionPolicy(policy, this.executionCapabilities.get(this.executionKey(current))!);
-    // Drain the idle native worker before committing a new policy. A resumed
-    // native context keeps its ID; only the transport process is replaced.
-    await this.agents[current.agent].release?.(id);
-    const latest = requireCurrent();
-    this.store.approvals.revoke(id);
-    latest.executionPolicy = policy;
-    latest.approvalControl = {
-      mode: executionControl(policy),
-      revision: (latest.approvalControl?.revision ?? 0) + 1,
-    };
-    // The structured policy is authoritative. Clear stale agent-specific values.
-    delete latest.approvalPolicy;
-    delete latest.nativeApprovalState;
-    delete latest.pendingExecutionPolicy;
-    if (requestId)
-      latest.executionPolicyQueueResult = {
-        id: requestId,
-        state: 'applied',
-        message: `已保存排队的执行策略：${executionLabel(policy)}。下一轮启动时核验。`,
-      };
-    else delete latest.executionPolicyQueueResult;
-    this.store.save(latest);
-    this.store.event(
-      id,
-      'system',
-      JSON.stringify({
-        type: 'execution_policy_changed',
-        agent: latest.agent,
-        stageId: latest.currentStageId,
-        revision: latest.approvalControl.revision,
-        policy,
-        plan: executionPlan(latest),
-        resolvedBy: this.executionCapabilities.get(this.executionKey(latest))!.source,
-        label: executionLabel(policy),
-        scope: 'session',
-        effective: 'pending_native_start',
-      }),
-    );
-    this.controls.refresh(id);
-  }
-  private async applyPendingExecutionPolicy(id: string, ownsTurn: () => boolean): Promise<void> {
-    while (ownsTurn() && !this.closing) {
-      const current = this.store.get(id);
-      const pending = current?.pendingExecutionPolicy;
-      if (!current || !pending) return;
-      const sameRoute = (s: Session) =>
-        s.routeKey === pending.routeKey &&
-        this.store.current(s.route)?.id === s.id &&
-        this.authorized({ id: '', route: s.route, text: '' });
-      const mayApply = (s: Session) =>
-        ownsTurn() &&
-        sameRoute(s) &&
-        this.executionKey(s) === pending.executionKey &&
-        s.pendingExecutionPolicy?.id === pending.id;
-      try {
-        await this.applyExecutionPolicy(id, pending.policy, mayApply, pending.id);
-      } catch {
-        if (this.closing) return;
-        const latest = this.store.get(id);
-        if (!latest || latest.pendingExecutionPolicy?.id !== pending.id) continue;
-        delete latest.pendingExecutionPolicy;
-        latest.executionPolicyQueueResult = {
-          id: pending.id,
-          state: 'failed',
-          message: '排队的执行策略未生效：无法核验所选配置或会话已变化。原策略未改变。',
-        };
-        this.store.atomic(() => {
-          this.store.save(latest);
-          this.store.event(
-            id,
-            'system',
-            JSON.stringify({
-              type: 'execution_policy_queue_failed',
-              requestId: pending.id,
-              policy: pending.policy,
-            }),
-          );
-        });
-        this.controls.refresh(id);
-      }
-      const latest = this.store.get(id);
-      const result = latest?.executionPolicyQueueResult;
-      if (latest && result?.id === pending.id && sameRoute(latest))
-        await this.send({ id: randomUUID(), route: latest.route, text: '' }, result.message, id);
-    }
-  }
   approvalPolicyInfo(id: string) {
-    const session = this.store.get(id);
-    if (!session) throw Error('会话不存在');
-    const nativeKey = JSON.stringify([
-      id,
-      session.agent,
-      session.currentStageId,
-      session.workspace,
-    ]);
-    const observed =
-      session.nativeApprovalState?.agent === session.agent &&
-      session.nativeApprovalState.stageId === session.currentStageId &&
-      session.nativeApprovalState.nativeId === session.nativeId &&
-      (!session.executionPolicy ||
-        session.nativeApprovalState.executionRevision === session.approvalControl?.revision)
-        ? session.nativeApprovalState
-        : undefined;
-    return {
-      executionPolicy: session.executionPolicy,
-      grants: this.store.approvals.list(id, approvalBoundary(session)),
-      automation: this.store.approvals.control(id),
-      releasePending: this.releaseAfterRun.has(id),
-      executionLabel: executionLabel(session.executionPolicy),
-      pendingExecutionPolicy: session.pendingExecutionPolicy?.policy,
-      pendingExecutionRequestId: session.pendingExecutionPolicy?.id,
-      executionPolicyQueueResult: session.executionPolicyQueueResult,
-      pendingExecutionLabel:
-        session.pendingExecutionPolicy && executionLabel(session.pendingExecutionPolicy.policy),
-      executionPlan: executionPlan(session),
-      executionCapabilities: this.executionCapabilities.get(this.executionKey(session)),
-      executionPresets,
-      executionBoundaries,
-      manualNativeMode: manualApprovalPolicy(session.agent),
-      frameworkMode: approvalControlMode(session),
-      frameworkModes: approvalControlModes,
-      nativeSource:
-        session.approvalPolicy &&
-        session.approvalPolicy !== 'native' &&
-        session.approvalPolicy !== 'auto-allow'
-          ? 'session'
-          : 'inherit',
-      nativeState: observed,
-      coverage: '仅接管原生送达的审批请求；不保证每个原生工具都经过框架。',
-      nativeModes: approvalModes(session.agent).filter(
-        (m) =>
-          m.id === 'native' ||
-          (this.nativeApprovalModes.get(nativeKey) ?? observed?.modes ?? []).includes(m.id),
-      ),
-      nativeOptionsLoaded: this.nativeApprovalModes.has(nativeKey) || !!observed?.modes?.length,
-      legacyAuto: session.approvalPolicy === 'auto-allow',
-      mode: selectedApprovalPolicy(session),
-      defaulted: !session.executionPolicy && session.approvalPolicy === undefined,
-      modes: approvalModes(session.agent),
-      revision: managementRevision(session),
-      canRevoke: !!this.agents[session.agent].release,
-    };
+    return this.policies.approvalPolicyInfo(id);
   }
-  async loadNativeApprovalModes(id: string) {
-    const session = this.store.get(id);
-    if (!session) throw Error('会话不存在');
-    const key = JSON.stringify([id, session.agent, session.currentStageId, session.workspace]);
-    const adapter = this.agents[session.agent];
-    if (!adapter.approvalModes) {
-      this.nativeApprovalModes.set(key, []);
-      return this.loadExecutionCapabilities(id);
-    }
-    const modes = await adapter.approvalModes(
-      session,
-      AbortSignal.any([this.routingAbort.signal, AbortSignal.timeout(10_000)]),
-    );
-    const current = this.store.get(id);
-    if (
-      !current ||
-      current.agent !== session.agent ||
-      current.currentStageId !== session.currentStageId ||
-      current.workspace !== session.workspace
-    )
-      throw Error('会话已变化，请重新读取原生能力');
-    this.nativeApprovalModes.set(key, modes);
-    return this.loadExecutionCapabilities(id);
+  loadNativeApprovalModes(id: string) {
+    return this.policies.loadNativeApprovalModes(id);
   }
   controlApprovals(
     id: string,
@@ -1853,138 +1629,69 @@ export class Manager {
     action: 'pause' | 'resume' | 'revoke',
     grantId?: string,
   ) {
-    const session = this.store.get(id);
-    if (
-      !session ||
-      managementRevision(session) !== revision ||
-      this.store.approvals.control(id).epoch !== epoch
-    )
-      throw Error('授权状态已变化，请刷新。');
-    this.store.atomic(() => {
-      if (action === 'revoke') {
-        if (
-          !grantId ||
-          !this.store.approvals.list(id, approvalBoundary(session)).some((g) => g.id === grantId)
-        )
-          throw Error('授权已失效或不属于本会话');
-        this.store.approvals.revoke(id, grantId);
-      } else this.store.approvals.setPaused(id, action === 'pause');
-      this.store.event(id, 'system', JSON.stringify({ type: 'approval_control', action, grantId }));
-    });
-    this.controls.refresh(id);
-    return this.approvalPolicyInfo(id);
+    return this.policies.controlApprovals(id, revision, epoch, action, grantId);
   }
-  async setApprovalPolicy(
+  setApprovalPolicy(
     id: string,
     mode: string,
     revision: string,
     revoke = false,
     frameworkMode?: ApprovalMode,
   ) {
-    const session = this.store.get(id);
-    if (!session) throw Error('会话不存在');
-    if (revoke) {
-      if (managementRevision(session) !== revision) throw Error('会话状态已变化，请刷新审批设置');
-      this.store.approvals.revoke(id);
-      if (this.active.has(id)) this.releaseAfterRun.add(id);
-      else await this.agents[session.agent].release?.(id);
-      this.store.event(
-        id,
-        'system',
-        '已撤销框架临时授权，审批策略与排队设置不变。原生实例内许可需等实例退出。',
-      );
-      return this.approvalPolicyInfo(id);
-    }
-    const previousControl = approvalControlMode(session);
-    if (
-      !frameworkMode &&
-      !revoke &&
-      previousControl === 'risk-based' &&
-      mode === manualApprovalPolicy(session.agent)
-    )
-      frameworkMode = 'manual';
-    const clearAuto = frameworkMode === 'manual' && previousControl === 'risk-based';
-    if (
-      !clearAuto &&
-      (this.active.has(id) ||
-        session.operation ||
-        ['running', 'waiting', 'detached'].includes(session.status))
-    )
-      throw Error('请先结束当前任务或审批，并从原生终端交回后再修改授权');
-    if (managementRevision(session) !== revision) throw Error('会话状态已变化，请刷新审批设置');
-    if (
-      !approvalModes(session.agent).some((m) => m.id === mode) &&
-      !(revoke && mode === 'auto-allow')
-    )
-      throw Error('此 Agent 不支持所选审批策略');
-    if (
-      frameworkMode === 'native' &&
-      mode !== 'native' &&
-      !this.approvalPolicyInfo(id).nativeModes.some((m) => m.id === mode)
-    )
-      throw Error('请先读取当前 Agent 支持的原生策略；未更改设置');
-    this.store.approvals.revoke(id);
-    if (clearAuto && session.executionPolicy)
-      session.executionPolicy = { ...session.executionPolicy, preset: 'ask' };
-    else delete session.executionPolicy;
-    session.approvalControl = {
-      mode: frameworkMode ?? 'native',
-      revision: (session.approvalControl?.revision ?? 0) + 1,
-    };
-    delete session.nativeApprovalState;
-    if (mode === 'native' && session.agent !== 'codex' && session.agent !== 'traecli')
-      delete session.approvalPolicy;
-    else session.approvalPolicy = mode;
-    if (clearAuto) session.approvalPolicy = manualApprovalPolicy(session.agent);
-    if (session.pendingExecutionPolicy) {
-      session.executionPolicyQueueResult = {
-        id: session.pendingExecutionPolicy.id,
-        state: 'superseded',
-        message: '排队的执行策略已被新的审批设置替换。',
-      };
-      delete session.pendingExecutionPolicy;
-    }
-    this.store.save(session);
-    this.store.event(
-      id,
-      'system',
-      '已修改本会话审批策略：' + mode + '；原临时授权已清除，仅影响此 session。',
-    );
-    if (!this.active.has(id)) await this.agents[session.agent].release?.(id);
-    this.controls.refresh(id);
-    return this.approvalPolicyInfo(id);
+    return this.policies.setApprovalPolicy(id, mode, revision, revoke, frameworkMode);
   }
   interactions(): Interaction[] {
-    return [...this.pending.values()]
-      .filter(({ request }) => !this.questions.has(request.id))
-      .map(({ request }) => {
-        const view: Interaction = { ...request, approvalEvidence: undefined };
-        if (
-          view.futureTurnChoice &&
-          (this.store.get(view.sessionId)?.pendingExecutionPolicy ||
-            view.futureTurnChoice.epoch !== this.store.approvals.control(view.sessionId).epoch)
-        )
-          delete view.futureTurnChoice;
-        if (
-          view.approvalOffer &&
-          view.approvalOffer.epoch !== this.store.approvals.control(view.sessionId).epoch
-        ) {
-          delete view.approvalOffer;
-          view.approvalOptions = view.approvalOptions?.filter(
-            (o) => o.id !== 'session' && o.id !== 'class',
-          );
-        }
-        return view;
-      });
+    return this.interaction.interactions();
   }
-  private trackInteraction(job: Promise<void>): void {
-    const settled = job
-      .catch(() => {
-        console.error('Interaction delivery failed');
-      })
-      .finally(() => this.interactionJobs.delete(settled));
-    this.interactionJobs.add(settled);
+  private steerTarget(id: string) {
+    const active = this.active.get(id);
+    if (!active?.steerRunId || active.controller.signal.aborted || this.relay.locked(id)) return;
+    const session = this.store.get(id);
+    if (!session || session.status !== 'running' || session.operation || session.stopped) return;
+    if (this.interaction.hasPending(id)) return;
+    const job = session.taskId ? this.tasks.steeringTarget(id) : undefined;
+    if (session.taskId && !job) return;
+    return { active, session, job, runId: active.steerRunId };
   }
+
+  // Only advertise ordinary turns after the native adapter accepts the initial input.
+  steerableRuns() {
+    const runs: Record<string, string> = {};
+    for (const id of this.active.keys()) {
+      const target = this.steerTarget(id);
+      if (target) runs[id] = target.runId;
+    }
+    return runs;
+  }
+
+  async steerUser(
+    sessionId: string,
+    runId: string,
+    text: string,
+    key: string,
+    onAttempt: () => void,
+  ) {
+    if (this.closing) throw Error('服务正在关闭');
+    if (!text.trim() || Buffer.byteLength(text) > 256_000) throw Error('请输入 256 KB 以内的文本');
+    const target = this.steerTarget(sessionId);
+    if (target?.runId !== runId) return false;
+    const { session, active, job } = target;
+    if (!this.authorized({ id: key, text, route: session.route })) throw Error('会话权限已变化');
+    const agent = this.agents[session.agent];
+    if (!agent.steer) return false;
+    if (job && this.store.taskJobByKey(job.taskId + ':user:' + key)) return false;
+    onAttempt();
+    if (!(await agent.steer(session, text, active.controller.signal))) return false;
+    // A late acknowledgement belongs to the original run, even if it has just ended.
+    this.store.atomic(() => {
+      this.store.event(sessionId, 'user', text);
+      if (job) this.tasks.recordSteer(job, text, key);
+    });
+    active.deadline?.activity('Agent 已接收追加消息');
+    this.controls.refresh(sessionId);
+    return true;
+  }
+
   submit(
     sessionId: string,
     text: string,
@@ -2134,7 +1841,7 @@ export class Manager {
           continue;
         if (
           !/^\/tab(?:\s|$)/.test(message.text) &&
-          (this.active.size >= this.config.maxConcurrentRuns ||
+          (!this.hasRunCapacity() ||
             [...this.active.keys()].some(
               (id) => this.store.get(id)?.routeKey === routeKey(message.route),
             ))
@@ -2197,7 +1904,7 @@ export class Manager {
         current &&
         message.route.platform === 'lark' &&
         !message.attachments?.length &&
-        this.answerAsyncText(current, message.text)
+        this.interaction.answerAsyncText(current, message.text)
       ) {
         await this.send(message, '回答已提交到原会话。', current.id);
         return;
@@ -2394,9 +2101,10 @@ export class Manager {
           let decision,
             receivedDecision = false;
           try {
+            const limit = this.concurrencyLimit();
             if (
               this.routerUnavailableUntil > Date.now() ||
-              this.routingActive > this.config.maxConcurrentRuns
+              (limit !== null && this.routingActive > limit)
             )
               throw Error('分类入口降级中');
             const timeout = AbortSignal.timeout(10_000),
@@ -2865,13 +2573,15 @@ export class Manager {
       throw new Error('会话已交给原生终端。退出 CLI 后发送 /tab attach 再继续。');
     if (this.active.has(session.id))
       throw new Error('当前会话仍在运行。可用 /tab stop 中断，完成后再发送下一条消息。');
-    if (this.active.size >= this.config.maxConcurrentRuns)
-      throw new Error('已达到并发上限，请稍后重试。');
-    this.cancelAsyncQuestions(session.id);
+    if (!this.hasRunCapacity())
+      throw new Error(
+        `已达到并发上限（当前运行 ${this.active.size}/${this.concurrencyLimit()}），请稍后重试或调大 maxConcurrentRuns。`,
+      );
+    this.interaction.cancelAsyncQuestions(session.id);
     if (!session.title && !message.topicUpdateId) {
       session.title = taskTitle(message.text);
       if (session.ownedTopicRoot)
-        this.trackInteraction(
+        this.interaction.trackInteraction(
           this.channels
             .get(session.route.account)
             ?.renameTopic?.(session, sessionName(session))
@@ -2892,17 +2602,22 @@ export class Manager {
     entry.promise = (async () => {
       let outcome: TaskTurnOutcome = 'failed';
       try {
+        if (persisted.pendingSettings) {
+          this.applyPendingSettings(session.id);
+          session.settings = persisted.pendingSettings.settings;
+          delete session.modelFallback;
+        }
         const pendingRelease = this.releasing.get(session.id);
         if (pendingRelease) await pendingRelease.catch(() => {});
         if (persisted.pendingExecutionPolicy)
-          await this.applyPendingExecutionPolicy(session.id, ownsTurn);
+          await this.policies.applyPendingExecutionPolicy(session.id, ownsTurn);
         if (!controller.signal.aborted) outcome = await this.execute(session, message, controller);
       } finally {
         try {
           // Keep this session reserved until the pending change is persisted;
           // task jobs, topic updates and inbox messages cannot start ahead of it.
           if (this.store.get(session.id)?.pendingExecutionPolicy)
-            await this.applyPendingExecutionPolicy(session.id, ownsTurn);
+            await this.policies.applyPendingExecutionPolicy(session.id, ownsTurn);
         } finally {
           const active = this.active.get(session.id);
           const nextJobId = active?.nextJobId;
@@ -2923,7 +2638,7 @@ export class Manager {
             this.save(last);
           }
           this.questions.ended(session.id);
-          this.active.delete(session.id);
+          this.finishActive(session.id);
           void this.resumeInbox();
           this.controls.refresh(session.id);
           if (this.store.get(session.id)?.status !== 'idle') outcome = 'failed';
@@ -2961,7 +2676,7 @@ export class Manager {
     message: Incoming,
     controller: AbortController,
   ): Promise<TaskTurnOutcome> {
-    message = this.sessionOrigin(session, message);
+    message = this.interaction.sessionOrigin(session, message);
     session.channelContext = this.channelContext(
       { route: session.route, direct: message.direct },
       session.channelContext,
@@ -3034,7 +2749,10 @@ export class Manager {
       },
     );
     const activeTurn = this.active.get(session.id);
-    if (activeTurn) activeTurn.deadline = deadline;
+    if (activeTurn) {
+      activeTurn.deadline = deadline;
+      activeTurn.run = { startedAt: run.startedAt, tools: new Map() };
+    }
     const isCurrentStage = () =>
       !controller.signal.aborted &&
       this.active.get(session.id)?.controller === controller &&
@@ -3137,46 +2855,48 @@ export class Manager {
             if (!isCurrentStage()) throw Error('本轮已结束');
             const id = 'isolated-' + randomUUID();
             const resume = deadline.waitForInput();
-            const answer = await this.ask(
-              session,
-              message,
-              {
-                kind: 'approval',
-                title: '隔离测试',
-                approvalRunId: run.runId,
-                detail: JSON.stringify(
-                  {
-                    image: testConfig.image,
-                    files: testConfig.files,
-                    framework: testConfig.framework,
-                    input,
-                    hash,
-                  },
-                  null,
-                  2,
-                ),
-                approvalSummary: {
-                  operation: '隔离测试 · ' + testConfig.framework,
-                  facts: [
-                    { label: '测试目标', value: input.target ?? '全部清单内测试' },
+            const answer = await this.interaction
+              .ask(
+                session,
+                message,
+                {
+                  kind: 'approval',
+                  title: '隔离测试',
+                  approvalRunId: run.runId,
+                  detail: JSON.stringify(
                     {
-                      label: '副本',
-                      value: testConfig.files.length + ' 个文件 · 禁网 · 无宿主挂载',
+                      image: testConfig.image,
+                      files: testConfig.files,
+                      framework: testConfig.framework,
+                      input,
+                      hash,
                     },
-                  ],
+                    null,
+                    2,
+                  ),
+                  approvalSummary: {
+                    operation: '隔离测试 · ' + testConfig.framework,
+                    facts: [
+                      { label: '测试目标', value: input.target ?? '全部清单内测试' },
+                      {
+                        label: '副本',
+                        value: testConfig.files.length + ' 个文件 · 禁网 · 无宿主挂载',
+                      },
+                    ],
+                  },
+                  approvalEvidence: {
+                    agent: session.agent,
+                    nativeRequestId: id,
+                    kind: 'command',
+                    cwd: session.workspace,
+                    isolatedRunner: digest,
+                    input: { hash, selection: input },
+                  },
                 },
-                approvalEvidence: {
-                  agent: session.agent,
-                  nativeRequestId: id,
-                  kind: 'command',
-                  cwd: session.workspace,
-                  isolatedRunner: digest,
-                  input: { hash, selection: input },
-                },
-              },
-              controller.signal,
-              delivery,
-            ).finally(resume);
+                controller.signal,
+                delivery,
+              )
+              .finally(resume);
             if (!isCurrentStage() || !('allow' in answer) || !answer.allow)
               throw Error('本轮隔离测试未获允许');
             const result = await executeIsolatedTests(testConfig, snapshot, controller.signal);
@@ -3204,7 +2924,7 @@ export class Manager {
             !value ||
             !this.active.has(session.id) ||
             this.active.get(session.id)!.controller.signal.aborted ||
-            this.closing ||
+            this.routingAbort.signal.aborted ||
             this.store.current(value.route)?.id !== value.id ||
             !this.authorized({ id: '', text: '', route: value.route })
           )
@@ -3266,7 +2986,8 @@ export class Manager {
         text,
         handoffs: this.reports.references(session),
       };
-      this.store.event(
+      const agentToolEvents = new Map<string, number>();
+      const inputEvent = this.store.event(
         session.id,
         'agent_input',
         JSON.stringify({ ...inputSnapshot, status: 'prepared' }),
@@ -3280,10 +3001,17 @@ export class Manager {
         if (!isCurrentStage() || accepted) return;
         deadline.activity('Agent 已接收请求');
         accepted = true;
+        if (
+          activeTurn &&
+          this.agents[session.agent].steer &&
+          !message.taskCoordination &&
+          !message.topicUpdateId &&
+          !message.notifyEntry
+        )
+          activeTurn.steerRunId = run.runId;
         receipt = { ...receipt, nativeId: receipt.nativeId ?? session.nativeId };
-        const event = this.store.event(
-          session.id,
-          'agent_input',
+        this.store.updateEvent(
+          inputEvent.id,
           JSON.stringify({
             ...submittedInput,
             nativeId: receipt.nativeId ?? session.nativeId,
@@ -3291,7 +3019,7 @@ export class Manager {
             receipt,
           }),
         );
-        this.relay.submitted(session.id, run.stageId, run.runId, event.id, receipt);
+        this.relay.submitted(session.id, run.stageId, run.runId, inputEvent.id, receipt);
         this.controls.refresh(session.id);
       };
       this.reportReadHandlers.set(session.id, (reportId) => {
@@ -3356,16 +3084,15 @@ export class Manager {
             );
           },
           input: (value) => {
-            if (!isCurrentStage()) return;
+            if (!isCurrentStage() || accepted) return;
             submittedInput = {
               ...inputSnapshot,
               ...value,
               model: session.settings?.model ?? session.executionConfig?.model,
               provider: session.settings?.provider ?? session.executionConfig?.provider,
             };
-            this.store.event(
-              session.id,
-              'agent_input',
+            this.store.updateEvent(
+              inputEvent.id,
               JSON.stringify({ ...submittedInput, status: 'sending' }),
             );
           },
@@ -3405,16 +3132,13 @@ export class Manager {
           },
           approvalResult: (nativeRequestId, state) => {
             if (!isCurrentStage()) return;
-            const record = this.store.approvals
-              .records(session.id)
-              .find(
-                (r) =>
-                  r.data.nativeRequestId === nativeRequestId &&
-                  r.data.stageId === run.stageId &&
-                  r.data.runId === run.runId &&
-                  r.data.nativeId === session.nativeId,
-              );
-            if (record) this.store.approvals.native(String(record.id), state);
+            this.store.approvals.markNativeAcceptedByRequest(
+              session.id,
+              run.stageId,
+              run.runId,
+              nativeRequestId,
+              { nativeId: session.nativeId, state },
+            );
           },
           nativeId: (id) => {
             if (!isCurrentStage()) return;
@@ -3456,23 +3180,27 @@ export class Manager {
           tool: (event) => {
             if (!isCurrentStage()) return;
             deadline.tool(event);
-            event = sanitizeToolActivity(event, Infinity);
-            this.store.event(
-              session.id,
-              'agent_tool',
-              JSON.stringify({ runId: run.runId, ...event }),
-            );
-            if (event.status === 'completed' || event.status === 'failed') {
-              for (const record of this.store.approvals.records(session.id))
-                if (
-                  record.data.toolId === event.id &&
-                  record.data.stageId === run.stageId &&
-                  record.data.runId === run.runId &&
-                  record.decision
-                )
-                  this.store.approvals.native(record.id, 'native_accepted');
-            }
-            progress.record(event);
+            const id = agentToolEvents.get(event.id);
+            const previous = id === undefined ? undefined : this.store.eventById(session.id, id);
+            const prior = previous && JSON.parse(previous.text);
+            if (prior && !isPendingTool(prior) && isPendingTool(event)) return;
+            const tool = storedToolActivity(event, this.blobs, prior);
+            if (tool.status === 'running') activeTurn?.run?.tools.set(tool.id, tool.name);
+            else activeTurn?.run?.tools.delete(tool.id);
+            const payload = JSON.stringify({ ...tool, runId: run.runId });
+            if (id === undefined)
+              agentToolEvents.set(event.id, this.store.event(session.id, 'agent_tool', payload).id);
+            else this.store.updateEvent(id, payload);
+            if (event.status === 'completed' || event.status === 'failed')
+              this.store.approvals.markNativeAcceptedByTool(
+                session.id,
+                run.stageId,
+                run.runId,
+                event.id,
+              );
+            // Pass only bounded, redacted fields to cards, without external file references.
+            const { inputBlob: _input, outputBlob: _output, ...display } = tool;
+            progress.record(display);
           },
           plan: (value) => {
             if (!isCurrentStage()) return;
@@ -3506,13 +3234,9 @@ export class Manager {
               return existing.promise;
             }
             const resume = deadline.waitForInput();
-            const promise = this.ask(
-              session,
-              message,
-              { ...request, approvalRunId: run.runId },
-              signal,
-              delivery,
-            ).finally(resume);
+            const promise = this.interaction
+              .ask(session, message, { ...request, approvalRunId: run.runId }, signal, delivery)
+              .finally(resume);
             if (nativeRequestId) approvalReplies.set(nativeRequestId, { signature, promise });
             return promise;
           },
@@ -3521,7 +3245,7 @@ export class Manager {
                 askAsync: (request: Omit<Interaction, 'id' | 'sessionId' | 'createdAt'>) => {
                   if (!isCurrentStage()) return;
                   hasAsyncQuestion = true;
-                  this.askAsync(session, message, request, delivery);
+                  this.interaction.askAsync(session, message, request, delivery);
                 },
               }
             : {}),
@@ -3602,7 +3326,7 @@ export class Manager {
       if (!chunks.length && !hasAsyncQuestion) await this.send(message, response, session.id);
     } catch (error) {
       deadline.close();
-      this.cancelAsyncQuestions(session.id);
+      this.interaction.cancelAsyncQuestions(session.id);
       rejectedBeforeSubmission = error instanceof AgentPreflightError;
       const interrupted = controller.signal.aborted;
       const cause = interrupted ? controller.signal.reason : error;
@@ -3649,7 +3373,7 @@ export class Manager {
       // Clear unresolved interaction promises even if an adapter exited unexpectedly.
       controller.abort(new Error('本轮已结束'));
       this.store.approvals.endRun(session.id, run.runId);
-      if (this.releaseAfterRun.delete(session.id))
+      if (this.policies.consumeRelease(session.id))
         await this.agents[session.agent].release?.(session.id);
       this.save(session);
     }
@@ -3793,7 +3517,8 @@ export class Manager {
       return;
     }
     const channel = this.channels.get(message.route.account);
-    if (!channel?.sendManagement) return this.send(message, text, sessionId);
+    if (!channel?.sendManagement || !channelCapabilities(channel).managementCards)
+      return this.send(message, text, sessionId);
     const adminAvailable = this.canAdmin(message);
     if (adminOnlyAction(action) && !adminAvailable) return this.adminDenied(message);
     const scope = managementScope(action, adminAvailable),
@@ -3929,673 +3654,9 @@ export class Manager {
       );
     }
   }
-  private cancelAsyncQuestions(id: string): void {
-    for (const pending of this.pending.values())
-      if (pending.request.sessionId === id && pending.request.mode === 'async') pending.cancel();
-  }
-  private answerAsyncText(session: Session, text: string): boolean {
-    const pending = this.interactions().filter(
-      (r) => r.sessionId === session.id && r.mode === 'async',
-    );
-    if (pending.length !== 1 || pending[0]!.questions?.length !== 1) return false;
-    const request = pending[0]!,
-      question = request.questions![0]!,
-      value = text.trim();
-    const index = /^(?:选|选择)?\s*([1-9]\d*)[。.!！]?$/.exec(value);
-    const answer =
-      question.options?.find((o) => o === value) ??
-      (index ? question.options?.[Number(index[1]) - 1] : undefined);
-    if (!answer) return false;
-    this.answer(session.id, request.id, { answers: { [question.id]: [answer] } });
-    return true;
-  }
-  private sessionOrigin(session: Session, message: Incoming): Incoming {
-    return {
-      ...message,
-      route: session.route,
-      ...(session.route.platform === 'lark'
-        ? { replyTo: session.route.thread.startsWith('om_') ? session.route.thread : undefined }
-        : {}),
-      sessionAnchor: virtualSessions(session.route),
-    };
-  }
-  private askAsync(
-    session: Session,
-    message: Incoming,
-    request: Omit<Interaction, 'id' | 'sessionId' | 'createdAt'>,
-    delivery: Promise<void>,
-  ): void {
-    if (request.kind !== 'question') throw new Error('异步交互只支持提问。');
-    message = this.sessionOrigin(session, message);
-    const origin = this.active.get(session.id),
-      nativeId = session.nativeId,
-      workspace = session.workspace,
-      revision = session.settingsRevision;
-    const response = this.ask(
-      session,
-      message,
-      { ...request, mode: 'async' },
-      this.routingAbort.signal,
-      delivery,
-    );
-    this.trackInteraction(
-      (async () => {
-        let answer: Answer;
-        try {
-          answer = await response;
-        } catch {
-          return;
-        } // Expiry/cancellation does not stop background analysis.
-        try {
-          if (!('answers' in answer)) throw new Error('回答格式无效');
-          const text = (request.questions ?? [])
-            .map((q) => `${q.question}\n用户回答：${(answer.answers[q.id] ?? []).join('、')}`)
-            .join('\n\n');
-          const valid = () => {
-            const latest = this.store.get(session.id);
-            if (
-              this.closing ||
-              !latest ||
-              latest.nativeId !== nativeId ||
-              latest.workspace !== workspace ||
-              latest.settingsRevision !== revision ||
-              ['closed', 'detached', 'interrupted', 'error'].includes(latest.status) ||
-              !this.authorized(message)
-            )
-              throw new Error('原会话状态已变化');
-            const active = this.active.get(session.id);
-            if (active && active !== origin) throw new Error('原会话已有新的任务');
-            if (
-              origin?.controller.signal.aborted &&
-              errorMessage(origin.controller.signal.reason) !== '本轮已结束'
-            )
-              throw new Error('原任务已停止');
-            return latest;
-          };
-          let latest = valid();
-          if (origin && this.active.get(session.id) === origin) {
-            if (await this.agents[session.agent].steer!(latest, text, this.routingAbort.signal)) {
-              this.store.event(session.id, 'user', text);
-              this.store.event(
-                session.id,
-                'async_answer_delivered',
-                '已向原生会话当前轮提交回答。',
-              );
-              return;
-            }
-            await origin.promise;
-            latest = valid();
-          }
-          // Only a confirmed idle turn may start a continuation, in the same native thread.
-          if (latest.taskId) this.tasks.enqueueUser(latest.id, text, randomUUID());
-          else this.start(latest, { ...message, id: randomUUID(), text, attachments: undefined });
-        } catch {
-          this.store.event(
-            session.id,
-            'delivery_error',
-            '异步回答未确认送达原生会话；未自动重试。',
-          );
-          await this.send(
-            message,
-            '这次回答未确认送达原会话，未自动重试。请查看会话状态，再重新说明你的选择。',
-            session.id,
-          );
-        }
-      })(),
-    );
-  }
-  private ask(
-    session: Session,
-    message: Incoming,
-    request: Omit<Interaction, 'id' | 'sessionId' | 'createdAt'>,
-    signal: AbortSignal,
-    beforeDelivery?: Promise<void>,
-  ): Promise<Answer> {
-    signal.throwIfAborted();
-    if (
-      request.kind === 'question' &&
-      (!request.questions?.length ||
-        new Set(request.questions.map((q) => q.id)).size !== request.questions.length)
-    )
-      throw new Error('Agent 返回了空问题或重复的问题 ID，请使用原生终端。');
-    const task = this.tasks.forSession(session.id);
-    const interactionMessage = this.sessionOrigin(session, message);
-    const canAuto = supportsAutoApproval(session.agent, request);
-    const currentApprovalSession = this.store.get(session.id) ?? session;
-    const now = Date.now();
-    const interaction: Interaction = {
-      ...request,
-      ...(request.kind === 'approval' && !request.approvalContext
-        ? { approvalContext: approvalPolicyContext(session.agent, selectedApprovalPolicy(session)) }
-        : {}),
-      ...(task?.parentId ? { title: `${task.title} · ${request.title}` } : {}),
-      id: randomUUID(),
-      sessionId: session.id,
-      createdAt: now,
-      expiresAt: Math.min(now + this.config.interactionTimeoutMs, request.expiresAt ?? Infinity),
-    };
-    if (request.kind === 'approval') {
-      const assessed = this.approvals.inspect(currentApprovalSession, interaction);
-      interaction.approvalRisk = assessed.risk;
-      const control = this.store.approvals.control(session.id);
-      const mode = approvalControlMode(currentApprovalSession);
-      if (mode === 'risk-based' || control.paused)
-        interaction.approvalContext = {
-          label: control.paused ? '框架自动批准已暂停' : '风险分级自动',
-          description: '仅处理原生上送的审批。更改策略不会批准已有请求。',
-        };
-      interaction.approvalBoundary = assessed.boundary;
-      const risk = assessed.risk;
-      interaction.approvalOptions = approvalOptions(interaction).filter(
-        (o) =>
-          o.id !== 'class' &&
-          o.id !== 'auto' &&
-          (o.id !== 'session' ||
-            (mode === 'native' &&
-              !control.paused &&
-              !this.releaseAfterRun.has(session.id) &&
-              eligibleApproval(risk) &&
-              risk.automatic &&
-              !!risk.scope &&
-              ['codex', 'traecli'].includes(session.agent))),
-      );
-      if (
-        canAuto &&
-        eligibleApproval(risk) &&
-        risk.scope &&
-        this.approvals.reuseEnabled(currentApprovalSession, risk) &&
-        interaction.approvalRunId &&
-        !control.paused &&
-        (mode !== 'risk-based' || !risk.automatic)
-      ) {
-        interaction.approvalOffer = { id: randomUUID(), epoch: control.epoch };
-        interaction.approvalOptions.push({
-          id: 'class',
-          label: '本轮允许此类',
-          description:
-            '允许当前操作及之后的新请求。' +
-            risk.scope.label +
-            '，本轮结束或 4 小时后失效，可随时撤销。',
-        });
-      }
-      if (interaction.approvalOptions.some((o) => o.id === 'session'))
-        interaction.approvalOffer ??= { id: randomUUID(), epoch: control.epoch };
-      const automatic = this.approvals.automatic(currentApprovalSession, interaction);
-      if (automatic) {
-        this.store.atomic(() => {
-          this.approvals.decide(
-            currentApprovalSession,
-            interaction,
-            { allow: true },
-            automatic.source,
-            automatic.grantId,
-          );
-          this.store.event(
-            session.id,
-            'interaction',
-            JSON.stringify({ ...interaction, approvalEvidence: undefined }),
-          );
-          this.store.event(
-            session.id,
-            'decision',
-            JSON.stringify({
-              id: interaction.id,
-              answer: { allow: true },
-              automatic: true,
-              source: automatic.source,
-              risk: interaction.approvalRisk,
-              grantId: automatic.grantId,
-            }),
-          );
-          this.store.event(
-            session.id,
-            'interaction_closed',
-            JSON.stringify({
-              id: interaction.id,
-              kind: 'approval',
-              status: 'allowed',
-              scope: 'once',
-              automatic: true,
-            }),
-          );
-        });
-        return Promise.resolve({ allow: true });
-      }
-      if (interaction.approvalRunId && !control.paused) {
-        const grants = this.store.approvals.list(session.id, assessed.boundary);
-        if (grants.length) {
-          const reason =
-            interaction.approvalEvidence?.extraPermissions ||
-            interaction.approvalEvidence?.kind === 'network'
-              ? '本次还申请额外权限，已有授权不包含这些权限。'
-              : risk.scope && grants.some((g) => g.category === risk.category)
-                ? '目标目录或操作范围与已有授权不同。'
-                : '本轮已有授权未覆盖本次操作。';
-          const summary = interaction.approvalSummary ?? {
-            operation: interaction.title,
-            facts: [],
-          };
-          interaction.approvalSummary = {
-            ...summary,
-            caution: [reason, summary.caution].filter(Boolean).join(' '),
-          };
-        }
-      }
-      delete interaction.futureTurnChoice;
-      if (
-        !control.paused &&
-        !currentApprovalSession.pendingExecutionPolicy &&
-        ['codex', 'traecli'].includes(currentApprovalSession.agent) &&
-        mode !== 'native' &&
-        interaction.approvalRunId &&
-        !interaction.elicitation
-      ) {
-        const receipt = this.approvalPolicyInfo(session.id).nativeState;
-        const boundary =
-          receipt?.sandbox === 'readOnly'
-            ? 'read-only'
-            : receipt?.sandbox === 'workspaceWrite'
-              ? 'workspace'
-              : undefined;
-        if (
-          boundary &&
-          receipt?.policy === 'on-request' &&
-          receipt.reviewer === 'user' &&
-          this.store.approvals.firstPolicyPrompt(session.id, interaction.id)
-        ) {
-          interaction.futureTurnChoice = { boundary, epoch: control.epoch };
-          interaction.approvalContext = {
-            label: interaction.approvalContext?.label ?? '按需确认',
-            description:
-              (interaction.approvalContext?.description ?? '') +
-              ' 可单独设置本会话后续轮次的审批策略，聊天中使用 /tab approval execution-menu。',
-          };
-        }
-      }
-      this.store.approvals.state(interaction.id, 'awaiting_human');
-    }
-    if (request.mode !== 'async') {
-      session.status = 'waiting';
-      this.save(session);
-    }
-    this.store.event(
-      session.id,
-      'interaction',
-      JSON.stringify({ ...interaction, approvalEvidence: undefined }),
-    );
-    this.controls.refresh(session.id);
-    return new Promise((resolve, reject) => {
-      let delivery: InteractionDelivery | undefined, finished: string | undefined;
-      const closeCard = () => {
-        if (delivery && finished)
-          this.trackInteraction(
-            (async () => {
-              try {
-                await delivery!.close(finished!);
-                this.store.event(
-                  session.id,
-                  'interaction_card_synced',
-                  JSON.stringify({ id: interaction.id, status: finished }),
-                );
-              } catch (error) {
-                // Only a sanitized diagnostic produced by the Lark updater may be recorded.
-                const detail =
-                  error instanceof Error &&
-                  /^卡片状态同步失败（(?:飞书错误码 -?\d+|HTTP \d+|网络 [A-Z_]+|原因未确认)；尝试 [1-3] 次）$/.test(
-                    error.message,
-                  )
-                    ? error.message
-                    : '卡片状态更新失败';
-                this.store.event(
-                  session.id,
-                  'delivery_error',
-                  JSON.stringify({
-                    id: interaction.id,
-                    operation: 'interaction_card_sync',
-                    detail,
-                  }),
-                );
-                if (!finished!.includes('超时'))
-                  await this.send(
-                    interactionMessage,
-                    `【tab-ai · 卡片状态同步提示】\n${request.kind === 'approval' ? '审批' : '提问'}编号：${interaction.id.slice(0, 8)}\n${finished}。\n原卡片状态未确认更新，旧按钮已失效，请勿重复操作。${request.kind === 'approval' ? '审批结果已记录；是否执行成功请查看工具执行记录。' : ''}`,
-                    session.id,
-                  );
-              }
-            })(),
-          );
-      };
-      const finish = (answer?: Answer, error?: Error) => {
-        if (finished) return;
-        const timedOut = error instanceof InteractionTimeoutError;
-        finished = timedOut
-          ? request.kind === 'approval'
-            ? '审批已超时，未批准'
-            : '提问已超时，未提交回答'
-          : error
-            ? request.mode === 'async'
-              ? '问题已结束，未自动代答'
-              : '已结束，未自动批准'
-            : answer && 'allow' in answer
-              ? approvalDecisionText(answer)
-              : answer && 'answers' in answer && answer.action === 'decline'
-                ? '已拒绝本次请求'
-                : answer && 'answers' in answer && answer.action === 'cancel'
-                  ? '已取消本次请求'
-                  : '回答已提交';
-        clearTimeout(timer);
-        signal.removeEventListener('abort', abort);
-        this.pending.delete(interaction.id);
-        this.questions.clear(interaction.id);
-        this.store.event(
-          session.id,
-          'interaction_closed',
-          JSON.stringify({
-            id: interaction.id,
-            kind: request.kind,
-            status: timedOut
-              ? 'timed_out'
-              : error
-                ? 'cancelled'
-                : answer && 'allow' in answer
-                  ? answer.cancel
-                    ? 'cancelled'
-                    : answer.allow
-                      ? 'allowed'
-                      : 'denied'
-                  : answer && 'answers' in answer && answer.action === 'decline'
-                    ? 'denied'
-                    : answer && 'answers' in answer && answer.action === 'cancel'
-                      ? 'cancelled'
-                      : 'answered',
-            ...(answer && 'allow' in answer ? { scope: answer.scope ?? 'once' } : {}),
-          }),
-        );
-        if (request.kind === 'approval' && error)
-          this.store.approvals.state(interaction.id, timedOut ? 'timed_out' : 'cancelled');
-        closeCard();
-        if (timedOut) {
-          this.store.event(
-            session.id,
-            'interaction_timeout',
-            JSON.stringify({
-              id: interaction.id,
-              kind: interaction.kind,
-              notificationSessionId: session.id,
-            }),
-          );
-          // Independent of model completion and card update: WeCom cannot patch a
-          // card proactively, and a failed/late card delivery still needs notice.
-          this.trackInteraction(
-            this.send(interactionMessage, interactionTimeoutText(interaction), session.id),
-          );
-        }
-        if (
-          request.mode !== 'async' &&
-          session.status === 'waiting' &&
-          ![...this.pending.values()].some(
-            (p) => p.request.sessionId === session.id && p.request.mode !== 'async',
-          )
-        ) {
-          session.status = 'running';
-          this.save(session);
-        }
-        this.controls.refresh(session.id);
-        if (error) reject(error);
-        else
-          resolve(
-            answer && 'allow' in answer && (answer.scope === 'auto' || answer.scope === 'class')
-              ? { allow: true }
-              : answer!,
-          );
-      };
-      const abort = () => finish(undefined, new Error('交互已取消'));
-      const timer = setTimeout(
-        () => finish(undefined, new InteractionTimeoutError(session.id, request.kind)),
-        Math.max(0, interaction.expiresAt! - Date.now()),
-      );
-      this.pending.set(interaction.id, {
-        request: interaction,
-        settle: (answer) => finish(answer),
-        cancel: () => finish(undefined, new Error('交互已取消')),
-      });
-      const delegated = this.questions.offer(interaction, signal);
-      signal.addEventListener('abort', abort, { once: true });
-      const channel = this.channels.get(interactionMessage.route.account);
-      let openingPolicy = false;
-      this.trackInteraction(
-        (async () => {
-          try {
-            if (delegated) await delegated;
-            if (finished) return;
-            this.continuity.notice(
-              session.id,
-              interaction.kind === 'approval' ? '需要你审批。' : '有一个问题等待回答。',
-              interaction.id,
-            );
-            await beforeDelivery;
-            if (finished) return;
-            if ((await this.batchApprovals(interactionMessage, interaction)) || finished) return;
-            delivery = await channel?.sendInteraction?.(
-              interactionMessage,
-              interaction,
-              (sender, answer) => {
-                if (
-                  sender !== session.route.sender ||
-                  !this.authorized({
-                    ...interactionMessage,
-                    route: { ...interactionMessage.route, sender },
-                  })
-                )
-                  throw new Error('此用户无权回答这个请求。');
-                this.answer(session.id, interaction.id, answer);
-              },
-              interaction.kind === 'approval' && !interaction.elicitation
-                ? {
-                    openExecutionPolicy: async (sender) => {
-                      const valid = () => {
-                        const latest = this.store.get(session.id);
-                        return (
-                          !this.closing &&
-                          !finished &&
-                          !signal.aborted &&
-                          this.pending.has(interaction.id) &&
-                          Date.now() < interaction.expiresAt! &&
-                          sender === session.route.sender &&
-                          latest?.routeKey === session.routeKey &&
-                          latest.route.sender === session.route.sender &&
-                          latest.currentStageId === session.currentStageId &&
-                          latest.agent === session.agent &&
-                          latest.workspace === session.workspace &&
-                          this.authorized({
-                            ...interactionMessage,
-                            route: { ...interactionMessage.route, sender },
-                          })
-                        );
-                      };
-                      if (openingPolicy || !valid()) return;
-                      openingPolicy = true;
-                      try {
-                        const job = this.showExecutionPolicy(
-                          interactionMessage,
-                          session.id,
-                          undefined,
-                          false,
-                          valid,
-                        );
-                        this.trackInteraction(job);
-                        await job;
-                      } finally {
-                        openingPolicy = false;
-                      }
-                    },
-                  }
-                : undefined,
-            );
-            if (delivery && interaction.kind === 'approval')
-              this.store.approvals.notice(
-                session.id,
-                interaction.id,
-                interactionMessage.route.platform,
-                'card',
-                1,
-                'sent',
-              );
-            if (finished) {
-              closeCard();
-              return;
-            }
-            if (delivery) return;
-          } catch {
-            if (finished || delivery) return;
-            if (interaction.kind === 'approval' && channel?.sendInteraction)
-              this.store.approvals.notice(
-                session.id,
-                interaction.id,
-                interactionMessage.route.platform,
-                'card',
-                1,
-                'unknown',
-              );
-            this.store.event(
-              session.id,
-              'delivery_error',
-              '卡片投递失败或结果未知，已改用文字答题方式。',
-            );
-          }
-          await this.send(
-            interactionMessage,
-            interactionText(interaction),
-            session.id,
-            interaction.kind === 'approval' ? { id: interaction.id, count: 1 } : undefined,
-          );
-        })(),
-      );
-    });
-  }
-  private answerFromSession(sessionId: string, id: string, answer: Answer): void {
-    const request = this.pending.get(id)?.request;
-    if (
-      !request ||
-      (request.sessionId !== sessionId && !this.tasks.isAncestor(sessionId, request.sessionId))
-    )
-      throw new Error('请求不属于此任务或其子任务');
-    this.answer(request.sessionId, id, answer);
-  }
   answer(sessionId: string, id: string, answer: Answer): void {
-    const pending = this.pending.get(id);
-    if (!pending || pending.request.sessionId !== sessionId)
-      throw new Error('请求不存在、已结束或不属于当前会话。');
-    if (pending.request.expiresAt !== undefined && Date.now() >= pending.request.expiresAt)
-      throw new Error('请求已过期，未自动批准。');
-    validateAnswer(pending.request, answer);
-    const session = this.store.get(sessionId)!;
-    const grantClass = 'allow' in answer && answer.allow && answer.scope === 'class';
-    if (pending.request.kind === 'approval') {
-      this.store.atomic(() => {
-        if (
-          'allow' in answer &&
-          answer.allow &&
-          answer.scope === 'session' &&
-          pending.request.approvalOffer?.epoch !== this.store.approvals.control(sessionId).epoch
-        )
-          throw Error('授权已失效，请刷新后仅处理本次请求。');
-        this.approvals.decide(session, pending.request, answer, 'human');
-        if (grantClass) {
-          const risk = pending.request.approvalRisk;
-          const { approvalRunId, approvalOffer } = pending.request;
-          if (
-            !risk?.scope ||
-            !eligibleApproval(risk) ||
-            !risk.category ||
-            !approvalRunId ||
-            !approvalOffer ||
-            approvalOffer.epoch !== this.store.approvals.control(session.id).epoch
-          )
-            throw Error('授权已失效，请刷新后仅处理本次请求。');
-          this.store.approvals.grant(
-            session.id,
-            approvalBoundary(session),
-            risk.category,
-            pending.request.id,
-            approvalRunId,
-            risk.scope,
-          );
-        }
-        this.store.event(
-          sessionId,
-          'decision',
-          JSON.stringify({ id, answer, source: 'human', risk: pending.request.approvalRisk }),
-        );
-      });
-    } else {
-      this.store.event(sessionId, 'decision', JSON.stringify({ id, answer }));
-      this.questions.remember(pending.request, answer);
-    }
-    pending.settle(answer);
+    return this.interaction.answer(sessionId, id, answer);
   }
-
-  // Collapse ordinary notifications only. Each RPC retains its own deadline and decision.
-  private batchApprovals(message: Incoming, request: Interaction): Promise<boolean> {
-    const wait = this.config.approvalBatchMs ?? 2000;
-    if (
-      !wait ||
-      message.route.platform === 'local' ||
-      request.kind !== 'approval' ||
-      request.elicitation ||
-      !request.approvalRisk?.scope ||
-      !request.expiresAt ||
-      request.expiresAt - Date.now() < 30000
-    )
-      return Promise.resolve(false);
-    const key = JSON.stringify([
-      request.sessionId,
-      request.approvalRunId,
-      request.approvalBoundary,
-      message.route,
-    ]);
-    return new Promise((resolve) => {
-      let batch = this.approvalBatches.get(key);
-      if (!batch) {
-        batch = [];
-        this.approvalBatches.set(key, batch);
-        setTimeout(() => {
-          this.approvalBatches.delete(key);
-          const live = batch!.filter(
-            ({ request: r }) => this.pending.has(r.id) && r.expiresAt! > Date.now(),
-          );
-          if (live.length > 1) {
-            const details = live.map(({ request: r }) => interactionText(r)).join('\n\n');
-            this.trackInteraction(
-              this.send(
-                message,
-                '有 ' +
-                  live.length +
-                  ' 项待审批，请逐项处理。也可在网页「审批与记录」中查看。\n\n' +
-                  (Buffer.byteLength(details) > 3500
-                    ? '详情较长，请使用 /tab pending 查看全部待办。\n' +
-                      live
-                        .slice(0, 8)
-                        .map(({ request: r }) => '/tab inspect ' + r.id)
-                        .join('\n')
-                    : details),
-                request.sessionId,
-                { id: live[0]!.request.id, count: live.length },
-              ),
-            );
-            this.store.event(
-              request.sessionId,
-              'system',
-              JSON.stringify({ type: 'approval_digest', ids: live.map((x) => x.request.id) }),
-            );
-          }
-          for (const item of batch!) item.finish(live.length > 1);
-        }, wait);
-      }
-      batch.push({ request, finish: resolve });
-    });
-  }
-
   handleTurnWarning(sessionId: string, warningId: string, action: 'extend' | 'stop') {
     const deadline = this.active.get(sessionId)?.deadline;
     const warning = deadline?.alert;
@@ -4618,7 +3679,7 @@ export class Manager {
     this.controls.refresh(sessionId);
   }
 
-  interruptAndContinue(sessionId: string, runningId: string, jobId: string) {
+  interruptAndContinue(sessionId: string, runningId: string, jobId: string, revision?: number) {
     const current = this.active.get(sessionId);
     if (
       this.closing ||
@@ -4630,7 +3691,7 @@ export class Manager {
       this.relay.locked(sessionId)
     )
       throw Error('当前轮已结束或正在切换，请刷新队列。');
-    this.tasks.selectNext(sessionId, runningId, jobId);
+    this.tasks.selectNext(sessionId, runningId, jobId, revision);
     current.nextJobId = jobId;
     current.controller.abort(
       new Error('用户已中断当前轮，准备执行队列中的指定消息。已发生的操作不会回滚。'),
@@ -4653,7 +3714,7 @@ export class Manager {
       this.store.save(session);
     }
     this.topics.pause(sessionId);
-    this.cancelAsyncQuestions(sessionId);
+    this.interaction.cancelAsyncQuestions(sessionId);
     this.interruptRun(sessionId, new Error('用户已中断任务'));
   }
   resetInfo(id: string) {
@@ -4700,8 +3761,7 @@ export class Manager {
       delete latest.tokenLedger;
       delete latest.contextUsageInvalidated;
       delete latest.lastCompactionTokens;
-      delete latest.codexTaskTools;
-      delete latest.traecliTaskTools;
+      for (const agent of appServerAgents) clearAdapterState(latest, agent, 'taskTools');
       delete latest.pendingAttachments;
       delete latest.pendingAttachmentRequest;
       delete latest.pendingInitialTask;
@@ -4715,7 +3775,7 @@ export class Manager {
         latest.approvalPolicy = manualApprovalPolicy(latest.agent);
       if (latest.status !== 'closed') latest.status = 'idle';
       this.store.save(latest);
-      this.cancelAsyncQuestions(id);
+      this.interaction.cancelAsyncQuestions(id);
       this.store.event(
         id,
         'context_reset',
@@ -4735,7 +3795,7 @@ export class Manager {
     }
     this.store.approvals.revoke(id);
     const fresh = this.store.resetSession(current);
-    this.cancelAsyncQuestions(id);
+    this.interaction.cancelAsyncQuestions(id);
     this.closedSessions.add(id);
     this.closeNotices.delete(id);
     this.controls.refresh(id);
@@ -4763,10 +3823,14 @@ export class Manager {
     );
     return usageInformation(enriched, subtree);
   }
-  usageSummaries() {
-    const sessions = this.store.list().map((s) => this.usage.peek(s));
+  usageSummaries(preloaded: { sessions?: Session[]; catalog?: TaskCatalogEntry[] } = {}) {
+    const sessions = (preloaded.sessions ?? this.store.list()).map((s) => this.usage.peek(s));
     const sessionsById = new Map(sessions.map((s) => [s.id, s]));
-    const subtreeMap = computeSubtreeUsageMap(this.taskCatalog(), sessionsById, false);
+    const subtreeMap = computeSubtreeUsageMap(
+      preloaded.catalog ?? this.taskCatalog({ sessions: preloaded.sessions }),
+      sessionsById,
+      false,
+    );
     return Object.fromEntries(
       sessions.map((session) => [
         session.id,
@@ -4810,8 +3874,10 @@ export class Manager {
       this.receiving.has(session.routeKey)
     )
       throw new Error('请等待当前任务或审批结束，并从原生终端交回后再压缩。');
-    if (this.active.size >= this.config.maxConcurrentRuns)
-      throw new Error('当前执行名额已满，请稍后再压缩。');
+    if (!this.hasRunCapacity())
+      throw new Error(
+        `当前执行名额已满（${this.active.size}/${this.concurrencyLimit()}），请稍后再压缩。`,
+      );
     const usageSession = this.usage.enrich(session);
     const previous = session.status,
       controller = new AbortController(),
@@ -4952,7 +4018,7 @@ export class Manager {
           operation.phase,
         );
     })().finally(() => {
-      if (this.active.get(id) === entry) this.active.delete(id);
+      if (this.active.get(id) === entry) this.finishActive(id);
       this.controls.refresh(id);
     });
     return this.store.get(id)!;
@@ -5043,6 +4109,12 @@ export class Manager {
     this.store.event(id, 'system', `循环控制已确认停止：${loopId}；会话与历史保留。`);
     this.controls.refresh(id);
   }
+  applyTaskAction(
+    action: 'archive' | 'pause' | 'resume' | 'cancel',
+    target: { sessionId?: string; taskId?: string },
+  ): void {
+    applyTaskAction(this, (id) => this.active.has(id), action, target);
+  }
   closeSession(id: string): void {
     const session = this.store.get(id);
     if (!session) throw new Error('会话不存在');
@@ -5068,8 +4140,8 @@ export class Manager {
     session.status = 'closed';
     this.save(session);
     this.reports.cancelPendingParentReports(id);
-    this.cancelAsyncQuestions(id);
-    this.trackInteraction(
+    this.interaction.cancelAsyncQuestions(id);
+    this.interaction.trackInteraction(
       (async () => {
         await this.active.get(id)?.promise;
         await this.releaseRuntime(id, session.agent);
@@ -5086,7 +4158,7 @@ export class Manager {
     const noticeId = randomUUID();
     this.closeNotices.set(id, noticeId);
     const running = this.active.get(id)?.promise;
-    this.trackInteraction(
+    this.interaction.trackInteraction(
       (async () => {
         await running;
         this.reports.capture(report.id);
@@ -5138,7 +4210,9 @@ export class Manager {
       throw new Error('请等待当前任务停止后再恢复。');
     this.closedSessions.delete(id);
     session.status = 'idle';
-    this.save(session);
+    // Scheduled tasks clear their stop flag only after TaskService.resume validates recovery.
+    if (!session.taskId) delete session.stopped;
+    this.store.save(session);
     this.store.bind(session);
     this.closeNotices.delete(id);
     this.store.event(id, 'session_reopened', '会话已恢复，后续输入属于新的执行阶段。');
@@ -5180,7 +4254,7 @@ export class Manager {
       );
     this.settings.invalidateWorkspace(id);
     const updated = this.store.replaceSessionWorkspace(session, workspace);
-    this.cancelAsyncQuestions(id);
+    this.interaction.cancelAsyncQuestions(id);
     this.controls.refresh(id);
     return updated;
   }
@@ -5216,20 +4290,17 @@ export class Manager {
     if (this.relay.locked(sessionId)) throw Error('Agent 正在交接，请完成后再交给终端');
     const session = this.store.get(sessionId);
     if (!session) throw new Error('会话不存在。');
-    if (session.agent === 'opencode' && agentInstructions(session))
-      throw new Error(
-        '此 OpenCode 会话使用通道背景或附加指令；当前原生终端没有等价的逐轮 system 参数。请在 tab-ai 中继续，以保持指令一致。',
-      );
-    if (session.agent === 'agy' && agentInstructions(session))
-      throw new Error(
-        '此 Antigravity CLI 会话使用通道背景或附加指令；当前原生终端没有等价的附加系统提示参数。请在 tab-ai 中继续，以保持指令一致。',
-      );
+    const { resumeWithInstructionsError } = agentDescriptor(session.agent);
+    if (resumeWithInstructionsError && agentInstructions(session))
+      throw new Error(resumeWithInstructionsError);
     if (session.status === 'closed') throw new Error('请先打开会话，再交给原生终端。');
     if (!session.nativeId) throw new Error('会话尚未启动，请先发送一条消息再恢复原生终端。');
     if (this.active.has(session.id)) throw new Error('请先停止任务并等待退出，再切换到原生终端。');
     const command = this.agents[session.agent].resumeCommand(session);
-    this.cancelAsyncQuestions(session.id);
-    this.trackInteraction(Promise.resolve(this.agents[session.agent].release?.(session.id)));
+    this.interaction.cancelAsyncQuestions(session.id);
+    this.interaction.trackInteraction(
+      Promise.resolve(this.agents[session.agent].release?.(session.id)),
+    );
     session.status = 'detached';
     this.save(session);
     this.controls.refresh(session.id);
@@ -6137,9 +5208,14 @@ export class Manager {
             },
           ],
         );
+      } else if (operation === 'retry-report') {
+        const stageId = args[1];
+        if (!stageId) throw Error('请指定接力阶段 ID');
+        this.relay.retryReport(current.id, stageId);
+        return this.sendManagement(message, '已重新排队生成交接报告，请稍后刷新查看。', current.id);
       } else if (operation)
         throw Error(
-          '用法：/tab relay [choose|prepare <agent> [continue]|confirm <阶段ID> [accept-facts]|cancel <阶段ID>]',
+          '用法：/tab relay [choose|prepare <agent> [continue]|confirm <阶段ID> [accept-facts]|retry-report <阶段ID>|cancel <阶段ID>]',
         );
       const view = this.relay.view(current.id),
         preparing = view.stages.find((s) => s.state === 'preparing'),
@@ -6162,6 +5238,16 @@ export class Manager {
           buttons.push({
             label: report.quality === 'generated' ? '确认接力' : '接受事实版报告并接力',
             command: `/tab relay confirm ${preparing.id}${report.quality === 'generated' ? '' : ' accept-facts'}`,
+            mutation: true,
+          });
+        if (
+          report &&
+          (report.state === 'failed' ||
+            (report.state === 'ready' && report.quality !== 'generated'))
+        )
+          buttons.push({
+            label: '重新生成总结',
+            command: `/tab relay retry-report ${preparing.id}`,
             mutation: true,
           });
         if (report)
@@ -6353,24 +5439,25 @@ export class Manager {
           throw new Error('模型设置参数无效，请重新打开 /tab settings。');
         const model = decode(args[1]),
           effort = args[2] === '-' ? undefined : decode(args[2]);
-        this.settings.save(current.id, { model, ...(effort ? { effort } : {}) }, Number(args[3]));
+        const { queued } = this.settings.save(
+          current.id,
+          { model, ...(effort ? { effort } : {}) },
+          Number(args[3]),
+        );
         return reply(
-          `模型设置已保存，下一轮生效；会话和原生上下文保持不变。\n模型：${model}\n思考深度：${effort ?? '原生默认'}`,
+          `模型设置${queued ? '已排队' : '已保存'}，下一轮生效。会话和原生上下文保持不变。\n模型：${model}\n思考深度：${effort ?? '原生默认'}`,
         );
       }
       if (args[0] === 'choose') {
         const model = catalog.models.find((m) => m.id === decode(args[1]));
         if (!model) throw new Error('模型已失效，请重新读取列表。');
         const revision = this.store.get(current.id)?.settingsRevision ?? 0;
-        const blocked =
-          this.active.has(current.id) ||
-          current.operation ||
-          ['running', 'waiting', 'detached'].includes(current.status);
+        const blocked = current.status === 'detached';
         const choices = (
           model.efforts.length ? model.efforts : [{ id: '-', label: '原生默认' }]
         ).map((e) => ({
           label: `保存 · ${e.id === '-' ? '默认' : e.id}`,
-          ...(blocked ? { disabledReason: '当前任务或审批结束，并交回原生终端后才可保存。' } : {}),
+          ...(blocked ? { disabledReason: '请等待退出原生终端，再修改设置。' } : {}),
           command: `/tab settings apply ${encode(model.id)} ${e.id === '-' ? '-' : encode(e.id)} ${revision}`,
           mutation: true,
         }));
@@ -6492,135 +5579,18 @@ export class Manager {
       this.stop(current.id);
       return reply('已请求中断。');
     }
-    if (action === 'approval') {
-      const sub = args[0];
-      if (['pause', 'resume', 'grants', 'revoke'].includes(sub ?? '')) {
-        const info = this.approvalPolicyInfo(current.id);
-        if (sub === 'grants')
-          return reply(
-            (info.automation.paused ? '框架自动批准已暂停。' : '') +
-              (info.grants.map((g) => g.label + ' · /tab approval revoke ' + g.id).join('\n') ||
-                '没有生效的本轮授权。'),
-          );
-        this.controlApprovals(
-          current.id,
-          info.revision,
-          info.automation.epoch,
-          sub as 'pause' | 'resume' | 'revoke',
-          args[1],
-        );
-        return reply(
-          sub === 'pause'
-            ? '已暂停框架自动批准。原生已授权限不受影响。'
-            : sub === 'resume'
-              ? '已恢复框架审批策略，不恢复旧授权。'
-              : '已撤销此授权，独立的分级规则不变。',
-        );
-      }
-      if (sub === 'execution') {
-        if (!args[1] || args.length > 3)
-          throw Error(
-            '用法：/tab approval execution <inherit|ask|risk|native-auto|quiet> [inherit|read-only|workspace|sandbox|unrestricted]',
-          );
-        const policy = executionPolicySchema.parse({
-          preset: args[1],
-          boundary: args[2] ?? 'inherit',
-        });
-        const saved = await this.setExecutionPolicy(
-          current.id,
-          policy,
-          managementRevision(current),
-        );
-        if (saved.pendingExecutionPolicy)
-          return this.send(
-            message,
-            `执行策略已排队：${saved.pendingExecutionLabel}。当前轮和已有审批不变，下一轮开始前应用。`,
-            current.id,
-          );
-      } else if (sub === 'mode') {
-        if (!['risk-based', 'manual', 'native'].includes(args[1] ?? '') || args.length !== 2)
-          throw Error('用法：/tab approval mode risk-based|manual|native');
-        await this.setApprovalPolicy(
-          current.id,
-          args[1] === 'native' ? 'native' : manualApprovalPolicy(current.agent),
-          managementRevision(current),
-          false,
-          args[1] as ApprovalMode,
-        );
-      } else if (sub === 'use') {
-        if (!args[1] || args.length !== 2) throw Error('请选择已读取的原生策略');
-        await this.setApprovalPolicy(
-          current.id,
-          args[1],
-          managementRevision(current),
-          false,
-          'native',
-        );
-      } else if (sub === 'native-options') {
-        if (args.length !== 1) throw Error('用法：/tab approval native-options');
-        try {
-          await this.loadNativeApprovalModes(current.id);
-        } catch {
-          return reply(
-            '无法读取当前原生选项，原设置未改变。可沿用原生配置，或检查原生命令后重试。',
-          );
-        }
-      } else if (sub && !['native-menu', 'execution-menu', 'execution-options'].includes(sub)) {
-        if (args.length !== 1)
-          throw Error('用法：/tab approval [mode|native-menu|native-options|use|clear]');
-        if (sub === 'auto-allow')
-          throw Error('全部自动允许已不再提供，请使用 /tab approval mode risk-based。');
-        await this.setApprovalPolicy(
-          current.id,
-          sub === 'clear' ? selectedApprovalPolicy(current) : sub,
-          managementRevision(current),
-          sub === 'clear',
-        );
-      }
-      const info = this.approvalPolicyInfo(current.id);
-      if (sub === 'execution-options' || sub === 'execution-menu' || sub === 'execution')
-        return this.showExecutionPolicy(
-          message,
-          current.id,
-          sub === 'execution-menu' ? args[1] : undefined,
-          sub === 'execution-options',
-        );
-      if (sub === 'native-menu' || sub === 'native-options') {
-        const actual = info.nativeState;
-        const text = `原生策略 · ${current.agent}\n配置来源：${info.nativeSource === 'inherit' ? '沿用原生' : '本会话指定'}\n原生最近回执：审批 ${actual?.policy ?? '未确认'} · 审查者 ${actual?.reviewer ?? '未上报'} · 沙箱 ${actual?.sandbox ?? '未上报'}\n\n沿用原生无需再选择，不写入全局/项目配置；只有需要修改时，读取本版本支持的选项并保存。本会话指定将在下一轮由原生回执确认。`;
-        return this.sendManagement(message, text, current.id, 'approval', [
-          { label: '沿用原生配置并保存', command: '/tab approval mode native', mutation: true },
-          { label: '读取本版本可选策略', command: '/tab approval native-options' },
-          ...info.nativeModes
-            .filter((m) => m.id !== 'native')
-            .map((m) => ({
-              label: `本会话使用 · ${m.label}`,
-              command: '/tab approval use ' + m.id,
-              mutation: true,
-            })),
-          { label: '返回审批方式', command: '/tab approval' },
-        ]);
-      }
-      return this.sendManagement(
-        message,
-        `本会话审批方式：${info.frameworkModes.find((m) => m.id === info.frameworkMode)?.label}\n\n${info.coverage}\n${info.legacyAuto ? '旧版全部自动允许已停止自动放行，请选择新的审批方式。\n' : ''}\n风险分级自动：仅对符合规则的普通文件读写和固定目录查询自动批准，额外权限、其他命令、高风险及未知请求仍需确认。不自动回答提问和登录授权。人工确认仅针对送达框架的请求。原生策略可直接沿用，或展开本会话指定。授权只在当前 Session 和执行阶段生效，不共享给父子任务。`,
-        current.id,
-        'approval',
-        [
-          { label: '执行策略与范围 · 查看或修改', command: '/tab approval execution-menu' },
-          { label: '风险分级自动', command: '/tab approval mode risk-based', mutation: true },
-          { label: '人工确认', command: '/tab approval mode manual', mutation: true },
-          { label: '原生策略 · 查看或修改', command: '/tab approval native-menu' },
-          { label: '清除本会话临时授权', command: '/tab approval clear', mutation: true },
-        ],
-      );
-    }
+    if (action === 'approval') return this.policies.command(message, current, args, reply);
     if (action === 'approve') {
-      if (!args[0] || !['allow', 'session', 'class', 'deny', 'cancel'].includes(args[1] ?? ''))
-        throw new Error('用法: /tab approve <ID> allow|session|class <授权ID>|deny|cancel');
+      if (
+        !args[0] ||
+        !['allow', 'session', 'class', 'directory', 'deny', 'cancel'].includes(args[1] ?? '')
+      )
+        throw new Error(
+          '用法: /tab approve <ID> allow|session|class <授权ID>|directory <授权ID>|deny|cancel',
+        );
       const answer = approvalAnswer(args[1] as ApprovalAction);
-      if ('allow' in answer && answer.scope === 'class') answer.offerId = args[2];
-      this.answerFromSession(current.id, args[0], answer);
+      if ('allow' in answer && isTurnScope(answer.scope)) answer.offerId = args[2];
+      this.interaction.answerFromSession(current.id, args[0], answer);
       return reply('已提交本次决定。');
     }
     if (action === 'answer') {
@@ -6628,7 +5598,7 @@ export class Manager {
       const payload = /^\/tab\s+answer\s+\S+\s+([\s\S]+)$/.exec(message.text)?.[1];
       if (!payload) throw new Error('缺少问题答案 JSON');
       if (['decline', 'cancel'].includes(payload.trim())) {
-        this.answerFromSession(current.id, args[0], {
+        this.interaction.answerFromSession(current.id, args[0], {
           answers: {},
           action: payload.trim() as 'decline' | 'cancel',
         });
@@ -6644,7 +5614,9 @@ export class Manager {
         )
       )
         throw new Error('答案格式: {"问题ID":["答案"]}');
-      this.answerFromSession(current.id, args[0], { answers: answers as Record<string, string[]> });
+      this.interaction.answerFromSession(current.id, args[0], {
+        answers: answers as Record<string, string[]>,
+      });
       return reply('已提交回答。');
     }
     if (action === 'report') {
@@ -6708,9 +5680,72 @@ export class Manager {
     await Promise.all([...this.active.values()].map((a) => a.promise));
     await Promise.allSettled(this.releasing.values());
   }
-  async close(): Promise<void> {
-    clearInterval(this.relayQueueTimer);
+  private readonly drainWaiters = new Set<() => void>();
+  private finishActive(id: string): void {
+    this.active.delete(id);
+    this.applyPendingSettings(id);
+    if (!this.active.size) for (const drained of this.drainWaiters) drained();
+  }
+  applyRuntimeConfig(
+    fields: RuntimeConfig,
+    channelDefaults: ReadonlyMap<string, string | undefined>,
+  ): void {
+    if (fields.defaultAgent !== this.config.defaultAgent) this.routerUnavailableUntil = 0;
+    const previousLimit = this.concurrencyLimit();
+    Object.assign(this.config, fields);
+    for (const channel of this.config.channels) {
+      if (channelDefaults.has(channel.id))
+        channel.defaultWorkspace = channelDefaults.get(channel.id);
+    }
+    this.streamListeners.emitStateVersion();
+    const limit = this.concurrencyLimit();
+    if (!this.closing && previousLimit !== null && (limit === null || limit > previousLimit)) {
+      this.tasks.kick();
+      this.drainRelayQueues();
+      this.topics.kick();
+      void this.resumeInbox();
+    }
+  }
+  private concurrencyLimit(): number | null {
+    return typeof this.config.maxConcurrentRuns === 'number' ? this.config.maxConcurrentRuns : null;
+  }
+  private hasRunCapacity(): boolean {
+    const limit = this.concurrencyLimit();
+    return limit === null || this.active.size < limit;
+  }
+  activeCount(): number {
+    return this.active.size;
+  }
+  waitDrain(timeoutMs: number, signal?: AbortSignal): Promise<boolean> {
+    if (!this.active.size) return Promise.resolve(true);
+    if (timeoutMs <= 0 || signal?.aborted) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      const finish = (success: boolean) => {
+        clearTimeout(timer);
+        this.drainWaiters.delete(drained);
+        signal?.removeEventListener('abort', cancel);
+        resolve(success);
+      };
+      const drained = () => finish(true);
+      const cancel = () => finish(false);
+      const timer = setTimeout(cancel, timeoutMs);
+      this.drainWaiters.add(drained);
+      signal?.addEventListener('abort', cancel, { once: true });
+    });
+  }
+  isClosing(): boolean {
+    return this.closing;
+  }
+  beginShutdown(): void {
+    if (this.closing) return;
     this.closing = true;
+    this.streamListeners.emitStateVersion();
+    this.streamListeners.close();
+    clearInterval(this.relayQueueTimer);
+    this.tasks.beginShutdown();
+  }
+  async close(): Promise<void> {
+    this.beginShutdown();
     for (const timer of this.usageRefreshTimers.values()) clearTimeout(timer);
     this.usageRefreshTimers.clear();
     this.topics.close();
@@ -6730,7 +5765,7 @@ export class Manager {
     );
     this.taskBridges.clear();
     await Promise.all([...new Set(Object.values(this.agents))].map((a) => a.close?.()));
-    while (this.interactionJobs.size) await Promise.all([...this.interactionJobs]);
+    await this.interaction.drain();
     await this.controls.drain();
   }
 }

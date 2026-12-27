@@ -1,16 +1,23 @@
+import type { ChannelState } from './lifecycle.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import { type ChannelConfig, secret } from '../config.js';
-import { type Channel, type Incoming, type Session } from '../core/types.js';
+import {
+  type Channel,
+  type ChannelCapabilities,
+  type Incoming,
+  type Session,
+} from '../core/types.js';
 import { atomicJson } from '../setup/storage.js';
 import { channelError, splitText } from './common.js';
 import { WechatApi, WechatApiError } from './wechat-api.js';
 import type { ManagementView } from '../core/types.js';
 import { managementText } from '../core/management-view.js';
 
+const expiredLogin = '微信登录已失效，请在接入向导重新扫码。';
 const quotedMessage = z.object({
   svr_id: z.union([z.string(), z.number().int().safe()]).transform(String).optional(),
   message_item: z.object({ msg_id: z.string().optional() }).optional(),
@@ -68,6 +75,23 @@ export function normalizeWechat(raw: unknown, account: string): Incoming | undef
 export class WechatChannel implements Channel {
   readonly platform = 'wechat' as const;
   readonly id: string;
+  readonly capabilities: ChannelCapabilities = {
+    acknowledgeMessage: false,
+    sendDocument: false,
+    checkGroupPermission: false,
+    managementCards: true,
+    managementFallback: false,
+    managementActions: false,
+    downloadAttachments: false,
+    recentAttachments: false,
+    referencedAttachments: false,
+    groupReferences: false,
+    sessionCloseNotice: false,
+    interactions: false,
+    topicEntries: false,
+    sessionCards: false,
+    toolCards: false,
+  };
   private api: WechatApi;
   private controller?: AbortController;
   private polling?: Promise<void>;
@@ -97,7 +121,10 @@ export class WechatChannel implements Channel {
     if (existsSync(this.file))
       this.state = savedState.parse(JSON.parse(readFileSync(this.file, 'utf8')));
   }
-  async start(onMessage: (message: Incoming) => Promise<void>): Promise<void> {
+  async start(
+    onMessage: (message: Incoming) => Promise<void>,
+    onStateChange?: (state: ChannelState) => void,
+  ): Promise<void> {
     if (this.controller) throw new Error('微信连接已启动');
     const controller = new AbortController();
     this.controller = controller;
@@ -124,8 +151,10 @@ export class WechatChannel implements Channel {
         }
       }
       controller.signal.throwIfAborted();
-      this.polling = this.poll(onMessage, controller.signal);
+      this.polling = this.poll(onMessage, controller.signal, onStateChange);
     } catch (error) {
+      if (!controller.signal.aborted && error instanceof WechatApiError && error.code === -14)
+        onStateChange?.({ state: 'error', at: Date.now(), detail: expiredLogin });
       if (this.controller === controller) this.controller = undefined;
       throw error;
     }
@@ -133,6 +162,7 @@ export class WechatChannel implements Channel {
   private async poll(
     receive: (message: Incoming) => Promise<void>,
     signal: AbortSignal,
+    onStateChange?: (state: ChannelState) => void,
   ): Promise<void> {
     let failures = 0;
     while (!signal.aborted) {
@@ -143,6 +173,7 @@ export class WechatChannel implements Channel {
             get_updates_buf: z.string().optional(),
           })
           .parse(await this.api.call('getupdates', { get_updates_buf: this.state.cursor }, signal));
+        if (signal.aborted) return;
         for (const raw of result.msgs) {
           if (signal.aborted) return;
           const parsed = wireMessage.safeParse(raw),
@@ -177,18 +208,31 @@ export class WechatChannel implements Channel {
           // Manager durably deduplicates IDs before dispatch. Do not advance the cursor until accepted.
           await receive(message);
         }
-        if (result.get_updates_buf) this.state.cursor = result.get_updates_buf;
-        atomicJson(this.file, this.state);
+        if (result.get_updates_buf && result.get_updates_buf !== this.state.cursor) {
+          const next = { ...this.state, cursor: result.get_updates_buf };
+          atomicJson(this.file, next);
+          this.state = next;
+        }
+        if (failures >= 2)
+          onStateChange?.({ state: 'ready', at: Date.now(), detail: '微信连接已恢复' });
         failures = 0;
         await delay(200, undefined, { signal });
       } catch (error) {
         if (signal.aborted) return;
-        channelError(this.id);
+        channelError(this.id, error);
         if (error instanceof WechatApiError && error.code === -14) {
-          console.error(`[${this.id}] 微信登录已失效，请在接入向导重新扫码。`);
+          onStateChange?.({ state: 'error', at: Date.now(), detail: expiredLogin });
+          console.error(`[${this.id}] ${expiredLogin}`);
           return;
         }
-        await delay(Math.min(30_000, 1000 * 2 ** Math.min(failures++, 5)), undefined, {
+        failures++;
+        if (failures === 2)
+          onStateChange?.({
+            state: 'reconnecting',
+            at: Date.now(),
+            detail: '微信轮询失败，正在重试',
+          });
+        await delay(Math.min(30_000, 1000 * 2 ** Math.min(failures - 1, 5)), undefined, {
           signal,
         }).catch(() => {});
       }

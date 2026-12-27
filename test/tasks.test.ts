@@ -1646,20 +1646,34 @@ test('prioritize a queued user message only after interrupting the exact origina
     );
     assert.equal(f.agent.inputs[0]!.signal.aborted, false);
     f.manager.interruptAndContinue(sid, queue.runningId!, selected.id);
+    assert.throws(
+      () =>
+        f.manager.tasks.queueAction(sid, {
+          action: 'cancel',
+          jobId: selected.id,
+          revision: selected.revision,
+        }),
+      /切换/,
+    );
     assert.equal(f.agent.inputs[0]!.signal.aborted, true);
     assert.deepEqual(
       f.manager.tasks.userQueues()[task.id]!.items.map((x) => x.text),
       ['二', '一', '三'],
     );
     assert.throws(() => f.manager.interruptAndContinue(sid, queue.runningId!, selected.id), /切换/);
+    assert.equal(f.manager.tasks.userQueues()[task.id]!.sendCount, 2);
     await new Promise((r) => setTimeout(r, 30));
     assert.equal(f.agent.inputs.length, 1);
     gate.resolve();
-    await until(() => f.agent.inputs.length === 4);
+    await until(() => f.agent.inputs.length === 3);
     await f.manager.idle();
     assert.deepEqual(
-      f.agent.inputs.slice(1).map((x) => x.text.split('\n')[0]),
-      ['二', '一', '三'],
+      f.store
+        .events(sid, 100)
+        .filter((e) => e.type === 'user')
+        .slice(1)
+        .map((e) => e.text),
+      ['二', '一\n\n三'],
     );
     assert.ok(
       f.agent.inputs

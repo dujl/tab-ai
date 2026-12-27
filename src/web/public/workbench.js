@@ -1,3 +1,5 @@
+import { confirmAction } from './action-dialog.js';
+import { presetLabels, boundaryLabels } from './approval-labels.js';
 import {
   awaitingUserReview,
   isArchived,
@@ -217,7 +219,7 @@ export function createWorkbench({
   historySearch,
   filters,
   clearFilters,
-  buttons: { el, button },
+  buttons: { el, button, field },
   choose,
 }) {
   document.body.classList.add('workbench');
@@ -263,7 +265,7 @@ export function createWorkbench({
   rail.replaceChildren(document.querySelector('.connection'));
   $('new').append(el('kbd', '', '⌥ N'));
   const context = $('task-context'),
-    info = el('details', 'work-info'),
+    info = el('section', 'work-info'),
     graph = el('div', 'work-children');
   const heading = el('div', 'work-path'),
     trail = el('div', 'work-trail');
@@ -275,28 +277,26 @@ export function createWorkbench({
   $('subtitle').before(heading);
   line.before(trail);
   const meta = el('div', 'work-meta');
+  const detailsTab = $('task-tabs').querySelector('[data-tab="details"]');
+  info.hidden = true;
+  info.id = 'work-info';
+  info.setAttribute('aria-label', detailsTab.textContent);
+  detailsTab.setAttribute('aria-controls', info.id);
   info.append(
-    el('summary', '', '任务详情'),
     meta,
     document.querySelector('.session-hierarchy-actions'),
     $('token-usage-panel'),
     document.querySelector('.session-tools'),
   );
   context.prepend(graph);
+  context.append($('approval-policy-feedback'), $('native-info'));
   context.after(info);
   const toolbar = document.querySelector('#workspace .toolbar');
   const stop = $('stop');
   stop.type = 'button';
-  $('send').before(stop);
+  $('compose-actions').before(stop);
   info.append(toolbar);
   const actions = el('div', 'work-actions');
-  const toggle = button(
-    '任务详情',
-    () => {
-      info.open = !info.open;
-    },
-    'work-toggle',
-  );
   const add = button('＋ 子任务', () => $('create-child-session').click());
   const more = el('details', 'work-management'),
     menu = el('div', '');
@@ -306,7 +306,7 @@ export function createWorkbench({
     $('close-session'),
     el('small', '', '归档会停止当前轮并关闭会话。对话和成果保留在历史中。'),
   );
-  actions.append($('open-session'), $('attach'), add, toggle, more);
+  actions.append($('open-session'), $('attach'), add, more);
   document.addEventListener('pointerdown', (event) => {
     if (!more.contains(event.target)) more.open = false;
   });
@@ -317,7 +317,6 @@ export function createWorkbench({
     more.open = false;
   });
   document.querySelector('.task-context-bar').append(actions);
-  info.ontoggle = () => toggle.setAttribute('aria-expanded', String(info.open));
   $('session-settings').hidden = true;
   toolbar.append($('agent-relay'));
   const sourceLabel = (n) =>
@@ -359,15 +358,23 @@ export function createWorkbench({
       e.preventDefault();
       unfold();
       search.select();
+    } else if (
+      e.altKey &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.shiftKey &&
+      /^Digit[1-9]$/.test(e.code) &&
+      e.keyCode !== 229
+    ) {
+      if (navigation.jump(Number(e.code.slice(-1)) - 1)) e.preventDefault();
     } else if (e.altKey && e.code === 'KeyN') {
       e.preventDefault();
       openTaskForm();
-    } else if (e.target === $('prompt') && e.key === 'Enter' && !e.shiftKey) {
-      e.preventDefault();
-      if (!$('send').disabled) $('composer').requestSubmit($('send'));
     }
   });
   const navigation = createWorkNavigation({
+    api,
+    refresh,
     el,
     button,
     filter,
@@ -458,7 +465,8 @@ export function createWorkbench({
           }),
       );
     }
-    info.hidden = heading.hidden = status.hidden = !show;
+    info.hidden = !show || tab !== 'details';
+    heading.hidden = status.hidden = !show;
     if (!show && view === 'tasks') title.textContent = '任务工作台';
     if (!show) {
       lastSummary = undefined;
@@ -468,7 +476,6 @@ export function createWorkbench({
     more.hidden = !n.session || ($('pause-task').hidden && $('close-session').hidden);
     if (n.key !== selected || lastView !== view) {
       more.open = false;
-      info.open = false;
       selected = n.key;
       save('last', n.key);
       lastView = view;
@@ -509,15 +516,12 @@ export function createWorkbench({
     const directory = n.record.workspace || s?.workspace;
     const folder = button(dirName(directory) || '工作目录', () => {
       if (s) $('workspace-settings').click();
-      else info.open = true;
+      else detailsTab.click();
     });
     folder.title = directory || '工作目录';
     const channel = state.channels.find((c) => c.id === n.route.account);
-    const origin = button(
-      [sourceLabel(n), channel?.displayName].filter(Boolean).join(' · '),
-      () => {
-        info.open = !info.open;
-      },
+    const origin = button([sourceLabel(n), channel?.displayName].filter(Boolean).join(' · '), () =>
+      detailsTab.click(),
     );
     heading.append(folder, el('span', '', '来源'), origin);
     const action = n.record.presentation?.action;
@@ -537,7 +541,7 @@ export function createWorkbench({
     const stage = state.agentStageStates?.[s?.id]?.find((t) => t.id === s?.currentStageId);
     if (stage?.ordinal > 1) heading.append(el('span', '', '第 ' + stage.ordinal + ' 阶段'));
     const total = n.children.length;
-    add.hidden = !s;
+    add.hidden = !s || tab === 'conversation' || tab === 'details';
     add.disabled = !!n.anomaly || n.task?.state === 'cancelled';
     $('task-tabs').querySelector('[data-tab="structure"]').textContent =
       '子任务' + (total ? '  ' + total : '');
@@ -585,10 +589,13 @@ export function createWorkbench({
       }
       graph.append(head, list);
     }
-    meta.replaceChildren(
-      el('p', '', n.record.objective || '目标待明确，可在对话中补充。'),
-      el('p', '', '工作目录 · ' + (directory || '未指定')),
+    const fields = el('dl');
+    fields.append(
+      field('任务目标', n.record.objective || '目标待明确，可在对话中补充。'),
+      field('当前状态', status.title || status.textContent),
+      field('工作目录', directory || '未指定'),
     );
+    meta.replaceChildren(fields);
     const presentation = n.record.presentation;
     if (presentation?.state) {
       const diagnosis = el('details', 'work-diagnostics');
@@ -622,7 +629,6 @@ export function createWorkbench({
         );
       meta.append(diagnosis);
     }
-    if (status.title) meta.prepend(el('p', '', status.title));
     displayOrigin(n);
     toolbar.hidden = !s;
     document.querySelector('.session-tools').hidden = !s;
@@ -639,7 +645,13 @@ export function createWorkbench({
     sourceLabel,
     revealSelected: navigation.revealSelected,
   });
-  return { sidebar, render, create, lastKey: () => read('last') };
+  return {
+    sidebar,
+    markUnread: navigation.markUnread,
+    render,
+    create,
+    lastKey: () => read('last'),
+  };
 }
 
 // One status per task across navigation, filters, headings and child lists.
@@ -749,13 +761,30 @@ export function completedTaskActions(session, task) {
   return !!completed && !['closed', 'detached'].includes(session.status);
 }
 
-export function composerState(session, task, requests = [], now = Date.now()) {
+// The two child entry points use the same wire format. Never downgrade a
+// queued request to an immediate start when the connected server changes.
+export function childLaunch(mode, supportsQueue) {
+  if (mode === 'defer') return { start: false };
+  if (mode === 'queued' && !supportsQueue) throw Error('当前服务暂不支持子任务排队，已保留草稿。');
+  return supportsQueue ? { start: true, startMode: mode } : { start: true };
+}
+
+export function composerButtonLabel(recoveryAction, draft) {
+  if (recoveryAction === 'check') return draft.trim() ? '补充并检查' : '先检查再继续';
+  if (recoveryAction === 'choose') return '选择模型';
+  if (recoveryAction === 'continue') return draft.trim() ? '发送并继续' : '继续任务';
+  return '发送';
+}
+
+export function composerState(session, task, requests = [], now = Date.now(), canSteer = false) {
   const disabled = (hint) => ({ disabled: true, hint });
   const enabled = (hint) => ({ disabled: false, hint });
   if (task?.state === 'cancelled') return disabled('任务已取消，仅可查看历史。');
   if (session.status === 'closed') return disabled('取消归档后可重新打开会话。');
   if (session.status === 'detached') return disabled('终端接管中，请先交回会话。');
-  if (task?.state === 'paused') return disabled('任务已暂停，请先继续任务。');
+  const recovery = taskRecoveryState(session, task);
+  if (task?.state === 'paused' && !['model', 'reconcile'].includes(recovery.action))
+    return disabled('任务已暂停，请先继续任务。');
   if (session.pendingInitialTask !== undefined) return disabled('请先确认并开始首条要求。');
   if (
     requests.some(
@@ -766,8 +795,18 @@ export function composerState(session, task, requests = [], now = Date.now()) {
   if (session.status === 'waiting') return disabled('正在核对交互结果，草稿会保留。');
   if (session.operation) return disabled('正在整理上下文，完成后可发送。');
   const busy = session.status === 'running';
+  if (busy && canSteer)
+    return enabled(
+      !task || task.executionMode === 'interactive'
+        ? 'Enter 追加到当前轮，Shift + Enter 换行'
+        : 'Enter 追加到当前轮，Tab 排队，Shift + Enter 换行',
+    );
   if (busy && (!task || task.executionMode === 'interactive'))
     return disabled('当前轮结束后可发送，草稿会保留。');
+  if (recovery.action === 'reconcile')
+    return { ...enabled(recovery.text), recoveryAction: 'check' };
+  if (recovery.action === 'model')
+    return { ...enabled(recovery.text), recoveryAction: recovery.model ? 'continue' : 'choose' };
   if (task?.state === 'blocked') return enabled('发送仅补充故障说明，恢复执行请使用上方操作。');
   if (awaitingUserReview(task)) return enabled('发送将退出当前版本验收，保留报告并继续原任务。');
   if (task?.state === 'review') return enabled('发送会撤回本次子任务交付，继续原任务。');
@@ -827,34 +866,59 @@ export function taskRecoveryState(session, task) {
     if (session?.status === 'detached') text = '请先从原生终端交回会话，再点击“继续任务”。';
     const failure = task.failure;
     if (failure && canResume) {
+      if (failure.kind === 'model') {
+        const model = session.settings?.model;
+        const selected =
+          model &&
+          !session.modelFallback &&
+          (failure.code === 'inherited_model_variant' ||
+            (failure.settingsRevision === undefined
+              ? model !== failure.model
+              : session.settingsRevision > failure.settingsRevision));
+        if (!selected)
+          return {
+            needed,
+            canResume,
+            action: 'model',
+            text:
+              failure.code === 'unsupported_model_variant'
+                ? `${failure.model || '当前模型'} 不支持当前档位，请在下方调整思考深度或更换模型。`
+                : `上轮使用的 ${failure.model || '原生默认模型'} 不可用，请在下方更换模型。`,
+          };
+        if (failure.effects !== 'unknown')
+          return {
+            needed,
+            canResume,
+            action: 'model',
+            model,
+            text:
+              failure.code === 'inherited_model_variant'
+                ? `上轮因档位不兼容未发送。将使用 ${model} 的当前设置继续。`
+                : `已选择 ${model}，可以继续原任务。`,
+          };
+      }
       action =
-        failure.kind === 'model'
-          ? 'model'
-          : failure.kind === 'auth'
-            ? 'diagnose'
-            : failure.effects === 'unknown'
-              ? 'reconcile'
-              : failure.kind === 'transient'
-                ? 'retry'
-                : 'resume';
+        failure.kind === 'auth'
+          ? 'diagnose'
+          : failure.effects === 'unknown'
+            ? 'reconcile'
+            : failure.kind === 'transient'
+              ? 'retry'
+              : 'resume';
       text =
-        action === 'model'
-          ? `当前模型 ${failure.model || '原生默认模型'} 不可用。请修正模型后继续。`
-          : action === 'reconcile'
-            ? '上轮操作可能已生效。请先查看执行记录，在下方填写结果和继续位置。'
-            : action === 'diagnose'
-              ? '登录或授权存在问题，请先诊断并处理所缺配置。'
-              : failure.message || text;
+        action === 'reconcile'
+          ? '上轮结果未确认。将先检查进度，无法确认的操作会先询问你。'
+          : action === 'diagnose'
+            ? '登录或授权存在问题，请先诊断并处理所缺配置。'
+            : failure.message || text;
     }
   }
   return { needed, canResume, text, action };
 }
 
-// Reconciliation uses the identity the user actually reviewed. Fetching a
+// Recovery uses the identity the user actually reviewed. Fetching a
 // fresh model catalog here could silently switch to a newer failure.
-export function reconciliationTarget(session, task, input) {
-  const text = input.trim();
-  if (!text) return { error: '请填写上轮已核对的结果，以及从哪一步继续。' };
+export function recoveryTarget(session, task) {
   if (
     !task.failure?.id ||
     !session.currentStageId ||
@@ -862,11 +926,19 @@ export function reconciliationTarget(session, task, input) {
   )
     return { error: '执行阶段已变化，请刷新后核对最新记录。' };
   return {
-    text,
     failure: task.failure,
     expectedStageId: session.currentStageId,
     expectedRevision: session.settingsRevision ?? 0,
   };
+}
+
+export function reconciliationTarget(session, task, input) {
+  const note = input.trim();
+  const instruction =
+    '请先检查执行记录和现有结果，只继续确认未完成的步骤。如果无法判断操作是否已生效，请先问我，不要重复执行。';
+  const text = note ? `${instruction}\n补充说明：${note}` : instruction;
+  if (text.length > 16000) return { error: '补充说明过长，请精简后再继续。' };
+  return { ...recoveryTarget(session, task), text };
 }
 
 export function taskEventText(event) {
@@ -921,10 +993,135 @@ function setupCreation({
   const presets = form.querySelectorAll('[data-preset]');
   const fields = [...form.querySelectorAll('input, select, button, textarea')];
   let parent,
+    inline,
     key,
     models = [],
     generation = 0,
     saving = false;
+  const template = $('work-create-template'),
+    templateName = $('work-template-name'),
+    templateStatus = $('work-template-status'),
+    instructions = $('work-create-instructions'),
+    criteria = $('work-criteria'),
+    policy = $('work-policy'),
+    boundary = $('work-boundary');
+  const options = (labels) => Object.entries(labels).map(([key, label]) => new Option(label, key));
+  policy.replaceChildren(new Option('服务默认', ''), ...options(presetLabels));
+  boundary.replaceChildren(...options(boundaryLabels));
+  policy.onchange = () => {
+    boundary.disabled = !policy.value || policy.value === 'inherit';
+    if (boundary.disabled) boundary.value = 'inherit';
+  };
+  let templates = [],
+    templateBusy = false;
+  function templateButtons() {
+    template.disabled = $('work-template-save').disabled = saving || templateBusy;
+    $('work-template-update').disabled = $('work-template-delete').disabled =
+      saving || templateBusy || !template.value;
+  }
+  function renderTemplates(id = '') {
+    template.replaceChildren(
+      new Option('选择模板…', ''),
+      ...templates.map((t) => new Option(t.name, t.id)),
+    );
+    template.value = id;
+    templateButtons();
+  }
+  function creationOptions() {
+    const selected = models.find((m) => m.id === model.value);
+    return {
+      agent: agent.value,
+      workspace: dir.value.trim(),
+      instructions: instructions.value || undefined,
+      criteria: criteria.value.trim() || undefined,
+      executionPolicy: policy.value
+        ? { version: 1, preset: policy.value, boundary: boundary.value }
+        : undefined,
+      settings: selected
+        ? {
+            model: selected.id,
+            provider: selected.provider,
+            ...(effort.hidden ? {} : { effort: effort.value }),
+          }
+        : undefined,
+    };
+  }
+  async function manageTemplates(method) {
+    if (saving || templateBusy) return;
+    const id = template.value;
+    const name = templateName.value.trim();
+    if (['POST', 'PUT'].includes(method)) {
+      if (!name) {
+        templateStatus.textContent = '请填写模板名称。';
+        templateName.focus();
+        return;
+      }
+      if (load.disabled && !load.hidden) {
+        templateStatus.textContent = '请等模型列表加载完成。';
+        return;
+      }
+      if (criteria.value.trim().length > 2000) {
+        templateStatus.textContent = '模板验收条件最多 2000 字符。';
+        return;
+      }
+    }
+    if (
+      method === 'DELETE' &&
+      !(await confirmAction('删除模板', templates.find((t) => t.id === id)?.name))
+    )
+      return;
+    const requestKey = key;
+    templateBusy = true;
+    templateButtons();
+    try {
+      const item = ['PUT', 'DELETE'].includes(method);
+      const payload = ['POST', 'PUT'].includes(method) ? { name, ...creationOptions() } : undefined;
+      const result = await api(
+        '/task-templates' + (item ? '/' + id : ''),
+        payload,
+        undefined,
+        method,
+      );
+      if (requestKey !== key) return;
+      if (method === 'GET') templates = result.templates;
+      else {
+        if (item) templates = templates.filter((t) => t.id !== id);
+        if (result.template) templates.unshift(result.template);
+        templateName.value = result.template?.name || '';
+        templateStatus.textContent = result.template ? '模板已保存。' : '模板已删除。';
+      }
+      renderTemplates(result.template?.id);
+    } catch (e) {
+      if (requestKey === key) templateStatus.textContent = e.message;
+    } finally {
+      if (requestKey === key) {
+        templateBusy = false;
+        if (!saving) templateButtons();
+      }
+    }
+  }
+  $('work-template-save').onclick = () => manageTemplates('POST');
+  $('work-template-update').onclick = () => manageTemplates('PUT');
+  $('work-template-delete').onclick = () => manageTemplates('DELETE');
+  template.onchange = () => {
+    templateButtons();
+    templateStatus.textContent = '';
+    const t = templates.find((t) => t.id === template.value);
+    templateName.value = t?.name || '';
+    if (!t) return;
+    if (t.workspace) dir.value = t.workspace;
+    if (t.agent) agent.value = t.agent;
+    instructions.value = t.instructions ?? '';
+    criteria.value = t.criteria ?? '';
+    policy.value = t.executionPolicy?.preset ?? '';
+    boundary.value = t.executionPolicy?.boundary ?? 'inherit';
+    policy.onchange();
+    $('work-extra').open = !!(t.criteria || t.executionPolicy);
+    resetModels();
+    pinState();
+    warn();
+    if (t.settings) void catalog(null, t.settings);
+  };
   function origin() {
     return current().sessions.find((s) => s.id === source.value);
   }
@@ -1033,7 +1230,12 @@ function setupCreation({
       model.hidden = false;
       load.hidden = true;
       const last =
-        previous && models.find((m) => m.id === previous.model && m.provider === previous.provider);
+        previous &&
+        models.find(
+          (m) =>
+            m.id === previous.model &&
+            (previous.provider === undefined || m.provider === previous.provider),
+        );
       if (last) model.value = last.id;
       updateEfforts(last ? previous.effort : undefined);
       message.textContent =
@@ -1102,17 +1304,25 @@ function setupCreation({
     if (saving) e.preventDefault();
   };
   $('work-cancel').onclick = () => dialog.close();
-  function create(target, preferredAgent, previous) {
+  function create(target, preferredAgent, previous, childDraft) {
     if (dialog.open) return;
     const state = current();
     parent = target;
+    inline = childDraft;
     try {
-      key = taskCreationKey();
+      key = inline?.key ?? taskCreationKey();
     } catch (e) {
       showError(e);
       return;
     }
     form.reset();
+    templateBusy = false;
+    templates = [];
+    renderTemplates();
+    templateStatus.textContent = '';
+    policy.onchange();
+    void manageTemplates('GET');
+    goal.value = inline?.text || '';
     const pinned = state.sessions.find((s) => s.id === read('source') && direct(s));
     $('work-create-title').textContent = parent ? '新增子任务' : '新建任务';
     $('work-context').textContent = parent
@@ -1187,6 +1397,9 @@ function setupCreation({
     title.placeholder = '留空时根据任务目标自动生成';
     $('work-extra').open = false;
     $('work-next').hidden = !!parent;
+    $('work-queue').hidden = !parent || !state.childStartMode;
+    $('work-start').textContent = parent ? '并行执行 ↗' : '创建并发送 ↗';
+    $('work-start').title = parent ? '有空闲名额就启动，无需等其他子任务结束' : '';
     error.textContent = '';
     dialog.showModal();
     goal.focus();
@@ -1214,23 +1427,17 @@ function setupCreation({
       title.focus();
       return;
     }
-    const selected = models.find((m) => m.id === model.value);
-    const settings = selected
-      ? {
-          model: selected.id,
-          provider: selected.provider,
-          ...(effort.hidden ? {} : { effort: effort.value }),
-        }
-      : undefined;
     const input = {
       key,
       title: name || undefined,
-      agent: agent.value,
       objective: goal.value,
-      workspace: dir.value.trim(),
-      start,
-      criteria: $('work-criteria').value.trim() || undefined,
-      settings,
+      ...creationOptions(),
+      ...(parent
+        ? childLaunch(
+            e.submitter?.value === 'queued' ? 'queued' : start ? 'parallel' : 'defer',
+            !$('work-queue').hidden,
+          )
+        : { start }),
       sourceSessionId:
         parent || source.value === 'private' || source.value.startsWith('discover:')
           ? undefined
@@ -1257,6 +1464,18 @@ function setupCreation({
       error.textContent = '所选聊天入口已不可用，请重新选择。';
       return;
     }
+    if (
+      input.executionPolicy &&
+      !(await confirmAction(
+        '确认执行策略',
+        presetLabels[policy.value] +
+          ' · ' +
+          boundaryLabels[boundary.value] +
+          '\n' +
+          input.workspace,
+      ))
+    )
+      return;
     const disabled = fields.map((f) => f.disabled);
     saving = true;
     fields.forEach((f) => (f.disabled = true));
@@ -1272,6 +1491,11 @@ function setupCreation({
         else if (source.value === read('source')) save('source', '');
       }
       dialog.close();
+      if (inline) {
+        inline.created(created);
+        await refresh();
+        return;
+      }
       await refresh();
       selectSession(created.sessionId, created.taskId, {
         tab: created.sessionId ? 'conversation' : 'structure',
@@ -1285,6 +1509,7 @@ function setupCreation({
     } finally {
       fields.forEach((f, i) => (f.disabled = disabled[i]));
       saving = false;
+      templateButtons();
     }
     if (next) create(undefined, input.agent, input);
   };

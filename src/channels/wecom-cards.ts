@@ -1,4 +1,5 @@
-import { approvalOptions } from '../core/approval-decisions.js';
+import { approvalRiskLine } from '../core/approvals.js';
+import { primaryApprovalOptions } from '../core/approval-decisions.js';
 import { z } from 'zod';
 import { type TemplateCard } from '@wecom/aibot-node-sdk';
 import {
@@ -21,22 +22,36 @@ export function wecomCard(prompt: CardPrompt): TemplateCard {
     sub_title_text: cardHint,
   };
   if (!prompt.question) {
+    const { request } = prompt;
+    const summary = request.approvalSummary;
+    const facts = summary?.facts ?? [];
     const directoryLabels = ['本次执行目录', '会话默认目录', '工作目录'];
-    const directories = (prompt.request.approvalSections ?? [])
-      .filter((s) => directoryLabels.includes(s.label))
-      .slice(0, 2)
-      .map((s) => ({
-        keyname:
-          s.label === '本次执行目录'
-            ? '执行目录'
-            : s.label === '会话默认目录'
-              ? '会话目录'
-              : '目录',
-        value:
-          Array.from(s.value).slice(0, 110).join('') +
-          (Array.from(s.value).length > 110 ? '…（详情）' : ''),
-      }));
-    const factLimit = Math.min(2, 6 - directories.length - 2);
+    const isDirectory = (f: { label: string }) => directoryLabels.includes(f.label);
+    const rows = facts.filter(isDirectory);
+    const dirs = rows.length ? rows : (request.approvalSections ?? []).filter(isDirectory);
+    const directories =
+      dirs.length === 2 && dirs[0]!.value === dirs[1]!.value
+        ? [{ label: '工作目录', value: dirs[0]!.value }]
+        : dirs.slice(0, 2);
+    const previewFact =
+      facts.find((f) => ['命令预览', '变更行数', '文件概览'].includes(f.label)) ??
+      (!summary?.preview
+        ? facts.find((f) => ['文件路径', '影响文件'].includes(f.label))
+        : undefined);
+    const preview = summary?.preview?.text ?? previewFact?.value;
+    const choices = primaryApprovalOptions(request);
+    const scope = request.approvalRisk?.scope;
+    const scopeRow =
+      scope && choices.some((o) => ['class', 'directory', 'session'].includes(o.id))
+        ? [{ label: '授权范围', value: scope.label }]
+        : [];
+    const details = facts
+      .filter((f) => !isDirectory(f) && f !== previewFact)
+      .slice(0, Math.min(3, 5 - directories.length - scopeRow.length));
+    const clip = (value: string, max: number) => {
+      const chars = Array.from(value);
+      return chars.length > max ? chars.slice(0, max - 1).join('') + '…' : value;
+    };
     return {
       task_id: prompt.id,
       source: { desc: 'tab-ai 系统' },
@@ -45,47 +60,30 @@ export function wecomCard(prompt: CardPrompt): TemplateCard {
         title: prompt.status
           ? `${prompt.status} · ${approvalPreview(prompt, 36)}`
           : approvalPreview(prompt, 50),
-        desc: prompt.request.approvalRisk
-          ? `${{ low: '低风险', medium: '中风险', high: '高风险', unknown: '影响待判断' }[prompt.request.approvalRisk.level]} · 按所选范围授权`
-          : '程序摘要 · 按所选范围授权 · 仅此会话',
+        desc: request.approvalContext
+          ? '策略：' + request.approvalContext.label
+          : '仅按所选范围生效 · 超时不批准',
       },
-      sub_title_text: Array.from(
-        [
-          approvalPreview(prompt, 96),
-          prompt.request.approvalSummary?.caution ?? '',
-          prompt.request.approvalRisk ? `风险原因：${prompt.request.approvalRisk.reason}` : '',
-          prompt.request.approvalContext ? `策略：${prompt.request.approvalContext.label}` : '',
-        ]
-          .filter(Boolean)
-          .join('\n'),
-      )
-        .slice(0, 240)
-        .join(''),
+      sub_title_text: clip(
+        [approvalRiskLine(request), preview, summary?.caution].filter(Boolean).join('\n'),
+        240,
+      ),
       horizontal_content_list: [
-        ...directories,
-        ...(prompt.request.approvalSummary?.facts
-          .filter((f) => !directoryLabels.includes(f.label))
-          .slice(0, factLimit)
-          .map((f) => ({
-            keyname: f.label,
-            value:
-              Array.from(f.value).slice(0, 110).join('') +
-              (Array.from(f.value).length > 110 ? '…（详情）' : ''),
-          })) ?? []),
-        {
-          keyname: '授权范围',
-          value:
-            approvalOptions(prompt.request).find((o) => o.id === 'class')?.description ??
-            (approvalOptions(prompt.request).some((o) => o.id === 'session')
-              ? '允许本次；或本会话内按原生范围复用，并非所有工具。'
-              : '本次未提供会话内授权，不能扩大为允许所有。'),
-        },
+        ...[...directories, ...scopeRow, ...details].map((f) => ({
+          keyname:
+            f.label === '本次执行目录'
+              ? '执行目录'
+              : f.label === '会话默认目录'
+                ? '会话目录'
+                : f.label,
+          value: clip(f.value, 110),
+        })),
         { keyname: '审批', value: approvalReference(prompt) },
       ],
       ...(!prompt.status
         ? {
             button_list: [
-              ...approvalOptions(prompt.request).map((o) => ({
+              ...choices.map((o) => ({
                 text: o.label,
                 key: o.id,
                 style:
@@ -124,7 +122,17 @@ export function wecomCard(prompt: CardPrompt): TemplateCard {
 }
 const detail = z.object({
   task_id: z.string().uuid(),
-  event_key: z.enum(['allow', 'session', 'auto', 'class', 'deny', 'cancel', 'submit', 'details']),
+  event_key: z.enum([
+    'allow',
+    'session',
+    'auto',
+    'class',
+    'directory',
+    'deny',
+    'cancel',
+    'submit',
+    'details',
+  ]),
   selected_items: z
     .object({
       selected_item: z.array(

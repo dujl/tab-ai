@@ -216,6 +216,22 @@ const server = createServer(async (req, res) => {
       );
       return;
     }
+    if (mode === 'bridge') {
+      prompt = res;
+      emit('permission.asked', {
+        id: 'bridge',
+        sessionID: 'ses_created',
+        permission: 'mcp__tab_ai_tasks__task_report',
+        patterns: [],
+      });
+      emit('permission.asked', {
+        id: 'command',
+        sessionID: 'ses_created',
+        permission: 'bash',
+        patterns: ['git status'],
+      });
+      return;
+    }
     if (mode === 'interact') {
       prompt = res;
       emit('permission.asked', {

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import type { Config } from '../config.js';
 import type { ApprovalRisk } from './approval-risk.js';
 import { approvalBoundary, approvalControlMode } from './approval-control.js';
-import { assessApproval, eligibleApproval } from './approval-risk.js';
+import { assessApproval, eligibleTurnGrant } from './approval-risk.js';
 import type { Interaction, Session, Answer } from './types.js';
 import type { Store } from './store.js';
 import { approvalOptions } from './approval-decisions.js';
@@ -30,11 +30,10 @@ export class ApprovalService {
     this.store.approvals.request(request.id, session.id, boundary, risk, {
       reuse:
         request.kind === 'approval' &&
-        eligibleApproval(risk) &&
+        eligibleTurnGrant(risk) &&
         risk.scope &&
         request.approvalRunId &&
         !this.store.approvals.control(session.id).paused &&
-        session.agent !== 'pi' &&
         (approvalControlMode(session) !== 'risk-based' || !risk.automatic) &&
         approvalOptions(request).some((o) => o.id === 'allow')
           ? this.reuseEnabled(session, risk)
@@ -62,9 +61,8 @@ export class ApprovalService {
       request.kind !== 'approval' ||
       session.id !== request.sessionId ||
       (request.expiresAt !== undefined && Date.now() >= request.expiresAt) ||
-      session.agent === 'pi' ||
       !risk ||
-      !eligibleApproval(risk) ||
+      !eligibleTurnGrant(risk) ||
       !boundary ||
       !runId ||
       !request.approvalEvidence ||
@@ -75,13 +73,10 @@ export class ApprovalService {
     )
       return;
     if (risk.scope && risk.category && this.reuseEnabled(session, risk)) {
-      const grantId = this.store.approvals.match(
-        session.id,
-        boundary,
-        risk.category,
-        runId,
+      const grantId = this.store.approvals.match(session.id, boundary, risk.category, runId, [
         risk.scope.key,
-      );
+        ...(risk.scope.ancestors ?? []),
+      ]);
       if (grantId) return { source: 'grant', grantId };
     }
     if (risk.automatic && approvalControlMode(session) === 'risk-based') return { source: 'rule' };

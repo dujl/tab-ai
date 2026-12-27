@@ -87,6 +87,19 @@ test('in-page actions require a fresh explicit confirmation on every opening', a
   assert.equal(await cancel, false);
 });
 
+test('Workbench places task details right after progress and keeps Console navigation unchanged', async () => {
+  const { taskTabs } = await import('../src/web/public/dashboard.js');
+  assert.deepEqual(taskTabs(true).slice(0, 3), [
+    ['conversation', '进展'],
+    ['details', '任务详情'],
+    ['structure', '子任务'],
+  ]);
+  assert.deepEqual(
+    taskTabs(false).map(([key]) => key),
+    ['structure', 'conversation', 'results', 'todos', 'records', 'stages'],
+  );
+});
+
 test('Workbench and Console open the selected task in a separate tab without retaining an opener', async () => {
   const { setupClientLink } = await import('../src/web/public/dashboard.js');
   const origin = 'https://example.test';
@@ -164,6 +177,7 @@ test('workbench and draft catalogs share local authentication, no session create
       ['/theme.js', 'text/javascript'],
       ['/work-navigation.js', 'text/javascript'],
       ['/work-settings.js', 'text/javascript'],
+      ['/approval-labels.js', 'text/javascript'],
       ['/approval-policy-save.js', 'text/javascript'],
       ['/transcript-scroll.js', 'text/javascript'],
     ] as const) {

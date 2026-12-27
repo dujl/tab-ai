@@ -9,7 +9,7 @@ tab-ai 将任务、原生 Agent 和即时通讯入口组合为单机工作服务
 | 任务、执行者与聊天入口       | Tasks、Agents、Bots 分别管理工作、原生执行者与聊天入口，总览汇总运行状态              | `web/public/dashboard.js`、`core/task-catalog.ts` |
 | 多层任务树                   | 独立 Task/Session，可逐层拆分；同级依赖与直接父级验收                                 | `core/tasks.ts`、`core/task-model.ts`             |
 | Agent 接力与统一报告         | 同一任务/Session 分阶段更换 Agent，新原生上下文按版本报告接续；支持预览屏障与故障核对 | `core/agent-relay.ts`、`core/agent-stages.ts`     |
-| 每节点独立 Agent             | Codex、TRAE CLI、Antigravity CLI、Claude Code、OpenCode、Pi；不复制原生上下文         | `agents/`、`core/types.ts`                        |
+| 每节点独立 Agent             | Codex、TRAE CLI、Antigravity CLI、Claude Code、OpenCode、Pi；不复制原生上下文         | `agents/registry.ts`、`core/types.ts`             |
 | 同一任务由网页和当前 IM 推进 | 两入口使用同一 Session/nativeId，编排输入持久排队，不并发写同一节点                   | `core/manager.ts`、`web/server.ts`                |
 | 深树易于查看                 | 左侧待处理/最近/范围筛选，主区分层导航、大纲与分支聚焦                                | `web/public/task-structure.js`、`dashboard.js`    |
 | 会话设置与全局管理分离       | `/tab menu` 仅当前会话；`/tab admin` 仅 Manager Bot 已授权单聊                        | `core/management-view.ts`、`manager.ts`           |

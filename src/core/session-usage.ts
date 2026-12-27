@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { agentUsageSchema, currentUsage } from './token-usage.js';
 import { readCompaction } from './maintenance-diagnostics.js';
 import type { Store } from './store.js';
@@ -6,6 +7,10 @@ import type { AgentAdapter, AgentKind, NativeUsageSnapshot, Session } from './ty
 // Presentation overlay only: reading statistics never changes session recency,
 // management revisions, bindings, history or task state.
 export class SessionUsage {
+  private cacheRevision = 0;
+  get revision() {
+    return this.cacheRevision;
+  }
   private cached = new Map<string, NativeUsageSnapshot>();
   constructor(
     private store: Store,
@@ -20,6 +25,8 @@ export class SessionUsage {
     }
     const result = this.apply(session, historical);
     if (historical && result !== session) {
+      // The dashboard projection can change without a database write.
+      if (!isDeepStrictEqual(this.cached.get(session.id), historical)) this.cacheRevision++;
       this.cached.delete(session.id);
       this.cached.set(session.id, historical);
       if (this.cached.size > 500) this.cached.delete(this.cached.keys().next().value!);

@@ -6,6 +6,61 @@ API 与 Dashboard 使用同一服务，默认 `http://127.0.0.1:4317`。请求�
 
 登录页也会使用 `GET /tab-ai.png` 获取项目图标。该资源可作为机器人头像下载，仍校验 Host 和 Origin，无需 Bearer 令牌。
 
+## 实时事件流
+
+`GET /api/events/stream` 返回 UTF-8 编码的 `text/event-stream`。使用 `fetch` 发送 `Authorization: Bearer <token>` 和 `Accept: text/event-stream`。查询参数中的令牌无效。服务校验 Host 和 Origin，每个实例最多同时接入 64 条流。达到上限或服务正在关闭时返回 503 和 JSON 错误。
+
+连接建立后立即收到当前版本。每帧以空行结束，`event` 是事件名，`data` 是 JSON 对象。
+
+```text
+event: state_version
+data: {"version":42}
+
+```
+
+| 事件                  | data 字段                           | 客户端处理                                                                                       |
+| --------------------- | ----------------------------------- | ------------------------------------------------------------------------------------------------ |
+| `state_version`       | `version`                           | 首次连接、重连和状态变化时刷新 `GET /api/state`。连续写入在 40 毫秒内合并。                      |
+| `transcript_event`    | `sessionId`、`eventId`、`eventType` | 对话记录新增或原地更新。按会话增量读取 transcript，同时使用 `after`、`updatedAfter` 和 `minId`。 |
+| `interaction_changed` | `sessionId`、可选的 `requestId`     | 审批或提问已创建、回答、超时或取消，重新读取待处理列表。                                         |
+| `channel_state`       | `channelId`、`state`                | 机器人连接状态变化，刷新渠道状态。                                                               |
+| `heartbeat`           | `at`                                | 每 20 秒发送一次服务器时间戳（毫秒），无需刷新。                                                 |
+
+事件流只发送变更通知，不包含对话正文、审批参数或回答。版本号仅在当前进程内有效，配置变化时可能重复。服务不回放断线期间的事件，重连时应重新同步状态和当前对话。401 时停止重试，更新令牌后再连接。
+
+## 健康探针和运行配置
+
+`GET /healthz` 校验 Host 和 Origin，无需令牌。正常返回 200，关闭中返回 503，届时 `ok` 为 false、`closing` 为 true。探针不读取任务树和事件表，仅返回以下摘要。渠道总数还包括启动和重连中的渠道。
+
+```json
+{
+  "ok": true,
+  "closing": false,
+  "version": "0.4.0",
+  "uptimeSec": 120,
+  "activeRuns": 1,
+  "channels": { "total": 2, "ready": 1, "error": 0 }
+}
+```
+
+`GET /api/state` 保留可用别名数组 `workspaces`，并返回 `workspacePaths`（别名到真实绝对路径）、`unavailableWorkspaces`（不可用别名到展开路径，默认空对象）和 `turnTimeoutMs`。响应中的 `concurrency` 包含当前运行数 `active` 和并发上限 `limit`，例如 `{"active": 6, "limit": null}` 表示有 6 个运行且不限并发。此接口和下面的写入接口均需 Bearer 令牌。
+
+`POST /api/config/runtime` 接受以下五个字段中的一个或多个。省略字段保留原配置，提供 `workspaces` 时替换整个映射，删除别名时须确保全局和渠道默认目录仍有效。
+
+```json
+{
+  "workspaces": { "default": "/srv/project", "docs": "~/docs" },
+  "defaultWorkspace": "default",
+  "defaultAgent": "codex",
+  "turnTimeoutMs": 14400000,
+  "maxConcurrentRuns": null
+}
+```
+
+`maxConcurrentRuns` 接受正整数（如 `64`）或 `null`（默认不限并发）。更新时省略此字段保留当前上限，显式传入 `null` 解除上限。调高或解除上限会立即重新检查队列，调低上限不会中断已有运行。
+
+新增或变更的目录须存在，相对路径按配置文件所在目录解析。`turnTimeoutMs` 为至少 1000 的整数。校验成功后原子写入配置并立即更新内存，返回 200 和五项生效配置及 `unavailableWorkspaces`。未知字段、无效目录或参数返回 400。未启用配置文件持久化或正在关闭时返回 503。
+
 ## 统一任务入口
 
 ### 聊天接续
@@ -51,6 +106,19 @@ API 与 Dashboard 使用同一服务，默认 `http://127.0.0.1:4317`。请求�
 | `POST /api/task-nodes`               | 新建产品根任务，返回 201 目录节点             |
 | `POST /api/task-nodes/:key/children` | 在指定目录节点下创建编排子任务，返回 201 节点 |
 
+**批量操作**　`POST /api/task-nodes/batch` 接受 `{"action":"archive","targets":[{"sessionId":"<UUID>"},{"taskId":"<UUID>"}]}`。每批 1 到 100 项，每项至少有一个 ID，两个 ID 必须指向同一节点。请求结构错误返回 400。通过校验后按顺序独立执行，即使部分失败也返回 200 和 `{action,results,summary}`。每条结果含 `id`（优先用 sessionId）、原始目标字段、`ok` 和失败时的 `error`。汇总含 `total`、`succeeded`、`failed`。
+
+- `archive` 调用会话关闭流程，重复关闭成功。关闭会停止当前轮并保留历史。
+- `pause` 暂停任务调度或停止普通会话的当前轮。已暂停或无活动轮的普通会话可重复操作。
+- `resume` 先打开已关闭的会话，再按原有恢复条件继续暂停或受阻的任务。
+- `cancel` 取消编排任务及后代。普通会话按关闭处理。
+
+**任务模板**　`GET /api/task-templates` 按最近修改时间返回 `{templates}`。使用 `POST /api/task-templates` 创建（201），`PUT /api/task-templates/:id` 完整替换（200），均返回 `{template}`。模板包含服务端生成的 `id`、`createdAt`、`updatedAt`。使用 `DELETE /api/task-templates/:id` 删除（200，`{ok:true,id}`）。更新或删除不存在的模板返回 404。
+
+写入要求 `name` 去除首尾空白后为 1 到 80 字符。可选 `workspace`、`agent`、`settings`、`executionPolicy`、`instructions`（最多 4000 字符）、`criteria`（最多 2000 字符）。每个实例最多 100 个模板，超限或字段无效返回 400。创建任务时再次按目录和执行者校验模型及执行策略。
+
+`POST /api/task-nodes`、`POST /api/task-nodes/:key/children` 可传 `executionPolicy` 和 `instructions`。`POST /api/tasks` 与 `POST /api/sessions` 也可传 `instructions`。这些创建接口的附加指令最多 4000 字符，在首轮前保存到会话。
+
 `POST /api/task-nodes/search` 需要与工作台相同的认证。提交 `{"query":"之前检查支付回调有没有重复扣款的任务"}`，去除首尾空白后长度为 1 到 4096。只读检索任务名称、目标、验收条件、交付摘要、用户消息和助手回复，返回按相关度排序的 `{hits}`。每个节点最多一条，包含 `key`、`source`（`title`、`objective`、`criteria`、`summary`、`user` 或 `assistant`）、`score`、`snippet` 和 `ranges`。高亮范围为片段内的 UTF-16 左闭右开区间。片段按纯文本处理。检索不恢复会话、不执行 Agent、不向聊天入口转发。
 
 统一创建参数：
@@ -77,15 +145,15 @@ API 与 Dashboard 使用同一服务，默认 `http://127.0.0.1:4317`。请求�
 
 ## 调度模型接口
 
-| 方法与路径                     | 参数 / 结果                                                                                                       |
-| ------------------------------ | ----------------------------------------------------------------------------------------------------------------- |
-| `GET /api/tasks`               | `{tasks: TaskRecord[]}`                                                                                           |
-| `POST /api/tasks`              | sourceSessionId、key、title、非空 objective；可选 criteria、agent、workspace。返回 201 TaskRecord，创建后立即执行 |
-| `POST /api/tasks/:id/children` | 子任务 schema，返回 201 TaskRecord                                                                                |
-| `POST /api/tasks/:id/message`  | `{text,key}`；对编排节点同 key 去重排队，对交互节点执行会话输入                                                   |
-| `POST /api/tasks/:id/pause`    | 暂停节点调度并阻止后代领取队列                                                                                    |
-| `POST /api/tasks/:id/resume`   | 校验祖先与会话状态后恢复                                                                                          |
-| `POST /api/tasks/:id/cancel`   | 取消节点及后代，保留历史，生成取消报告                                                                            |
+| 方法与路径                     | 参数 / 结果                                                                                                                     |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/tasks`               | `{tasks: TaskRecord[]}`                                                                                                         |
+| `POST /api/tasks`              | sourceSessionId、key、title、非空 objective；可选 criteria、agent、workspace、instructions。返回 201 TaskRecord，创建后立即执行 |
+| `POST /api/tasks/:id/children` | 子任务 schema，返回 201 TaskRecord                                                                                              |
+| `POST /api/tasks/:id/message`  | `{text,key}`；对编排节点同 key 去重排队，对交互节点执行会话输入                                                                 |
+| `POST /api/tasks/:id/pause`    | 暂停节点调度并阻止后代领取队列                                                                                                  |
+| `POST /api/tasks/:id/resume`   | 校验祖先与会话状态后恢复                                                                                                        |
+| `POST /api/tasks/:id/cancel`   | 取消节点及后代，保留历史，生成取消报告                                                                                          |
 
 生命周期写入返回 200 `{task}`。只交互节点不提供调度暂停/恢复/取消，使用本会话控制；新增调度子任务会按需启用编排。
 
@@ -97,39 +165,67 @@ API 与 Dashboard 使用同一服务，默认 `http://127.0.0.1:4317`。请求�
 
 `GET /api/state` 返回 sessions、tasks、taskNodes、interactions、channels、workspaces、默认配置、agentCatalog、sessionCapabilities、sessionReportStates 和能力标记。
 
+响应带有基于未压缩 JSON 的 SHA-256 `ETag`。轮询时将上次的值（含引号）放入 `If-None-Match`，内容相同则返回 `304 Not Modified` 和空响应体。客户端仍应拉取当前会话的对话增量。请求接受 `gzip` 且 JSON 大于 1024 字节时，服务端返回 `Content-Encoding: gzip`，并通过 `Vary: Accept-Encoding` 区分编码。
+
+- 有活动轮次的会话携带 `activeRun`，含毫秒时间戳 `startedAt` 和可选的当前工具名 `tool`。仅在内存中维护，结束后省略，不含工具输入输出。
 - `sessions` 保存执行与原生上下文；`tasks` 保存目标与调度状态。
 - `taskNodes` 以稳定 key/parentKey 表达任务层级。独立任务的 sourceSessionId 只记录聊天来源。lastUserAt 取用户发言时间，lastProgressAt 取最近一次任务推进时间，忽略浏览、工具输出与常规同步。
 - `taskNodes[].presentation.state` 为 `ready`、`active`、`attention`、`paused`、`completed` 或 `archived`。用 `label` 展示单一状态，用 `detail` 和 `action` 展示原因和操作。等待补充归入 `paused`，取消归入 `archived`。判断是否可继续时仍须检查任务的实际状态和会话状态。历史列表使用 `presentation.history`，归档不改变 `goalState` 对应的验收或取消结果。
-- `channels[].connection` 为 starting/ready/error，表示启动状态，不是持续健康检测；不返回凭证。
+- `channels[].connection.state` 为 `starting`、`ready`、`reconnecting` 或 `error`。同级的 `at` 是最近一次状态更新的毫秒时间戳，`detail` 提供说明，不返回凭证。
 - `sessionCapabilities[id].plans` 决定原生待办入口，不能只看 Agent 名称。
-- `sessionReportStates` 只含报告更新时间索引，正文单独分页读取。
+- `sessionReportStates` 按会话列出报告更新时间和最新收到的交接事件 ID，正文单独分页读取。
 
-状态支持 ETag / If-None-Match，未变化返回 304。服务端仍构造状态投影，不承诺服务端零计算或流式推送。
+服务端复用已序列化的状态和压缩结果。数据库写入、通道连接变化或待办过期等情况会触发重新计算。
 
 ## 会话控制
 
+用 `GET /api/sessions/:id/settings` 获取 `settings`、`revision` 和 `capabilities`，以及可选的 `pendingSettings`、`settingsQueueResult`。向同一路径 POST `{settings,revision}`，成功返回 200 和包含 `queued` 的会话。运行或等待时 `queued` 为 true，`pendingSettings` 含 `id`、`settings`、`at`，当前轮继续使用原模型。每次保存都递增版本，后一次覆盖排队值。结束时或下次启动前应用并记录 `settingsQueueResult`（`id`、`state`、`message`、`at`）。空闲时立即保存并清除排队信息。版本过期、模型或档位无效、原生终端接管期间返回 400。
+
 以下路径均以 `/api/sessions/:id` 为前缀；不存在 Session 返回 404。
 
-| 子路径                     | 方法 / 参数                               | 行为                                                                          |
-| -------------------------- | ----------------------------------------- | ----------------------------------------------------------------------------- |
-| `/events`                  | GET                                       | 最近 200 个公开框架事件，无分页                                               |
-| `/transcript`              | GET `?before=&stage=`                     | 实际输入、公开回复与工具事件，120 条分页；可按本 Session 的执行阶段 UUID 筛选 |
-| `/messages`                | POST `{text}`                             | 本节点工作输入；编排节点排队                                                  |
-| `/begin`                   | POST                                      | 开始已保存的初始化任务                                                        |
-| `/stop`、`/close`、`/open` | POST                                      | 停止本轮、归档任务并关闭会话、取消归档并打开会话                              |
-| `/settings`                | GET / POST `{settings,revision}`          | 原生模型能力与本会话设置，乐观版本校验                                        |
-| `/replace-workspace`       | POST `{workspace}`                        | 当前绑定的空闲节点原地改目录，返回 201 Session；已有历史要求适配器支持        |
-| `/reset`                   | GET / POST `{revision}`                   | 查询能否重置或确认重置；任务节点保持身份，交互节点接续关系并归档原记录        |
-| `/detach`、`/attach`       | POST                                      | 原生终端交接；detach 返回 command/cwd                                         |
-| `/maintenance`             | GET                                       | 压缩能力、占用、revision、可选 lastCompaction                                 |
-| `/compact`                 | POST `{revision}`                         | 受理原生压缩，返回 202；需查询实际结果                                        |
-| `/loops`                   | GET                                       | 已接入的持续项与 revision                                                     |
-| `/loop-stop`               | POST `{loopId,revision}`                  | 停止精确来源并等待确认                                                        |
-| `/im-entry`                | GET / POST `{revision,confirmedUnknown?}` | 补建原 Bot/聊天的飞书入口；unknown 须明确确认，不是通道迁移                   |
+| 子路径                     | 方法 / 参数                                                    | 行为                                                                          |
+| -------------------------- | -------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| `/events`                  | GET                                                            | 最近 200 个公开框架事件，无分页                                               |
+| `/transcript`              | GET `?stage=&before=` 或 `?stage=&after=&updatedAfter=&minId=` | 实际输入、公开回复与工具事件，120 条分页；可按本 Session 的执行阶段 UUID 筛选 |
+| `/messages`                | POST `{text,key?,inputVersion?,steerRunId?}`                   | 工作输入，可追加到当前轮或排队                                                |
+| `/queue`                   | POST `{action,jobId,revision,...}`                             | 读取、修改、撤回或移动尚未执行的用户消息                                      |
+| `/begin`                   | POST                                                           | 开始已保存的初始化任务                                                        |
+| `/stop`、`/close`、`/open` | POST                                                           | 停止本轮、归档任务并关闭会话、取消归档并打开会话                              |
+| `/settings`                | GET / POST `{settings,revision}`                               | 原生模型能力与本会话设置，乐观版本校验                                        |
+| `/replace-workspace`       | POST `{workspace}`                                             | 当前绑定的空闲节点原地改目录，返回 201 Session；已有历史要求适配器支持        |
+| `/reset`                   | GET / POST `{revision}`                                        | 查询能否重置或确认重置；任务节点保持身份，交互节点接续关系并归档原记录        |
+| `/detach`、`/attach`       | POST                                                           | 原生终端交接；detach 返回 command/cwd                                         |
+| `/maintenance`             | GET                                                            | 压缩能力、占用、revision、可选 lastCompaction                                 |
+| `/compact`                 | POST `{revision}`                                              | 受理原生压缩，返回 202；需查询实际结果                                        |
+| `/loops`                   | GET                                                            | 已接入的持续项与 revision                                                     |
+| `/loop-stop`               | POST `{loopId,revision}`                                       | 停止精确来源并等待确认                                                        |
+| `/im-entry`                | GET / POST `{revision,confirmedUnknown?}`                      | 补建原 Bot/聊天的飞书入口；unknown 须明确确认，不是通道迁移                   |
+
+#### 对话增量
+
+`GET /api/sessions/:id/transcript` 首次返回最近 120 条，按 ID 升序排列。传入 `before=nextBefore` 加载更早记录。`before` 优先于增量参数。切换会话或 `stage` 后清空游标并重新加载。
+
+- `after` 为已加载的最大事件 ID（正整数）。单独使用时只取新 ID。
+- `updatedAfter` 为已见的最大事件时间（非负整数，毫秒）。同时传入它和 `after`，才能收到 ID 不变、`at` 增大的输入受理和工具状态更新。
+- 可选的 `minId` 为已加载窗口的最小 ID（正整数），限制原地更新的扫描范围。加载更早记录时同步下调此值。
+
+增量按 ID 升序返回最多 240 条。按 ID 覆盖或追加 `events`，保留原来的历史分页游标。响应中的 `maxAt` 是本页最大时间，无变化时 `events` 为空、`maxAt` 为 0，已有游标不回退。如果满页且末条 ID 小于原 `after`，保持原时间和 ID 上界，用末条 ID 加一作为临时 `minId` 继续查完已加载窗口，再推进时间游标。后续轮询恢复窗口最小 ID。
+
+`agent_tool` 的外置输入和输出按字段恢复。单字段超过 256 KiB 时仅返回已有的 16,384 字符预览、截断提示和 `inputBlob` 或 `outputBlob` 元数据。
+
+#### 消息与队列
+
+`GET /api/state` 的 `steerableRuns[sessionId]` 是允许追加输入的当前执行轮次标识。要追加到该轮，向 `/messages` 提交该值作为 `steerRunId`，同时传入消息正文 `text`、唯一的 UUID `key` 和对应任务节点的 `inputVersion`。原生 Agent 确认接收后返回 `steered: true`。省略 `steerRunId` 使用普通发送路径，编排任务忙时排队。轮次已变化或明确未送达时重新校验版本并走普通发送路径，不向新轮次追加。等待用户审批或回答时请先处理卡片。
+
+同一消息重试时复用 `key`。追加送达状态未确认时返回 HTTP 409 和 `unconfirmedSteer: true`，服务不会自动重发或排队。核对原生会话后再决定是否用新标识重新提交。
+
+`GET /api/state` 的 `messageQueues[taskId].items` 给出消息的 `id`、`revision` 和文本预览。`messageQueues[taskId].sendCount` 表示按当前队列预计发送给 Agent 的次数。调度时，同一任务、同一授权上下文中的连续用户消息按队列顺序用空行拼接，超过 256,000 字节时分批。内部任务指令会隔开前后的消息，优先执行和一次性授权的消息单独发送。
+
+请求 `/queue` 时将 `id` 作为 `jobId` 传入，并使用该条消息的 `revision`。使用 `read` 读取全文，`edit` 附带 `text` 修改内容，`cancel` 撤回消息，`move` 附带 `direction`（`up` 或 `down`）和 `neighborId` 调整顺序。已出队或版本过期的请求会被拒绝。`initial: true` 表示用户创建任务时提交的目标，只能编辑、读取或撤回，补充消息不能移到目标之前。
 
 工作、下载、维护、排队输入、终端占用及绑定变化分别校验，不允许旧面板覆盖新状态。只影响选中节点，已有子节点目录不随之修改。
 
-`POST /api/sessions` 是内部上下文创建接口，参数 agent、workspace（必须为已配置别名）、可选 instructions，返回 201 Session。`POST /api/sessions/:id/children` 创建只交互子节点，参数 key、title、可选 objective/agent/workspace/instructions；不复制历史或自动执行目标，父级已启用编排时委托 Task 服务创建等待输入的子任务，仍需验收，不能指定与直接父级不同的目录。产品新建统一使用 `/api/task-nodes`。
+`POST /api/sessions` 是内部上下文创建接口，参数 agent、workspace（可用别名、有效绝对路径或 `~/` 路径）、可选 instructions，返回 201 Session。`POST /api/sessions/:id/children` 创建只交互子节点，参数 key、title、可选 objective/agent/workspace/instructions；不复制历史或自动执行目标，父级已启用编排时委托 Task 服务创建等待输入的子任务，仍需验收，不能指定与直接父级不同的目录。产品新建统一使用 `/api/task-nodes`。
 
 ## 审批与提问
 
@@ -137,21 +233,25 @@ API 与 Dashboard 使用同一服务，默认 `http://127.0.0.1:4317`。请求�
 
 用户接管时，向 `POST /api/sessions/:id/takeover-question` 提交 `{"id":"<请求 UUID>"}`。路径使用提问方的 `sessionId`。接管后刷新 `/api/state`，在 `interactions` 中找到原请求，再通过下方接口回答。接管不会延长原提问的有效期。请求已结束或会话不匹配时，服务拒绝接管。
 
-`POST /api/sessions/:id/answer` 接受 `{id,answer}`。审批答案为 `{allow:boolean,scope?:"once"|"session"|"class",offerId?:string,cancel?:boolean}`，只允许请求实际提供的决定；问题答案为 `{answers:{问题ID:[答案]}}`。MCP 表单可附 action 为 accept/decline/cancel，拒绝或取消时答案为空，按原 schema 还原类型。无效答案不结算原请求。
+`POST /api/sessions/:id/answer` 接受 `{id,answer}`。审批答案为 `{allow:boolean,scope?:"once"|"session"|"class"|"directory",offerId?:string,cancel?:boolean}`，只允许请求实际提供的决定；问题答案为 `{answers:{问题ID:[答案]}}`。MCP 表单可附 action 为 accept/decline/cancel，拒绝或取消时答案为空，按原 schema 还原类型。无效答案不结算原请求。
 
-`GET /api/sessions/:id/approval-policy` 返回 `frameworkMode/frameworkModes`、`nativeSource`（inherit/session）、`nativeModes/nativeOptionsLoaded`、最近的 `nativeState`、覆盖说明及 `mode/defaulted/revision/canRevoke`。执行策略字段包括 `executionPolicy`、`executionPlan`、`executionCapabilities`、`executionPresets` 和 `executionLabel`。普通读取不探测 Agent。加 `?refresh=1` 可核验当前版本支持的策略，不启动用户任务。
+`GET /api/sessions/:id/approval-policy` 返回 `frameworkMode/frameworkModes`、`nativeSource`（inherit/session）、`nativeModes/nativeOptionsLoaded`、最近的 `nativeState`、覆盖说明及 `mode/defaulted/revision/canRevoke`。执行策略字段包括 `executionPolicy`、`executionPlan`、`executionCapabilities`、`executionPresets` 和 `executionLabel`。普通读取不探测 Agent。`?refresh=execution` 仅检测执行能力，`?refresh=1` 还会读取原生审批选项，两者均不启动用户任务。
+
+`promptCounts` 按本会话的审批规则返回 `{rule,count}` 列表，统计需人工处理的申请，含等待中、已处理及超时的请求。自动放行不计入。审批交互的 `approvalRuleCount` 是发出该申请时同一规则的累计次数，含本次。
+
+`nativeReviewPromptCount` 仅在当前 `native-auto` 配置收到原生 `on-request` 和 `auto_review` 或其兼容名称 `guardian_subagent` 的回执后返回。它统计从 `nativeState.at` 起收到的人工申请，含待处理及超时请求。字段缺失表示尚无匹配回执，不能按零次处理。
 
 向同一地址 POST 时，使用最新的 `revision`，以下三种请求只能选一种。
 
-| 用途                       | 请求体                                                   | 生效范围                                                                                                                                                       |
-| -------------------------- | -------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 设置执行策略               | `{executionPolicy:{version:1,preset,boundary},revision}` | 显式选择执行范围时才传给原生。运行中保存会排队，下一轮启动时核验                                                                                               |
-| 首次审批时设置后续轮次     | `{futureTurns:{requestId,preset},revision}`              | 仅限带 `futureTurnChoice` 的待审批请求。先读取原生能力，从支持的 `risk`、`ask`、`quiet` 中选择。服务端固定沙箱类型，只设置本会话后续轮次，当前请求仍需单独答复 |
-| 调整原有审批设置或撤销授权 | `{mode,frameworkMode?,revision,revoke?}`                 | `frameworkMode` 可选 risk-based、manual 或 native。使用 `mode=native` 沿用原生配置。指定其他原生选项前需核验能力。此操作不修改共享配置或沙箱                   |
+| 用途                       | 请求体                                                   | 生效范围                                                                                                                                                                      |
+| -------------------------- | -------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 设置执行策略               | `{executionPolicy:{version:1,preset,boundary},revision}` | 显式选择执行范围时才传给原生。运行中保存会排队，下一轮启动时核验                                                                                                              |
+| 首次审批时设置后续轮次     | `{futureTurns:{requestId,preset},revision}`              | 仅限带 `futureTurnChoice` 的待审批请求。先读取原生能力，从支持的 `native-auto`、`risk`、`ask`、`quiet` 中选择。服务端固定沙箱类型，只设置本会话后续轮次，当前请求仍需单独答复 |
+| 调整原有审批设置或撤销授权 | `{mode,frameworkMode?,revision,revoke?}`                 | `frameworkMode` 可选 risk-based、manual 或 native。使用 `mode=native` 沿用原生配置。指定其他原生选项前需核验能力。此操作不修改共享配置或沙箱                                  |
 
-工具答复的旧选项 `scope:auto` 已停用。使用 `scope:class` 时必须将当前请求的 `approvalOffer.id` 作为 `offerId` 提交，框架只向原生回传单次允许。详见[会话执行策略](execution-policy.md)、[审批策略](session-approvals.md)和 [MCP 交互](mcp-elicitation.md)。
+工具答复的旧选项 `scope:auto` 已停用。使用 `scope:class` 或 `scope:directory` 时必须将当前请求的 `approvalOffer.id` 作为 `offerId` 提交，框架只向原生回传单次允许。两种授权不能互换。仅当 `approvalOptions` 提供 `directory` 时才可选用目录授权。显示 `approvalRisk.scope.directory` 的完整路径和操作说明后再提交。服务端绑定当前目录、权限类型和时限，客户端不能自选目录。详见[会话执行策略](execution-policy.md)、[审批策略](session-approvals.md)和 [MCP 交互](mcp-elicitation.md)。
 
-`GET /api/sessions/:id/approval-grants` 返回 `{items,automation,revision,releasePending}`。使用最新 `{revision,epoch:automation.epoch}` 向同一会话的 `/approval-grants/:grantId/revoke`、`/approval-automation/pause` 或 `/approval-automation/resume` 发 POST。返回最新审批策略。版本过期、跨会话或过期授权会被拒绝。批量清除仍使用审批策略接口的 `revoke:true`，不会修改排队设置。
+`GET /api/sessions/:id/approval-grants` 返回 `{items,automation,revision,releasePending}`。每项框架授权的 `persistence` 为 `turn` 或 `session`，分别代表本轮或本会话。仅在卡片提供对应选项时可以提交 `scope:session`。授权后会立即重新核验同一会话的待审批请求，命中授权的请求会自动通过。使用最新 `{revision,epoch:automation.epoch}` 向同一会话的 `/approval-grants/:grantId/revoke`、`/approval-automation/pause` 或 `/approval-automation/resume` 发 POST。返回最新审批策略。版本过期、跨会话或过期授权会被拒绝。批量清除仍使用审批策略接口的 `revoke:true`，不会修改排队设置。
 
 `GET /api/sessions/:id/approval-audit` 返回 `{items,metrics}`。指标针对整个会话，口径见[审批设计](risk-based-approvals-design.md)。列表最多返回 100 条最近请求，含请求身份、最新风险/规则、决定来源及原生回执状态；不返回原始证据载荷。不重放操作。认证与会话范围沿用其他 Dashboard 管理接口。
 
@@ -170,6 +270,10 @@ API 与 Dashboard 使用同一服务，默认 `http://127.0.0.1:4317`。请求�
 `GET /api/sessions/:id/usage?before=<cursor>&limit=20` 返回 `tokenInformation`、`runs` 和 `nextBefore`；limit 为 1–50。`tokenInformation.cumulative`（当前原生会话）、`taskCumulative`（跨多次重置与压缩的本任务累计）、`currentRound` 与可选 `subtree`（本任务及全部递归子任务总计，单会话查询含 `children` 明细）包含合计、输入、输出、缓存读取/写入、思考明细、缓存读取占输入、作用域、采样时间和完整性；顶层 context/contextAt 表示上下文及其独立采样时间。轮次记录提供执行类型、状态、分项和来源，不公开内部基线。`GET /api/state` 的 `tokenUsage: true` 表示支持用量页，`sessionUsage` 是按会话 ID 索引的已有摘要（含 `taskCumulative` 与不含 `children` 的 `subtree`），不逐会话扫描原生历史；打开单会话用量页时可只读补查 Codex。所有查询沿用 bearer/Host/Origin 边界，不调用模型或改变会话更新时间。
 
 会话 `maintenance` 与 `records` 查询附带 `tokenInformation`，提供与聊天信息区一致的上下文、消耗及口径详情；`maintenance.lastCompaction.tokens` 可包含本次压缩前后计数。`records.usage` 仅在已采集或原生历史补读的快照与当前 Agent/nativeId 匹配时返回，不复用重置前的事件作为当前用量；只读补查不改变管理 revision 和会话更新时间。缺失计数不返回伪造的零或压缩率。
+
+`GET /api/sessions/:id/workspace-document?path=<路径>&stageId=<可选>&eventId=<可选>&reportId=<可选>&basePath=<可选>` 用于检查并读取会话关联文件。工作目录内文件直接允许；位于工作目录之外的文件仅当其为本会话已下载附件、或在指定 `eventId` 消息 / `reportId` 报告 / 已授权 `basePath` 文档中明确引用时才允许访问，且始终拒绝敏感路径与凭证文件（如 `.git`、`.ssh`、`.tab-ai` 非附件文件、`.env*`、`credentials.json`、`token`、`state.sqlite*`、`*.pem`/`*.key` 等）。返回 `kind`（`text`、`image`、`video`、`audio` 或 `download`）、`filename`、`path`、`size`、`mime`、`source`（`workspace`、`session-reference` 或 `attachment`）、`downloadable`，以及文本文件的 `content` 或不可在线预览时的 `reason`。
+
+`GET /api/sessions/:id/workspace-document/raw` 使用相同鉴权、来源校验与防竞态句柄校验，按流式响应返回原文件（上限 200 MB，支持 HTTP `Range`）。仅白名单安全媒体类型（常见图片/视频/音频且不超过 64 MB）在未传 `download=1` 时返回 `inline`，其余文件（含 `.html`、`.zip` 等）一律返回 `application/octet-stream` 与 `Content-Disposition: attachment`，并附加 `X-Content-Type-Options: nosniff` 与 `Content-Security-Policy: default-src 'none'; sandbox`。
 
 ## Bot 与接入向导
 
@@ -203,8 +307,8 @@ API 与 Dashboard 使用同一服务，默认 `http://127.0.0.1:4317`。请求�
 
 确认请求：`{"action":"confirm","stageId":"目标阶段UUID","acceptFacts":false}`。报告 ready 且快照有效才激活；事实版必须明确 acceptFacts。原生上下文延迟至首次业务轮次建立；重复确认已激活阶段不重复执行。
 
-工作台在首次执行前可向同一路径提交 `{ "action": "switch-draft", "agent": "claude", "stageId": "...", "revision": 0 }`。stageId 取当前阶段，revision 取 settingsRevision，缺省为 0。仅适用于未执行、无原生上下文、无排队任务的初始草稿。切换前后都检查绑定和版本，核验目标能力，清除旧模型与临时授权，保留任务、会话、初始阶段和子任务。普通 prepare 操作另支持 expectedStageId 和 expectedRevision，用于拒绝其他端已修改的配置。
+工作台在首次执行前（或刚重置且尚无新对话证据的空阶段）可向同一路径提交 `{ "action": "switch-draft", "agent": "claude", "stageId": "...", "revision": 0 }`。stageId 取当前阶段，revision 取 settingsRevision，缺省为 0。切换前后都检查绑定和版本，按目标能力自动适配已有 `executionPolicy`，清除旧模型与临时授权，保留任务、会话、初始阶段和子任务。普通 prepare 操作另支持 expectedStageId 和 expectedRevision，用于拒绝其他端已修改的配置。
 
-同一入口还支持 cancel、retry-input、acknowledge-input、resume-queue、retry-queue、dismiss-queue，均需 stageId。未知输入不自动重放；retry-input 和 retry-queue 是用户核对后的明确重试。流程见 [Agent 接力](agent-relay.md)。
+同一入口还支持 `cancel`、`retry-report`（重新生成失败或事实版交接报告）、`retry-input`、`acknowledge-input`、`resume-queue`、`retry-queue`、`dismiss-queue`，均需 stageId。未知输入不自动重放；retry-input 和 retry-queue 是用户核对后的明确重试。流程见 [Agent 接力](agent-relay.md)。
 
-Agent 接力的 prepare 请求还可携带目标 Agent 支持的 `approvalPolicy`；未指定时继承已设置的可移植 executionPolicy 并重新核验目标能力；没有此策略时使用目标默认。不继承来源原生临时许可。prepare 也可显式提供目标支持的 executionPolicy，与 approvalPolicy 互斥。`GET /api/sessions/:id/relay-models?agent=...` 同时返回 `approvalModes` 和 `defaultApprovalPolicy`，供预览选择。relay 响应中的阶段包含轻量的 `inputReceipt` / `reportRead`（均在 transition 下），对话 transcript 返回服务端 `task_report_read` 事件。输入快照的 sending 不代表原生受理；submitted 带 receipt 时才有本版本的受理依据，历史无回执记录不据此推断成功。
+Agent 接力的 prepare 请求还可携带目标 Agent 支持的 `approvalPolicy`；未指定时按目标 Agent 实测能力自动继承并安全转换已有 `executionPolicy`（`quiet` 降级为 `ask`，不兼容范围/策略向安全兼容方向调整并在预览中标出 `policyAdjustedNote`）；没有此策略时使用目标默认。不继承来源原生临时许可。prepare 也可显式提供目标支持的 executionPolicy（不支持时明确拒绝），与 approvalPolicy 互斥。`GET /api/sessions/:id/relay-models?agent=...` 使用共享探针缓存，同时返回 `models`、`approvalModes`、`executionCapabilities`、`carriedExecutionPolicy`、`policyAdjustedNote` 和 `defaultApprovalPolicy`，供预览选择。relay 响应中的阶段包含轻量的 `inputReceipt` / `reportRead`（均在 transition 下），对话 transcript 返回服务端 `task_report_read` 事件。输入快照的 sending 不代表原生受理；submitted 带 receipt 时才有本版本的受理依据，历史无回执记录不据此推断成功。

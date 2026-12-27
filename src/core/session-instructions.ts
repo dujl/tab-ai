@@ -5,6 +5,7 @@ export const instructionsSchema = z
   .string()
   .max(16_000, '附加指令最多 16000 字符')
   .refine((value) => !value.includes('\0'), '附加指令不能包含 NUL 字符');
+export const dashboardInstructionsSchema = instructionsSchema.max(4000, '附加指令最多 4000 字符');
 export function sessionInstructions(value?: string): string | undefined {
   if (value === undefined) return undefined;
   const text = instructionsSchema.parse(value);

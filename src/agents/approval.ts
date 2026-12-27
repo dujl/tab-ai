@@ -1,3 +1,4 @@
+import { redactToolText } from '../core/tool-privacy.js';
 import type { Interaction } from '../core/types.js';
 import { sameWorkspace } from '../core/session-workspace.js';
 import { commandEffectSummary } from './command-effects.js';
@@ -180,6 +181,83 @@ function commandSummary(command: string): {
   };
 }
 
+type Summary = NonNullable<Interaction['approvalSummary']>;
+type Preview = NonNullable<Summary['preview']>;
+
+function commandPreview(command: string): Preview {
+  // Mask whole arguments before clipping, including credentials split over lines.
+  let masked = command.replace(
+    /((?:^|\s)--(?:password|token|api-key|access-token)(?:=|\s+))(?:"(?:[^"\\]|\\.)*"|'[^']*'|\S+)/gi,
+    '$1[已脱敏]',
+  );
+  if (/\b(?:curl|wget)\b/i.test(command)) {
+    masked = masked.replace(
+      /((?:^|\s)(?:--(?:data(?:-\w+)?|json|form|header|cookie|user|post-data)(?:=|\s+)|-[dFHbu]\s*))(?:"(?:[^"\\]|\\.)*"|'[^']*'|\S+)/g,
+      '$1[已脱敏]',
+    );
+  }
+  masked = masked.replace(/(https?:\/\/[^\s'"?\\]+)\?[^\s'"\\]*/gi, '$1?[已脱敏]');
+  const lines = redactToolText(masked, Infinity)
+    .split(/\r\n?|\n/)
+    .filter((line) => line.trim());
+  const chars = Array.from(lines.slice(0, 3).join('\n'));
+  const truncated = lines.length > 3 || chars.length > 220;
+  return {
+    kind: 'command',
+    text: truncated ? chars.slice(0, 219).join('').trimEnd() + '…' : chars.join(''),
+    truncated,
+  };
+}
+
+type LineStats = { added: number; removed: number; write: boolean };
+const lineCount = (text: string) => (text ? text.replace(/\r?\n$/, '').split('\n').length : 0);
+function totalStats(parts: (LineStats | undefined)[]): LineStats | undefined {
+  if (!parts.length) return;
+  const total = { added: 0, removed: 0, write: true };
+  for (const part of parts) {
+    if (!part) return;
+    total.added += part.added;
+    total.removed += part.removed;
+    total.write &&= part.write;
+  }
+  return total;
+}
+function lineStats(value: unknown): LineStats | undefined {
+  if (!value || typeof value !== 'object') return;
+  const data = value as Record<string, unknown>;
+  const diff = data.diff ?? data.unified_diff ?? data.unifiedDiff;
+  if (typeof diff === 'string') {
+    let added = 0,
+      removed = 0;
+    for (const line of diff.split('\n')) {
+      if (/^(?:\+\+\+|---)(?:\s|$)/.test(line)) continue;
+      if (line.startsWith('+')) added++;
+      if (line.startsWith('-')) removed++;
+    }
+    if (added || removed) return { added, removed, write: false };
+  }
+  const edits = data.Edits ?? data.edits;
+  if (Array.isArray(edits)) return totalStats(edits.map(lineStats));
+  const before = data.old_string ?? data.Target ?? data.oldText;
+  const after = data.new_string ?? data.Replacement ?? data.newText;
+  if (typeof before === 'string' && typeof after === 'string')
+    return { added: lineCount(after), removed: lineCount(before), write: false };
+  const content = data.Content ?? data.CodeContent ?? data.content;
+  if (typeof content === 'string') {
+    const deletion = /delete|remove/.test(String(data.kind ?? data.type ?? ''));
+    return deletion
+      ? { added: 0, removed: lineCount(content), write: false }
+      : { added: lineCount(content), removed: 0, write: true };
+  }
+}
+
+function filePreview(stats: LineStats | undefined, files: number): Preview | undefined {
+  if (!stats) return files ? { kind: 'files', text: `涉及 ${files} 个文件` } : undefined;
+  return stats.write
+    ? { kind: 'files', text: `写入 ${stats.added} 行` }
+    : { kind: 'diff', text: `+${stats.added} / -${stats.removed} 行` };
+}
+
 // Presentation only: the native approval request and the decision are never rewritten.
 // Suppress Codex transport bookkeeping and alternative (persistent) approval choices.
 const codexMetadata = new Set([
@@ -207,8 +285,9 @@ export function approvalPresentation(
       ? (params as Record<string, unknown>)
       : { request: params };
   const sections: NonNullable<Interaction['approvalSections']> = [];
-  if (typeof data.command === 'string' && data.command.length)
-    sections.push({ label: labels.command!, value: data.command });
+  const command =
+    typeof data.command === 'string' && data.command.trim() ? data.command : undefined;
+  if (command) sections.push({ label: labels.command!, value: command });
   else if (commandExpected || (codex && data.kind === 'command'))
     sections.push({
       label: labels.command!,
@@ -234,19 +313,42 @@ export function approvalPresentation(
       continue;
     sections.push({ label: labels[key] ?? key, value: readable(value) });
   }
-  const facts = [
-    { label: labels.cwd!, value: compact(executionCwd ?? '原生未单独提供', 240) },
-    { label: '会话默认目录', value: compact(workspace, 240) },
-  ];
+  const facts =
+    executionCwd && !differentDirectory
+      ? [{ label: '工作目录', value: compact(workspace, 240) }]
+      : [
+          { label: labels.cwd!, value: compact(executionCwd ?? '原生未单独提供', 240) },
+          { label: '会话默认目录', value: compact(workspace, 240) },
+        ];
   let operation = tool ? `调用 ${compact(tool, 60)}` : '执行原生工具操作',
     caution: string | undefined;
-  const command = typeof data.command === 'string' ? data.command : undefined;
+  let preview: Preview | undefined;
   if (command) {
+    preview = commandPreview(command);
     const summary = commandSummary(command);
     operation = summary.operation;
     caution = summary.caution;
     facts.push({ label: '执行器', value: summary.executors });
-    facts.push(...(summary.facts ?? []));
+    for (const fact of summary.facts ?? [])
+      facts.push({ ...fact, value: redactToolText(fact.value, Infinity) });
+    if (codex && Array.isArray(data.commandActions)) {
+      const hints: string[] = [];
+      for (const action of data.commandActions) {
+        if (!action || typeof action !== 'object') continue;
+        const { type, path, name, query } = action;
+        const label =
+          type === 'read'
+            ? '读取'
+            : type === 'listFiles'
+              ? '列出文件'
+              : type === 'search'
+                ? '搜索'
+                : undefined;
+        if (label)
+          hints.push([label, query, path ?? name].filter((v) => typeof v === 'string').join(' '));
+      }
+      if (hints.length) facts.push({ label: '原生操作提示', value: compact(hints.join('、')) });
+    }
     const hosts = new Set<string>();
     let urls = 0;
     for (const match of command.matchAll(/https?:\/\/[^\s'"<>\\]+/g)) {
@@ -260,12 +362,13 @@ export function approvalPresentation(
     }
     if (hosts.size)
       facts.push({ label: '命令含网址', value: compact(`${urls} 处 · ${[...hosts].join('、')}`) });
-  } else if (commandExpected) {
+  } else if (commandExpected || (codex && data.kind === 'command')) {
     operation = '未提供具体命令';
     caution = '请拒绝并在原生终端确认。';
-  } else if (typeof data.file_path === 'string') {
+  } else if (typeof (data.file_path ?? data.path) === 'string' && !data.changes) {
     operation = tool === 'Read' ? '读取文件' : '操作文件';
-    facts.push({ label: '文件路径', value: compact(data.file_path) });
+    facts.push({ label: '文件路径', value: compact(String(data.file_path ?? data.path)) });
+    preview = filePreview(lineStats(data), 0);
   } else if (data.changes) {
     const entries = Array.isArray(data.changes)
       ? data.changes.map((v) => [undefined, v] as const)
@@ -281,7 +384,7 @@ export function approvalPresentation(
           ? (change.kind as Record<string, unknown>)
           : {};
       const type = String(kind.type ?? change.kind ?? change.type ?? '');
-      const path = key ?? change.path;
+      const path = key ?? change.path ?? change.file_path;
       const move = kind.movePath ?? kind.move_path ?? change.movePath ?? change.move_path;
       actions.push(
         /delete|remove/.test(type) ? '删除文件' : move ? '移动或重命名文件' : '修改文件',
@@ -290,6 +393,10 @@ export function approvalPresentation(
         `${typeof path === 'string' ? compact(path) : '动态或未知路径'}${typeof move === 'string' ? ` → ${compact(move)}` : ''}`,
       );
     }
+    preview = filePreview(
+      totalStats(entries.map(([, value]) => lineStats(value))) ?? lineStats(data),
+      targets.length,
+    );
     const operations = [...new Set(actions)].sort(
       (a, b) => Number(b === '删除文件') - Number(a === '删除文件'),
     );
@@ -308,9 +415,9 @@ export function approvalPresentation(
     caution = '原生仅提供权限类型或匹配范围，不能据此确认本次具体操作；请核对完整请求。';
   }
   const directoryNote = differentDirectory
-    ? '本次工具指定了与会话默认目录不同的执行目录；批准将沿用原生请求的目录，不会修改会话设置。'
+    ? '本次执行目录不同，批准不会修改会话设置。'
     : !executionCwd
-      ? '原生未提供本次工具执行目录；会话默认目录仅供参考，不能据此确认工具的实际执行目录。'
+      ? '未提供执行目录，不能据此确认实际路径。'
       : undefined;
   caution = [directoryNote, caution].filter(Boolean).join('\n') || undefined;
   // Native declarations remain explicitly attributed; these are not a model's safety assessment.
@@ -321,6 +428,23 @@ export function approvalPresentation(
       ) ||
       !section.value.trim() ||
       (section.label === '文件路径' && typeof data.file_path === 'string') ||
+      (!command &&
+        [
+          'path',
+          'Target',
+          'Replacement',
+          'Content',
+          'CodeContent',
+          'diff',
+          'unified_diff',
+          'unifiedDiff',
+          'Edits',
+          'edits',
+          'oldText',
+          'newText',
+          '文件修改',
+        ].includes(section.label) &&
+        !!preview) ||
       (section.label === '操作说明' && (section.value === command || section.value === tool))
     )
       continue;
@@ -340,12 +464,15 @@ export function approvalPresentation(
         '本会话授权规则',
         '超时设置',
       ].includes(section.label)
-        ? compact(section.value, 100)
+        ? compact(redactToolText(section.value, Infinity), 100)
         : '已提供，查看完整请求。',
     });
   }
   const priorities = [
+    '工作目录',
+    'Agent 申请原因',
     '操作明细',
+    '原生操作提示',
     '影响文件',
     '涉及服务',
     '服务操作',
@@ -376,9 +503,20 @@ export function approvalPresentation(
       label: '其他参数',
       value: `${facts.length - visibleFacts.length} 项，查看完整请求。`,
     });
+  if (preview)
+    visibleFacts.unshift({
+      label:
+        preview.kind === 'command' ? '命令预览' : preview.kind === 'diff' ? '变更行数' : '文件概览',
+      value: preview.text,
+    });
   return {
     approvalSections: sections,
-    approvalSummary: { operation, facts: visibleFacts, ...(caution ? { caution } : {}) },
+    approvalSummary: {
+      operation,
+      ...(preview ? { preview } : {}),
+      facts: visibleFacts,
+      ...(caution ? { caution } : {}),
+    },
     detail: sections.map((s) => `${s.label}\n${s.value}`).join('\n\n'),
   };
 }

@@ -1,3 +1,4 @@
+import { APP_VERSION } from '../version.js';
 import { randomBytes } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
@@ -32,6 +33,7 @@ export function wechatQrUrl(value: string): string {
   return url.href;
 }
 export class WechatApiError extends Error {
+  override name = 'WechatApiError';
   constructor(readonly code?: number) {
     super(
       code === -14
@@ -75,7 +77,12 @@ export class WechatApi {
               body: JSON.stringify({
                 ...data,
                 ...(this.token
-                  ? { base_info: { channel_version: '0.4.0', bot_agent: 'tab-ai/0.4.0' } }
+                  ? {
+                      base_info: {
+                        channel_version: APP_VERSION,
+                        bot_agent: `tab-ai/${APP_VERSION}`,
+                      },
+                    }
                   : {}),
               }),
             }

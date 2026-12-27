@@ -1,3 +1,5 @@
+import { APP_VERSION } from '../src/version.js';
+import type { ChannelState } from '../src/channels/lifecycle.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
@@ -45,7 +47,7 @@ test('WeChat API preserves uint64 IDs and authenticates only bot POSTs; errors r
   assert.equal(result.message_id, '18446744073709551615');
   assert.equal(result.item.svr_id, '18446744073709551614');
   assert.equal(requests[0].init.headers.Authorization, 'Bearer private');
-  assert.equal(JSON.parse(requests[0].init.body).base_info.bot_agent, 'tab-ai/0.4.0');
+  assert.equal(JSON.parse(requests[0].init.body).base_info.bot_agent, `tab-ai/${APP_VERSION}`);
   await new WechatApi(config.baseUrl, undefined, request).call(
     'get_qrcode_status?qrcode=abc',
     undefined,
@@ -196,6 +198,74 @@ test('WeChat persists cursors and quote routing across restart; missing quotes n
       channel.send({ ...child, route: { ...child.route, sender: 'eve' } }, 'leak'),
       /不匹配/,
     );
+  } finally {
+    await channel.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('WeChat empty polls never rewrite a stable cursor and expired login ends polling', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'wechat-idle-'));
+  const states: ChannelState[] = [];
+  let polls = 0;
+  const request: typeof fetch = async (url) => {
+    if (String(url).endsWith('/getconfig')) return Response.json({ ret: 0 });
+    polls++;
+    if (polls === 1) return Response.json({ msgs: [] });
+    if (polls < 5) return Response.json({ msgs: [], get_updates_buf: 'same' });
+    return Response.json({ ret: -14, errmsg: 'secret-token' });
+  };
+  t.mock.method(console, 'error', () => {});
+  const channel = new WechatChannel(config, resolve, dir, request);
+  try {
+    await channel.start(
+      async () => {},
+      (state) => states.push(state),
+    );
+    await until(() => polls === 1);
+    assert.equal(readdirSync(dir).length, 0);
+    await until(() => polls >= 3);
+    const file = join(dir, 'wechat', readdirSync(join(dir, 'wechat'))[0]!);
+    const before = statSync(file, { bigint: true });
+    await until(() => states.length > 0);
+    const after = statSync(file, { bigint: true });
+    assert.equal(after.ino, before.ino);
+    assert.equal(after.mtimeNs, before.mtimeNs);
+    assert.equal(JSON.parse(readFileSync(file, 'utf8')).cursor, 'same');
+    assert.deepEqual(
+      states.map((s) => s.state),
+      ['error'],
+    );
+    assert.equal(states[0]!.detail, '微信登录已失效，请在接入向导重新扫码。');
+    assert.equal(polls, 5);
+  } finally {
+    await channel.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('WeChat reports only sustained failures and announces recovery on an empty response', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'wechat-recover-'));
+  const transitions: [number, string][] = [];
+  let polls = 0;
+  const request: typeof fetch = async (url) => {
+    if (String(url).endsWith('/getconfig')) return Response.json({ ret: 0 });
+    if (++polls <= 2) throw Error('transient');
+    return Response.json({ msgs: [] });
+  };
+  t.mock.method(console, 'error', () => {});
+  const channel = new WechatChannel(config, resolve, dir, request);
+  try {
+    await channel.start(
+      async () => {},
+      (state) => transitions.push([polls, state.state]),
+    );
+    await until(() => transitions.length === 2, 6000);
+    assert.deepEqual(transitions, [
+      [2, 'reconnecting'],
+      [3, 'ready'],
+    ]);
+    assert.equal(readdirSync(dir).length, 0);
   } finally {
     await channel.stop();
     rmSync(dir, { recursive: true, force: true });

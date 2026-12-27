@@ -37,6 +37,7 @@ export interface AgentStage {
       | 'cancelled';
     continueTask: boolean;
     instructions: string;
+    policyAdjustedNote?: string;
     error?: string;
     inputEventId?: number;
     inputRunId?: string;
@@ -56,7 +57,10 @@ export interface AgentStage {
 
 // One row per execution context. This is not another task or a copy of native history.
 export class AgentStageStore {
-  constructor(private db: DatabaseSync) {
+  constructor(
+    private db: DatabaseSync,
+    private readonly changed?: () => void,
+  ) {
     db.exec(`CREATE TABLE IF NOT EXISTS agent_stages(
       id TEXT PRIMARY KEY, session_id TEXT NOT NULL, ordinal INTEGER NOT NULL,
       state TEXT NOT NULL, request_key TEXT UNIQUE, data TEXT NOT NULL,
@@ -103,6 +107,7 @@ export class AgentStageStore {
         stage.transition ? JSON.stringify([stage.sessionId, stage.transition.key]) : null,
         JSON.stringify(stage),
       );
+    this.changed?.();
   }
   create(
     session: Session,
@@ -191,7 +196,7 @@ export class AgentStageStore {
       } else if (t.phase === 'submitting') {
         t.phase = 'unconfirmed';
         t.error = '服务重启，交接输入提交结果未确认；未自动重放。';
-      }
+      } else if (!t.queue.some((q) => q.state === 'processing')) continue;
       for (const q of t.queue) if (q.state === 'processing') q.state = 'unconfirmed';
       this.save(stage);
     }

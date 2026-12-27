@@ -1,8 +1,9 @@
 import { statSync, lstatSync } from 'node:fs';
-import { dirname, isAbsolute, relative, resolve } from 'node:path';
+import { homedir } from 'node:os';
+import { dirname, isAbsolute, parse, relative, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import type { Session } from './types.js';
-import { assessCommand } from './approval-command.js';
+import { assessCommand, detectHighRiskCommand } from './approval-command.js';
 import {
   canonicalApprovalPath as canonical,
   insideApprovalRoot as inside,
@@ -22,6 +23,7 @@ export interface ApprovalEvidence {
   incomplete?: boolean;
   tool?: string;
   nativeGrantMatched?: boolean;
+  nativeScopedRule?: boolean;
   requireHuman?: string;
   nativeChildId?: string;
   environmentId?: string;
@@ -37,6 +39,8 @@ export interface ApprovalRisk {
   category?:
     | 'workspace-read'
     | 'workspace-edit'
+    | 'directory-read'
+    | 'directory-edit'
     | 'project-test'
     | 'process-inspection'
     | 'local-inspection'
@@ -48,7 +52,7 @@ export interface ApprovalRisk {
   };
   rule: string;
   version: '1' | '2' | '3';
-  scope?: { key: string; label: string };
+  scope?: { key: string; label: string; directory?: string; ancestors?: string[] };
   targetDigest?: string;
   fingerprint: string;
 }
@@ -61,23 +65,36 @@ function object(value: unknown): Record<string, unknown> {
 // native parsed actions are display hints, never evidence of a safe command.
 const commandFields = new Set([
   'command',
+  'CommandLine',
   'cwd',
+  'Cwd',
   'itemId',
   'threadId',
   'turnId',
   'kind',
+  'environmentId',
   'approvalId',
   'commandActions',
+  'description',
+  'timeout',
   'reason',
   'startedAtMs',
   'availableDecisions',
   'proposedExecpolicyAmendment',
   'proposedNetworkPolicyAmendments',
 ]);
+export function nonLocalEnvironment(value: unknown): value is string {
+  return typeof value === 'string' && value.trim() !== '' && value !== 'local';
+}
+export function normalCommandKind(value: unknown): boolean {
+  return value == null || value === 'command' || value === 'exec' || value === 'commandExecution';
+}
 function hasUnverifiedCommandInput(data: Record<string, unknown>) {
   return (
     Object.entries(data).some(([key, value]) => value != null && !commandFields.has(key)) ||
-    (data.kind != null && data.kind !== 'command')
+    !normalCommandKind(data.kind) ||
+    (data.environmentId != null &&
+      (typeof data.environmentId !== 'string' || nonLocalEnvironment(data.environmentId)))
   );
 }
 // Parse the original command, never a shell-normalized display string. Only a
@@ -91,6 +108,15 @@ function literalFileRead(command: string) {
   return { path: match[2]!, maxBytes: match[1] === 'cat' ? 65536 : 1048576 };
 }
 
+export function hasVerifiedWorkspaceSandbox(session: Session): boolean {
+  const state = session.nativeApprovalState;
+  return (
+    state?.verification === 'native-reported' &&
+    (state.sandbox === 'workspaceWrite' || state.sandbox === 'readOnly') &&
+    state.networkAccess === false
+  );
+}
+
 // A new classification is advisory until its exact operation is opted in here.
 export function eligibleApproval(risk: ApprovalRisk) {
   if (risk.version !== '3') return false;
@@ -98,15 +124,201 @@ export function eligibleApproval(risk: ApprovalRisk) {
     return (
       risk.rule === 'literal-pwd' ||
       risk.rule === 'literal-file-read' ||
-      risk.rule === 'workspace-read'
+      risk.rule === 'workspace-read' ||
+      risk.rule === 'workspace-read-command'
     );
+  if (risk.level === 'low')
+    return risk.category === 'process-inspection' && risk.rule === 'process-inspection';
   return (
     risk.level === 'medium' &&
     ((risk.rule === 'workspace-edit' && risk.category === 'workspace-edit') ||
-      (risk.rule === 'isolated-test' && risk.category === 'project-test' && !risk.automatic))
+      (['isolated-test', 'trusted-project-test'].includes(risk.rule) &&
+        risk.category === 'project-test') ||
+      (risk.rule === 'loopback-inspection' && risk.category === 'local-inspection') ||
+      (risk.rule === 'bounded-command-batch' && risk.category === 'bounded-commands'))
   );
 }
+// Outside the workspace the normal rules stay closed. A directory offer is a
+// separate, user-issued turn grant, scoped to verified files of one operation.
+export function eligibleTurnGrant(risk: ApprovalRisk) {
+  return (
+    eligibleApproval(risk) ||
+    (risk.version === '3' &&
+      risk.rule === 'path-boundary' &&
+      risk.level === 'high' &&
+      !risk.automatic &&
+      !!risk.scope?.directory &&
+      !!risk.targetDigest &&
+      (risk.category === 'directory-read' || risk.category === 'directory-edit'))
+  );
+}
+
+const fileChangeFields = new Set([
+  'threadId',
+  'turnId',
+  'itemId',
+  'approvalId',
+  'startedAtMs',
+  'reason',
+  'availableDecisions',
+  'cwd',
+  'changes',
+]);
+const fileReadFields = new Set([
+  'file_path',
+  'path',
+  'Path',
+  'TargetFile',
+  'AbsolutePath',
+  'locations',
+  'description',
+  'permission',
+  'cwd',
+  'Cwd',
+  'offset',
+  'limit',
+]);
+const fileEditFields = new Set([
+  ...fileReadFields,
+  'Edits',
+  'CodeContent',
+  'Target',
+  'Append',
+  'Content',
+  'content',
+  'Contents',
+  'NewContent',
+  'Overwrite',
+  'Replacement',
+  'ReplacementContent',
+  'ReplacementChunks',
+  'TargetContent',
+  'StartLine',
+  'EndLine',
+  'AllowMultiple',
+  'old_string',
+  'new_string',
+  'replace_all',
+  'diff',
+  'patch',
+]);
+
+function directoryProposal(evidence: ApprovalEvidence, paths: string[]) {
+  const data = object(evidence.input);
+  if (data.changes != null) {
+    if (
+      evidence.kind !== 'edit' ||
+      !['codex', 'traecli'].includes(evidence.agent) ||
+      Object.keys(data).some((key) => data[key] != null && !fileChangeFields.has(key))
+    )
+      return false;
+    // The native change list is authoritative. Locations, extra roots and
+    // incomplete or moved paths may not extend a directory grant.
+    const changes = Array.isArray(data.changes)
+      ? data.changes.map((item) => object(item).path)
+      : Object.keys(object(data.changes));
+    return changes.length === paths.length && changes.every((path, i) => path === paths[i]);
+  }
+  const fields = evidence.kind === 'read' ? fileReadFields : fileEditFields;
+  if (
+    Object.keys(data).some((key) => data[key] != null && !fields.has(key)) ||
+    (data.permission != null && data.permission !== evidence.kind)
+  )
+    return false;
+  const file = data.file_path ?? data.path ?? data.Path ?? data.TargetFile ?? data.AbsolutePath;
+  if (paths.length !== 1 || file !== paths[0]) return false;
+  return evidence.kind === 'read' || ['agy', 'opencode'].includes(evidence.agent);
+}
+
 export function assessApproval(session: Session, evidence?: ApprovalEvidence): ApprovalRisk {
+  const risk = assessInWorkspace(session, evidence);
+  if (
+    risk.rule !== 'path-boundary' ||
+    !evidence ||
+    !['edit', 'read'].includes(evidence.kind) ||
+    evidence.command ||
+    evidence.extraPermissions ||
+    evidence.requireHuman ||
+    evidence.deletes ||
+    evidence.incomplete ||
+    evidence.isolatedRunner ||
+    evidence.environmentId != null ||
+    !['traecli', 'codex', 'agy', 'opencode'].includes(evidence.agent)
+  )
+    return risk;
+  const paths = evidence.paths;
+  if (!paths?.length || paths.length > 20 || !directoryProposal(evidence, paths)) return risk;
+  const directory = dirname(paths[0]!);
+  if (
+    paths.some(
+      (path) =>
+        !isAbsolute(path) ||
+        path !== resolve(path) ||
+        dirname(path) !== directory ||
+        /[\p{Cc}\p{Cf}\\]|(?:^|\/)\./u.test(path) ||
+        protectedApprovalPath(path, evidence.kind === 'read' ? 'read' : 'write'),
+    )
+  )
+    return risk;
+  try {
+    const workspace = canonical(session.workspace);
+    // Do not offer whole volumes, shared roots, system trees, home roots,
+    // ancestors of the workspace, or targets reached through links.
+    if (
+      inside(directory, workspace) ||
+      inside(workspace, directory) ||
+      directory === homedir() ||
+      dirname(directory) === parse(directory).root ||
+      /^\/(?:etc|boot|bin|sbin|lib\d*|usr|dev|proc|sys|run|var|System|Library)(?:\/|$)|^\/(?:Users|home)\/[^/]+$/i.test(
+        directory,
+      ) ||
+      canonical(directory) !== directory
+    )
+      return risk;
+    const parent = statSync(directory);
+    if (!parent.isDirectory() || parent.mode & 0o002) return risk;
+    // The first pass verified the real cwd. Targets here are all absolute.
+    // Reuse the existing regular-file, link, executable and tool checks, and
+    // bind the offer to the same parent identity as workspace grants.
+    const checked = assessInWorkspace(
+      { ...session, workspace: directory },
+      { ...evidence, cwd: undefined },
+    );
+    if (
+      !checked.scope ||
+      !checked.automatic ||
+      !eligibleApproval(checked) ||
+      checked.rule !== 'workspace-' + evidence.kind
+    )
+      return risk;
+    const read = evidence.kind === 'read';
+    return {
+      ...risk,
+      reason: '目标在工作目录外。只有明确授予本轮目录权限后，才会复用相同范围的操作。',
+      category: read ? 'directory-read' : 'directory-edit',
+      targetDigest: checked.targetDigest,
+      scope: {
+        key: createHash('sha256')
+          .update(
+            JSON.stringify([
+              'directory',
+              checked.scope.key,
+              parent.dev,
+              parent.ino,
+              parent.birthtimeMs,
+            ]),
+          )
+          .digest('hex'),
+        directory,
+        label: (read ? '读取' : '新建或修改') + '「' + directory + '」下的直属普通文件',
+      },
+    };
+  } catch {
+    return risk;
+  }
+}
+
+function assessInWorkspace(session: Session, evidence?: ApprovalEvidence): ApprovalRisk {
   const fingerprint = createHash('sha256')
     .update(JSON.stringify(evidence ?? null))
     .digest('hex');
@@ -143,15 +355,16 @@ export function assessApproval(session: Session, evidence?: ApprovalEvidence): A
       .digest('hex'),
     label,
   });
-  if (evidence.requireHuman && !evidence.paths?.length)
-    return result('unknown', 'human-required', evidence.requireHuman);
   const command = evidence.command;
   const paths = [...new Set(evidence.paths ?? [])];
   const literal = evidence.kind === 'command' && command ? literalFileRead(command) : undefined;
-  if (evidence.environmentId != null || (evidence.kind === 'command' && paths.length))
-    return result('unknown', 'mixed-context', '目标环境或命令附带的操作需人工核验。');
+  const pathMode = evidence.kind === 'read' || literal ? 'read' : 'write';
+  if (evidence.kind === 'command' && command) {
+    const detected = detectHighRiskCommand(command);
+    if (detected) return result('high', detected.rule, detected.reason);
+  }
   if (literal) paths.push(literal.path);
-  if (paths.some(protectedApprovalPath))
+  if (paths.some((path) => protectedApprovalPath(path, pathMode)))
     return result('high', 'protected-data', '涉及凭据、安全配置或受保护目录，需要人工确认。');
   if (
     evidence.deletes ||
@@ -165,6 +378,10 @@ export function assessApproval(session: Session, evidence?: ApprovalEvidence): A
   if (evidence.kind === 'network')
     return result('high', 'network-boundary', '网络权限或目的地需由用户确认，本次不扩大网络授权。');
 
+  if (evidence.requireHuman && !evidence.paths?.length)
+    return result('unknown', 'human-required', evidence.requireHuman);
+  if (evidence.environmentId != null || (evidence.kind === 'command' && evidence.paths?.length))
+    return result('unknown', 'mixed-context', '目标环境或命令附带的操作需人工核验。');
   if (evidence.incomplete)
     return result(
       'unknown',
@@ -194,7 +411,7 @@ export function assessApproval(session: Session, evidence?: ApprovalEvidence): A
         return result('unknown', 'ambiguous-path', '路径含不可核验的分量。');
       const absolute = resolve(cwd, path);
       const resolved = canonical(absolute);
-      if (!inside(resolved, root) || protectedApprovalPath(resolved))
+      if (!inside(resolved, root) || protectedApprovalPath(resolved, pathMode))
         return result('high', 'path-boundary', '目标路径越界或落入受保护目录，需要人工确认。');
       if (resolved !== absolute || resolved === root)
         return result('unknown', 'indirect-path', '目标包含链接或目录范围，需核对实际对象。');
@@ -249,11 +466,9 @@ export function assessApproval(session: Session, evidence?: ApprovalEvidence): A
       scope: scope([root, evidence.isolatedRunner], '本项目清单内隔离测试，禁网且不写回宿主'),
     };
   }
-  if ((literal || command === '/bin/pwd') && hasUnverifiedCommandInput(data))
+  if (command && hasUnverifiedCommandInput(data))
     return result('unknown', 'mixed-command', '命令附带了无法核验的参数。');
   if (literal && command) {
-    if (!['codex', 'traecli'].includes(evidence.agent))
-      return result('unknown', 'unverified-tool', '此工具的读取范围尚未核验。');
     return {
       ...result(
         'low',
@@ -272,22 +487,46 @@ export function assessApproval(session: Session, evidence?: ApprovalEvidence): A
       ...result(assessed.level, assessed.rule, assessed.reason, assessed.category),
       profile: assessed.profile,
     };
-    if (assessed.rule === 'literal-pwd' && command === '/bin/pwd' && eligibleApproval(risk))
-      return { ...risk, automatic: true, scope: scope([cwd, command], '仅在当前目录查询工作路径') };
-    if (!assessed.category) return risk;
-    return { ...risk, reason: '未核验受限执行环境，需确认本次命令及实际权限。' };
+    if (!assessed.category || !eligibleApproval(risk)) return risk;
+    if (assessed.level === 'low')
+      return {
+        ...risk,
+        automatic: true,
+        scope: scope([cwd, assessed.rule], '在当前工作区执行只读检查命令'),
+      };
+    const commandScope = scope(
+      [root, assessed.rule, assessed.category, assessed.profile?.project ?? ''],
+      assessed.category === 'project-test'
+        ? '在工作区内运行本项目测试与检查命令'
+        : '在工作区内执行受限只读检查命令',
+    );
+    if (hasVerifiedWorkspaceSandbox(session))
+      return { ...risk, automatic: true, scope: commandScope };
+    return {
+      ...risk,
+      scope: commandScope,
+      reason: `${assessed.reason} 当前未核验受限沙箱，首次需确认（确认后可选择本会话复用同类操作）。`,
+    };
   }
-  const directory = [...parents][0];
-  const fileScope =
-    parents.size === 1 && directory
-      ? scope(
-          [directory, evidence.kind, identities[0]!.slice(1, 3)],
-          (evidence.kind === 'read' ? '读取' : '编辑') +
-            ' ' +
-            (relative(root, directory) || '.') +
-            ' 直属普通文件，不含子目录和受保护文件',
-        )
-      : undefined;
+  let fileScope: ApprovalRisk['scope'];
+  if (parents.size) {
+    let commonDir = [...parents][0]!;
+    for (const parent of parents) while (!inside(parent, commonDir)) commonDir = dirname(commonDir);
+    const subtree = (dir: string) =>
+      scope(
+        [root, dir, evidence.kind, 'subtree'],
+        (evidence.kind === 'read' ? '读取' : '编辑') +
+          '工作区「' +
+          (relative(root, dir) || '.') +
+          '」及子目录下的普通文件（不含机密与受保护配置）',
+      );
+    const ancestors: string[] = [];
+    for (let dir = commonDir; dir !== root;) {
+      dir = dirname(dir);
+      ancestors.push(subtree(dir).key);
+    }
+    fileScope = { ...subtree(commonDir), ancestors };
+  }
   if (
     evidence.kind === 'read' &&
     !command &&
@@ -308,6 +547,17 @@ export function assessApproval(session: Session, evidence?: ApprovalEvidence): A
     (evidence.agent === 'codex' ||
       evidence.agent === 'traecli' ||
       ['Edit', 'Write', 'MultiEdit'].includes(evidence.tool ?? '') ||
+      (evidence.agent === 'pi' && ['edit', 'write'].includes(evidence.tool ?? '')) ||
+      (Array.isArray(data.Edits) &&
+        data.Edits.length > 0 &&
+        data.Edits.every((item) => {
+          const edit = object(item);
+          return (
+            typeof edit.Target === 'string' &&
+            typeof edit.Replacement === 'string' &&
+            Object.keys(edit).every((key) => key === 'Target' || key === 'Replacement')
+          );
+        })) ||
       (Array.isArray(data.ReplacementChunks) &&
         data.ReplacementChunks.length > 0 &&
         data.ReplacementChunks.every(
@@ -324,7 +574,7 @@ export function assessApproval(session: Session, evidence?: ApprovalEvidence): A
             ),
         )) ||
       Object.keys(data).some((k) =>
-        /^(?:Replacement|ReplacementContent|Contents|NewContent|content|new_string|diff|patch)$/i.test(
+        /^(?:Replacement|ReplacementContent|Contents|Content|CodeContent|NewContent|content|new_string|diff|patch)$/i.test(
           k,
         ),
       )) &&

@@ -153,39 +153,209 @@ export function showToolDetail(tool, { isCurrent = () => true, returnFocus } = {
   dialog.showModal();
   return dialog;
 }
-export function showReportDocument(doc, { onFileLink } = {}) {
-  const element = (tag, text) => {
+function formatDocumentSize(bytes) {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+export function showReportDocument(doc, { onFileLink, onDownload, loadMedia, line } = {}) {
+  const element = (tag, text, className) => {
     const e = document.createElement(tag);
+    if (className) e.className = className;
     if (text !== undefined) e.textContent = text;
     return e;
   };
-  const dialog = element('dialog'),
-    content = /\.(?:md|markdown)$/i.test(doc.filename)
-      ? element('div')
-      : element('pre', doc.content),
-    actions = element('div'),
+  const kind = doc.kind || 'text';
+  const dialog = element('dialog', undefined, 'handoff-document'),
+    actions = element('div', undefined, 'dialog-actions'),
+    feedback = element('p', '', 'form-error'),
     close = element('button', '关闭'),
-    download = element('button', '下载 Markdown');
-  if (/\.(?:md|markdown)$/i.test(doc.filename))
-    renderMarkdown(content, doc.content, { onFileLink });
-  dialog.className = 'handoff-document';
-  actions.className = 'dialog-actions';
+    controller = new AbortController(),
+    objectUrls = [];
+  feedback.hidden = true;
+  close.type = 'button';
   close.onclick = () => dialog.close();
-  download.onclick = () => {
-    const url = URL.createObjectURL(
-        new Blob([doc.content], { type: 'text/markdown;charset=utf-8' }),
-      ),
-      a = element('a');
-    a.href = url;
-    a.download = doc.filename;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  };
+  const isMarkdown = /\.(?:md|markdown)$/i.test(doc.filename || '');
+  const download = element(
+    'button',
+    onDownload
+      ? doc.downloadable === false
+        ? '超过网页下载上限'
+        : '下载文件'
+      : isMarkdown
+        ? '下载 Markdown'
+        : '下载文件',
+  );
+  download.type = 'button';
+  if (onDownload) {
+    download.disabled = doc.downloadable === false;
+    download.onclick = async () => {
+      if (download.disabled) return;
+      const original = download.textContent;
+      download.disabled = true;
+      download.textContent = '下载中…';
+      feedback.hidden = true;
+      try {
+        await onDownload(controller.signal);
+      } catch (error) {
+        if (error?.name !== 'AbortError') {
+          feedback.textContent = error?.message || '下载失败，请稍后重试。';
+          feedback.hidden = false;
+        }
+      } finally {
+        download.disabled = doc.downloadable === false;
+        download.textContent = original;
+      }
+    };
+  } else {
+    download.onclick = () => {
+      const url = URL.createObjectURL(
+          new Blob([doc.content ?? ''], {
+            type: isMarkdown ? 'text/markdown;charset=utf-8' : 'text/plain;charset=utf-8',
+          }),
+        ),
+        a = element('a');
+      a.href = url;
+      a.download = doc.filename;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    };
+  }
+
+  let content;
+  let targetLineNode;
+  let activeMedia;
+  if (kind === 'text') {
+    if (isMarkdown) {
+      content = element('div');
+      renderMarkdown(content, doc.content ?? '', { onFileLink });
+    } else {
+      content = element('pre', undefined, 'document-code');
+      const source = String(doc.content ?? '');
+      const lines = line ? source.split('\n') : null;
+      if (
+        lines &&
+        Number.isInteger(line) &&
+        line >= 1 &&
+        line <= lines.length &&
+        lines.length <= 10000
+      ) {
+        const fragment = document.createDocumentFragment();
+        lines.forEach((text, index) => {
+          const span = element('span', text, 'document-line');
+          if (index + 1 === line) {
+            span.classList.add('is-target');
+            targetLineNode = span;
+          }
+          fragment.append(span);
+        });
+        content.append(fragment);
+      } else {
+        content.textContent = source;
+      }
+    }
+  } else if (['image', 'video', 'audio'].includes(kind)) {
+    content = element('div', undefined, 'document-media');
+    const status = element('p', '正在加载预览…', 'muted');
+    content.append(status);
+    if (typeof loadMedia === 'function') {
+      void Promise.resolve(loadMedia(controller.signal))
+        .then((blob) => {
+          if (controller.signal.aborted || !dialog.isConnected) return;
+          const url = URL.createObjectURL(blob);
+          objectUrls.push(url);
+          let media;
+          if (kind === 'image') {
+            media = element('img', undefined, 'document-media-image');
+            media.alt = doc.filename || '图片预览';
+            media.src = url;
+          } else if (kind === 'video') {
+            media = element('video', undefined, 'document-media-video');
+            media.controls = true;
+            media.preload = 'metadata';
+            media.src = url;
+          } else {
+            media = element('audio', undefined, 'document-media-audio');
+            media.controls = true;
+            media.src = url;
+          }
+          activeMedia = media;
+          content.replaceChildren(media);
+        })
+        .catch((error) => {
+          if (controller.signal.aborted || !dialog.isConnected) return;
+          content.replaceChildren(
+            element('p', `预览加载失败：${error?.message || '请改用下载查看。'}`, 'form-error'),
+          );
+        });
+    }
+  } else {
+    content = element('div', undefined, 'document-download-card');
+    content.append(
+      element('p', doc.reason || '该文件不支持直接文本预览，可下载查看。'),
+      ...(doc.size !== undefined
+        ? [element('p', `文件大小：${formatDocumentSize(doc.size)}`, 'muted')]
+        : []),
+    );
+  }
+
+  const children = [element('h2', doc.filename)];
+  if (doc.path || doc.source || doc.size !== undefined) {
+    const meta = element('div', undefined, 'document-meta');
+    const sourceLabels = {
+      workspace: '工作目录',
+      'session-reference': '会话外部引用',
+      attachment: '会话附件',
+    };
+    if (doc.source && sourceLabels[doc.source])
+      meta.append(element('span', sourceLabels[doc.source], 'document-badge'));
+    if (doc.size !== undefined)
+      meta.append(element('span', formatDocumentSize(doc.size), 'document-size'));
+    if (doc.path) {
+      const displayPath = doc.path + (line ? `:${line}` : '');
+      const pathNode = element('code', displayPath, 'document-path');
+      pathNode.title = displayPath;
+      meta.append(pathNode);
+      if (navigator.clipboard?.writeText) {
+        const copy = element('button', '复制路径', 'document-copy');
+        copy.type = 'button';
+        copy.onclick = async () => {
+          try {
+            await navigator.clipboard.writeText(doc.path);
+            copy.textContent = '已复制';
+            setTimeout(() => {
+              if (copy.isConnected) copy.textContent = '复制路径';
+            }, 1500);
+          } catch {
+            copy.textContent = '复制失败';
+          }
+        };
+        meta.append(copy);
+      }
+    }
+    children.push(meta);
+  }
   actions.append(download, close);
-  dialog.append(element('h2', doc.filename), content, actions);
+  children.push(content, feedback, actions);
+  dialog.append(...children);
   document.body.append(dialog);
-  dialog.addEventListener('close', () => dialog.remove(), { once: true });
+  dialog.addEventListener(
+    'close',
+    () => {
+      controller.abort();
+      if (activeMedia && typeof activeMedia.pause === 'function') {
+        activeMedia.pause();
+        activeMedia.removeAttribute('src');
+      }
+      for (const url of objectUrls) URL.revokeObjectURL(url);
+      dialog.remove();
+    },
+    { once: true },
+  );
   dialog.showModal();
+  if (targetLineNode) targetLineNode.scrollIntoView({ block: 'center', behavior: 'instant' });
 }
 // Keep explicitly confirmed decisions in this page only while an older server
 // is still running. Never infer acceptance from a report or from browser storage.
@@ -568,20 +738,38 @@ export function setupClientLink(link, daily, browser = window) {
   });
 }
 
+const recordsLabel = '审批与记录';
+export function taskTabs(daily) {
+  return [
+    ...(daily
+      ? [
+          ['conversation', '进展'],
+          ['details', '任务详情'],
+          ['structure', '子任务'],
+          ['results', '交付物'],
+        ]
+      : [
+          ['structure', '任务结构'],
+          ['conversation', '对话'],
+          ['results', '交付与经验'],
+        ]),
+    ['todos', 'Agent 待办'],
+    ['records', recordsLabel],
+    ['stages', 'Agent 接力'],
+  ];
+}
+
 export function createConsole({ api, refresh, selectSession, showError }) {
   const daily = location.pathname === '/work';
+  const tabs = taskTabs(daily);
   const pending = pendingReviews(),
     submitting = new Set();
   const initial = new URLSearchParams(location.search),
     treeMode = (value) => (['outline', 'columns'].includes(value) ? value : 'flow'),
-    normalizeTab = (value) =>
-      value === 'children'
-        ? 'structure'
-        : ['conversation', 'results', 'structure', 'records', 'todos', 'stages'].includes(value)
-          ? value
-          : daily
-            ? 'conversation'
-            : 'structure';
+    normalizeTab = (value) => {
+      if (value === 'children') return 'structure';
+      return tabs.some(([key]) => key === value) ? value : tabs[0][0];
+    };
   let state,
     inbox,
     tree = { nodes: new Map(), roots: [] },
@@ -598,6 +786,8 @@ export function createConsole({ api, refresh, selectSession, showError }) {
     statusFilter = '',
     treeSignature = '',
     detailSignature = '',
+    overviewSignature = '',
+    handoffCache,
     botSignature = '',
     agentSignature = '';
   let listScope = 'all';
@@ -718,23 +908,7 @@ export function createConsole({ api, refresh, selectSession, showError }) {
     const closed = $('session-browser').classList.toggle('narrow-collapsed');
     $('toggle-browser').setAttribute('aria-expanded', String(!closed));
   };
-  const recordsLabel = '审批与记录';
-  for (const [key, label] of [
-    ...(daily
-      ? [
-          ['conversation', '进展'],
-          ['structure', '子任务'],
-          ['results', '交付物'],
-        ]
-      : [
-          ['structure', '任务结构'],
-          ['conversation', '对话'],
-          ['results', '交付与经验'],
-        ]),
-    ['todos', 'Agent 待办'],
-    ['records', recordsLabel],
-    ['stages', 'Agent 接力'],
-  ]) {
+  for (const [key, label] of tabs) {
     const b = button(label, () => {
       tab = key;
       remember(true);
@@ -758,7 +932,7 @@ export function createConsole({ api, refresh, selectSession, showError }) {
         search,
         historySearch,
         filters,
-        buttons: { el, button },
+        buttons: { el, button, field },
         clearFilters: () => {
           botFilter = bot.value = statusFilter = status.value = search.value = '';
           search.oninput();
@@ -900,7 +1074,7 @@ export function createConsole({ api, refresh, selectSession, showError }) {
     $('empty').hidden = !isTaskView || !!n;
     $('task-context').hidden = !isTaskView || !n;
     $('task-detail').hidden =
-      !isTaskView || !n || ['conversation', 'records', 'todos'].includes(tab);
+      !isTaskView || !n || !['structure', 'results', 'stages'].includes(tab);
     $('records-panel').hidden = !isTaskView || !n?.session || tab !== 'records';
     const target = $(tab === 'records' ? 'records-pending' : 'conversation-interactions');
     if ($('interactions').parentElement !== target) target.append($('interactions'));
@@ -909,6 +1083,7 @@ export function createConsole({ api, refresh, selectSession, showError }) {
     $('create-child-session').hidden =
       !n?.session || (tab === 'structure' && mode === 'flow' && !n.children.length);
     $('create-child-session').disabled = !!n?.anomaly || n?.task?.state === 'cancelled';
+    if (work && n?.anomaly) $('child-new').hidden = true;
     $('create-child-session').textContent = '＋ 新增子任务';
     $('create-child-session').onclick = () => openTaskForm(n);
     for (const b of $('task-tabs').children) {
@@ -1486,15 +1661,31 @@ export function createConsole({ api, refresh, selectSession, showError }) {
     );
     if (n.task?.heldJobs)
       $('task-states').append(el('span', 'task-badge', `${n.task.heldJobs} 项暂存工作`));
+    const sessionId = n.session?.id;
+    const reports = Array.isArray(state.sessionReportStates)
+      ? state.sessionReportStates.find((r) => r.sessionId === sessionId)
+      : state.sessionReportStates?.[sessionId];
+    const handoffKey = JSON.stringify([selectedKey, sessionId, reports]);
+    if (handoffCache?.key !== handoffKey) handoffCache = { key: handoffKey };
     const signature = JSON.stringify([
-      state.taskNodes,
-      state.channels,
+      n.record,
+      n.task,
+      n.session,
+      n.anomaly,
+      n.children.map((child) => [
+        child.key,
+        child.title,
+        child.displayState,
+        child.record,
+        child.task,
+        child.session,
+        inbox.branches.get(child.key)?.label,
+      ]),
+      tree.nodes.get(n.parentKey)?.title,
+      state.channels.find((c) => c.id === n.route.account)?.displayName,
       state.agentCatalog,
-      state.tasks,
-      state.sessions,
-      state.sessionReportStates,
-      state.agentStageStates,
-      state.interactions,
+      handoffKey,
+      state.agentStageStates?.[sessionId],
       selectedKey,
       focusKey,
       tab,
@@ -1514,15 +1705,41 @@ export function createConsole({ api, refresh, selectSession, showError }) {
       else {
         panel.append(
           button('交接给其他 Agent / 查看报告', () =>
-            showAgentRelay(api, n.session.id, state.agentCatalog, () => void refresh()),
+            showAgentRelay(
+              api,
+              n.session.id,
+              state.agentCatalog,
+              (stage) => {
+                if (stage?.state === 'active' && selectedKey === n.key) {
+                  selectSession(n.session.id, n.task?.id, { tab: 'conversation' });
+                  $('prompt').focus();
+                } else void refresh();
+              },
+              n.session.agent,
+            ),
           ),
         );
+        const stageLabels = {
+          active: '已启用',
+          ended: '已结束',
+          preparing: '准备中',
+          failed: '失败',
+          cancelled: '已取消',
+          report_pending: '正在生成任务报告',
+          awaiting_confirmation: '等待确认',
+          activating: '正在交接',
+          awaiting_input: '已交接，等待首次输入',
+          submitting: '正在提交交接资料',
+          submitted: '交接输入已受理',
+          unconfirmed: '提交结果待核对',
+        };
+        const agentName = (id) => state.agentCatalog?.find((a) => a.id === id)?.name || id;
         for (const stage of state.agentStageStates?.[n.session.id] || [])
           panel.append(
             el(
               'p',
               '',
-              `阶段 ${stage.ordinal} · ${stage.agent} · ${stage.state}${stage.phase ? ' · ' + stage.phase : ''}`,
+              `阶段 ${stage.ordinal} · ${agentName(stage.agent)} · ${stageLabels[stage.state] || stage.state}${stage.phase ? ' · ' + (stageLabels[stage.phase] || stage.phase) : ''}`,
             ),
           );
       }
@@ -1849,7 +2066,8 @@ export function createConsole({ api, refresh, selectSession, showError }) {
       el('p', 'footnote', '这些是已登记的资料；Agent 是否已获得它们，请查看对话中该轮的实际输入。'),
     );
     section.append(received);
-    void api(`/sessions/${n.session.id}/reports/received`)
+    const cache = handoffCache;
+    void (cache.received ??= api(`/sessions/${n.session.id}/reports/received`))
       .then((data) => {
         if (!section.isConnected) return;
         if (!data.handoffs.length) received.append(el('p', 'muted', '暂无关联交接资料。'));
@@ -1877,6 +2095,7 @@ export function createConsole({ api, refresh, selectSession, showError }) {
         }
       })
       .catch(() => {
+        delete cache.received;
         received.append(el('p', 'form-error', '交接资料读取失败。'));
       });
     const generate = button(
@@ -1895,9 +2114,8 @@ export function createConsole({ api, refresh, selectSession, showError }) {
     let before;
     const load = async (more = false) => {
       try {
-        const data = await api(
-          `/sessions/${n.session.id}/reports${before ? `?before=${before}` : ''}`,
-        );
+        const url = `/sessions/${n.session.id}/reports`;
+        const data = await (more ? api(`${url}?before=${before}`) : (cache.reports ??= api(url)));
         if (!section.isConnected) return;
         if (!more) list.replaceChildren();
         note.textContent = data.reports.length
@@ -1984,6 +2202,7 @@ export function createConsole({ api, refresh, selectSession, showError }) {
         before = data.reports.at(-1)?.version;
         moreButton.hidden = data.reports.length < 20;
       } catch (error) {
+        if (!more) delete cache.reports;
         if (section.isConnected) note.textContent = error.message;
       }
     };
@@ -1993,12 +2212,28 @@ export function createConsole({ api, refresh, selectSession, showError }) {
     void load();
   }
   function renderOverview() {
+    if (view !== 'overview' || $('overview-page').hidden) return;
     const metrics = [
       ['已接入 BOT', state.channels.length, '各通道保持独立授权'],
       ['任务', tree.nodes.size, `${tree.roots.length} 个顶层任务`],
       ['执行中', state.sessions.filter((s) => s.status === 'running').length, '保留原生上下文'],
       ['等待确认', state.interactions.length, '问题与工具审批'],
     ];
+    const signature = JSON.stringify([
+      metrics,
+      tree.roots
+        .slice(0, 6)
+        .map((n) => [n.key, n.title, nodeState(n), n.record.objective, n.children.length, n.agent]),
+      inbox.attention.map((e) => [
+        e.node.key,
+        e.node.session?.id,
+        e.tab,
+        e.label,
+        taskPath(tree, e.node.key).map((n) => n.title),
+      ]),
+    ]);
+    if (signature === overviewSignature) return;
+    overviewSignature = signature;
     $('metrics').replaceChildren(
       ...metrics.map(([label, value, note]) => {
         const card = el('div', 'metric');
@@ -2424,6 +2659,13 @@ export function createConsole({ api, refresh, selectSession, showError }) {
     show,
     sync,
     activate,
+    markUnread: work?.markUnread,
+    configureChild(sessionId, draft) {
+      const parent = tree.nodes.get(selectedKey);
+      if (!work || !parent?.session || parent.session.id !== sessionId || parent.anomaly)
+        throw Error('当前任务已变化，请重新选择。');
+      work.create(parent, undefined, undefined, draft);
+    },
     clearPendingReviews: pending.clear,
     pendingInteractions: () => inbox?.branches.get(selectedKey)?.requests ?? [],
   };
@@ -2550,7 +2792,7 @@ export function createExecutionRecords({ api, showError }) {
               element(
                 'p',
                 'footnote',
-                `决定来源：${{ human: '用户', rule: '风险规则', grant: record.risk?.version === '3' ? '本轮授权' : '按类授权', 'native-grant': '原生精确授权' }[record.decisionSource] || record.decisionSource}`,
+                `决定来源：${{ human: '用户', rule: '风险规则', grant: record.risk?.version === '3' ? '框架授权' : '按类授权', 'native-grant': '原生精确授权' }[record.decisionSource] || record.decisionSource}`,
               ),
             );
           if (record.risk?.profile)
@@ -2565,12 +2807,14 @@ export function createExecutionRecords({ api, showError }) {
             for (const f of request.approvalSummary.facts)
               item.append(element('p', '', `${f.label}：${f.value}`));
           item.append(element('strong', '', '原始审批请求'), element('pre', '', request.detail));
-          if (record.answer?.scope)
+          if (record.decisionSource === 'grant' && record.risk?.scope?.directory)
+            item.append(element('p', '', '已复用本轮目录授权 · ' + record.risk.scope.label));
+          else if (record.answer?.scope)
             item.append(
               element(
                 'p',
                 '',
-                `授权范围：${record.answer.scope === 'auto' ? '风险分级自动（高风险和未知仍确认）' : record.answer.scope === 'class' ? (request.approvalOffer ? '本轮 · ' + request.approvalRisk?.scope?.label : '本阶段这一类受限操作') : record.answer.scope === 'session' ? '仅此会话（当时的原生授权范围）' : '仅本次'}${record.automatic ? ' · 自动批准' : ''}`,
+                `授权范围：${record.answer.scope === 'auto' ? '常规操作自动批准（高风险和未知仍确认）' : ['class', 'directory'].includes(record.answer.scope) ? (request.approvalOffer ? '本轮 · ' + request.approvalRisk?.scope?.label : '本阶段这一类受限操作') : record.answer.scope === 'session' ? '仅此会话（当时的原生授权范围）' : '仅本次'}${record.automatic ? ' · 自动批准' : ''}`,
               ),
             );
           if (record.answer)
@@ -2637,7 +2881,7 @@ export function createExecutionRecords({ api, showError }) {
               '原生沙箱 ' + (policy.sandbox || '未上报'),
               '网络 ' +
                 (policy.network === undefined ? '未上报' : policy.network ? '允许' : '受限'),
-              '本轮授权 ' + policy.grantCount + ' 项',
+              '框架授权 ' + policy.grantCount + ' 项',
             ].join(' · ')
           : '';
       const incoming = append ? [...items, ...data.items] : data.items,

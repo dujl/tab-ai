@@ -165,11 +165,16 @@ test('TRAE native stdio starts once, resumes saved ID, forwards instructions/out
     for (const m of trace.filter((m) => ['thread/start', 'thread/resume'].includes(m.method))) {
       assert.equal(m.params.model, 'native-config');
       assert.equal(m.params.modelProvider, 'native-provider');
+      assert.deepEqual(m.params.config, {
+        model_backend_variant: '',
+        model_reasoning_effort: 'high',
+      });
       assert.equal(m.params.developerInstructions, restored.traecliDeveloperInstructions);
     }
     assert.ok(adapter.resumeCommand(restored).includes(executable));
     assert.ok(adapter.resumeCommand(restored).includes('native-test-1'));
     assert.ok(adapter.resumeCommand(restored).includes('model_provider="native-provider"'));
+    assert.ok(adapter.resumeCommand(restored).includes('model_backend_variant=""'));
     await adapter.close();
   } finally {
     await f.cleanup();
