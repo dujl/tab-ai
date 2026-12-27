@@ -93,7 +93,7 @@ const schemaSources = [
   .map((file) => readFileSync(resolve(root, file), 'utf8'))
   .join('\n');
 const tables = new Set(
-  [...schemaSources.matchAll(/CREATE TABLE IF NOT EXISTS (\w+)/g)].map((m) => m[1]),
+  [...schemaSources.matchAll(/CREATE (?:VIRTUAL )?TABLE IF NOT EXISTS (\w+)/g)].map((m) => m[1]),
 );
 for (const match of readFileSync(resolve(root, 'docs/database.md'), 'utf8').matchAll(
   /^\|\s*`(\w+)`\s*\|/gm,

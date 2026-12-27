@@ -79,6 +79,18 @@ export class AgentStageStore {
       .all(sessionId)
       .map((r) => JSON.parse(String(r.data)));
   }
+  listAll(): Map<string, AgentStage[]> {
+    const stages = new Map<string, AgentStage[]>();
+    for (const row of this.db
+      .prepare('SELECT data FROM agent_stages ORDER BY session_id, ordinal')
+      .iterate()) {
+      const stage: AgentStage = JSON.parse(String(row.data));
+      const list = stages.get(stage.sessionId);
+      if (list) list.push(stage);
+      else stages.set(stage.sessionId, [stage]);
+    }
+    return stages;
+  }
   queued(): AgentStage[] {
     return this.db
       .prepare(

@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import type { TopicRouter } from './core/topic-router.js';
 import type { ReportWriter } from './core/session-reports.js';
-import { type Config, topicRouterAgent } from './config.js';
+import { type Config, credentialKeys, topicRouterAgent } from './config.js';
 import { Store } from './core/store.js';
 import { Manager } from './core/manager.js';
 import { type Channel } from './core/types.js';
@@ -21,13 +21,7 @@ import { credentialResolver, SetupStorage } from './setup/storage.js';
 import { SetupService } from './setup/service.js';
 import { createDashboard } from './web/server.js';
 
-export function credentialKeys(config: Config): string[] {
-  return config.channels.flatMap((channel) =>
-    Object.entries(channel)
-      .filter(([key]) => key.endsWith('Env'))
-      .map(([, value]) => String(value)),
-  );
-}
+export { credentialKeys } from './config.js';
 export function accessToken(config: Config): string {
   mkdirSync(config.dataDir, { recursive: true, mode: 0o700 });
   const path = join(config.dataDir, 'token');
@@ -58,6 +52,7 @@ export async function serve(
   try {
     store = new Store(config.dataDir, { recover: false });
     store.recover();
+    store.startScheduledMaintenance();
     if (!store.list().length && !store.taskRecords().length && !store.taskModelUnified())
       store.enableEmptyTaskModel();
     const keys = credentialKeys(config);

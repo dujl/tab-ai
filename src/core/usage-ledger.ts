@@ -113,7 +113,10 @@ export function matchingLedger(session: Session): UsageSummary | undefined {
 // Runs and message snapshots are durable. A result replaces its previous snapshot;
 // message samples never get added again just because a transport replays them.
 export class UsageLedger {
-  constructor(private db: DatabaseSync) {
+  constructor(
+    private db: DatabaseSync,
+    private readonly changed?: () => void,
+  ) {
     db.exec(`CREATE TABLE IF NOT EXISTS usage_runs (session_id TEXT NOT NULL, run_id TEXT NOT NULL, started_at INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(session_id,run_id));
       CREATE INDEX IF NOT EXISTS usage_runs_page ON usage_runs(session_id,started_at,run_id);
       CREATE TABLE IF NOT EXISTS usage_samples (session_id TEXT NOT NULL, run_id TEXT NOT NULL, sample_id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(session_id,run_id,sample_id));`);
@@ -130,6 +133,7 @@ export class UsageLedger {
         'INSERT INTO usage_runs VALUES (?,?,?,?) ON CONFLICT(session_id,run_id) DO UPDATE SET data=excluded.data',
       )
       .run(run.sessionId, run.runId, run.startedAt, JSON.stringify(run));
+    this.changed?.();
   }
   list(sessionId: string, before?: number, limit = 20) {
     const rows = this.db

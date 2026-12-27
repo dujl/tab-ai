@@ -84,7 +84,7 @@ import { virtualSessions, sameChat, sessionLabel, findChatSession } from './virt
 import { basename } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { type Config, type RuntimeConfig } from '../config.js';
-import { Store, InboxCapacityError } from './store.js';
+import { Store, InboxCapacityError, type StoredEvent } from './store.js';
 import {
   type AgentAdapter,
   type AgentUsage,
@@ -846,10 +846,11 @@ export class Manager {
     delegatedQuestions?: ReturnType<TaskQuestions['views']>;
   } = {}) {
     const progress = this.store.progressBySession();
+    let firstTasks: Map<string, string> | undefined;
     const entries = taskCatalog(
       sessions,
       tasks,
-      (id) => this.store.task(id, 'first'),
+      (id) => (firstTasks ??= this.store.firstTasksBySession()).get(id),
       (id) => progress.get(id)?.lastUser,
       (id) => progress.get(id)?.stamp,
     );
@@ -909,12 +910,18 @@ export class Manager {
         canListPlans: !!this.agents[id].supportsPlans,
       }));
   }
-  agentPlansSupported(id: string, session = this.store.get(id)): boolean {
+  agentPlansSupported(
+    id: string,
+    session = this.store.get(id),
+    preloaded?: Map<string, Map<string, StoredEvent>>,
+  ): boolean {
     if (!session) return false;
     const adapter = this.agents[session.agent];
     if (!adapter.supportsPlans) return false;
-    const event = this.store.latestEvent(id, 'agent_capabilities'),
-      reset = this.store.latestEvent(id, 'context_reset');
+    const latest = (type: string) =>
+      preloaded ? preloaded.get(id)?.get(type) : this.store.latestEvent(id, type);
+    const event = latest('agent_capabilities'),
+      reset = latest('context_reset');
     try {
       if (
         event &&
@@ -934,8 +941,9 @@ export class Manager {
     return !adapter.requiresPlanDiscovery;
   }
   sessionCapabilities(sessions = this.store.list()) {
+    const preloaded = this.store.latestEventsByTypes(['agent_capabilities', 'context_reset']);
     return Object.fromEntries(
-      sessions.map((s) => [s.id, { plans: this.agentPlansSupported(s.id, s) }]),
+      sessions.map((s) => [s.id, { plans: this.agentPlansSupported(s.id, s, preloaded) }]),
     );
   }
   async dashboardModels(raw: unknown) {

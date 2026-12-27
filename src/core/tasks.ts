@@ -336,7 +336,8 @@ export class Tasks {
     }
     return pending;
   }
-  userQueues() {
+  userQueues(tasks = this.store.taskRecords()) {
+    const objectives = new Map(tasks.map((task) => [task.id, task.objective]));
     const running = new Map(
       this.store
         .taskJobs('running')
@@ -352,9 +353,7 @@ export class Tasks {
     for (const job of pending) {
       if (!isQueuedMessage(job)) continue;
       // A launch stores a generated prompt. Only expose the user's objective.
-      const text = isUserLaunch(job)
-        ? this.store.taskRecord(job.taskId)?.objective
-        : (job.userText ?? job.text);
+      const text = isUserLaunch(job) ? objectives.get(job.taskId) : (job.userText ?? job.text);
       if (text === undefined) continue;
       let queue = queues.get(job.taskId);
       if (!queue) {

@@ -33,13 +33,16 @@ export class DatabaseMaintenance {
   dbStats() {
     const tables = this.db
       .prepare(
-        "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'events_fts_%' ORDER BY name",
       )
       .all();
     const tableRows = Object.fromEntries(
       tables.map(({ name }) => {
         const table = String(name).replaceAll('"', '""');
-        return [name, Number(this.db.prepare(`SELECT count(*) AS n FROM "${table}"`).get()!.n)];
+        // Without MATCH an external-content FTS table counts every event, including tools.
+        const from =
+          table === 'events_fts' ? "events WHERE type IN ('user','assistant')" : `"${table}"`;
+        return [name, Number(this.db.prepare(`SELECT count(*) AS n FROM ${from}`).get()!.n)];
       }),
     );
     const events = this.db

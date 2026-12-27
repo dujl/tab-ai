@@ -21,7 +21,9 @@ import {
 } from './task-model.js';
 import type { DatabaseSync } from 'node:sqlite';
 import { DatabaseMaintenance } from './database-maintenance.js';
-import { mkdirSync, chmodSync } from 'node:fs';
+import { mkdirSync, chmodSync, unlinkSync } from 'node:fs';
+import { uptime } from 'node:os';
+import { readInstanceLock } from '../instance-lock.js';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import {
@@ -71,6 +73,22 @@ export const INBOX_LIMITS = {
 export class InboxCapacityError extends Error {}
 type StoreChange =
   { kind: 'state' } | { kind: 'event'; sessionId: string; eventId: number; eventType: string };
+const stateEvents = new Set([
+  'user',
+  'decision',
+  'stage_changed',
+  'task_result_saved',
+  'topic_report_saved',
+  'handoff_received',
+  'session_reopened',
+  'agent_capabilities',
+  'context_reset',
+]);
+
+// Raw trigrams can miss NFKC matches (e.g. full-width Latin letters). Only
+// recheck messages outside ASCII, basic Han and normalization-stable punctuation.
+const normalizationCandidates = `type IN ('user','assistant') AND
+  (text GLOB '*[^\t-\r -~一-鿿㐀-䶿。、“”‘’]*' OR instr(text, char(0)) > 0)`;
 
 export const taskTemplateSchema = z
   .object({
@@ -112,6 +130,8 @@ export class Store extends DatabaseMaintenance {
       return;
     }
     this.streamRevision++;
+    if (info.kind === 'state' || stateEvents.has(info.eventType)) this._stateRevision++;
+    if (info.kind === 'event') this._eventRevision++;
     for (const listener of this.listeners) {
       try {
         listener(info);
@@ -121,6 +141,24 @@ export class Store extends DatabaseMaintenance {
     }
   }
   private _revision = 0;
+  private _stateRevision = 0;
+  private _eventRevision = 0;
+  private observedVersion = 0;
+  private observeExternalWrites(): void {
+    const version = Number(this.stmt('PRAGMA data_version').get()!.data_version);
+    if (version === this.observedVersion) return;
+    this.observedVersion = version;
+    this._stateRevision++;
+    this._eventRevision++;
+  }
+  get stateRevision(): number {
+    this.observeExternalWrites();
+    return this._stateRevision;
+  }
+  get eventRevision(): number {
+    this.observeExternalWrites();
+    return this._eventRevision;
+  }
   private lastChanges = 0;
   private dataVersion = 0;
   // All stores share this connection. SQLite also counts writes by stages, reports,
@@ -136,6 +174,7 @@ export class Store extends DatabaseMaintenance {
     return this._revision;
   }
   private receiptCleanup?: NodeJS.Timeout;
+  private scheduledMaintenance?: NodeJS.Timeout;
   readonly templates = {
     list: (): TaskTemplate[] =>
       this.stmt('SELECT data FROM task_templates ORDER BY updated_at DESC, rowid DESC')
@@ -191,6 +230,10 @@ export class Store extends DatabaseMaintenance {
   readonly reports: ReportStore;
   readonly stages: AgentStageStore;
   readonly usage: UsageLedger;
+  private readonly ftsTokenizer?: 'trigram' | 'unicode61';
+  get ftsEnabled(): boolean {
+    return this.ftsTokenizer !== undefined;
+  }
   private unifiedTasks = false;
   taskModelUnified(): boolean {
     return this.unifiedTasks;
@@ -276,7 +319,11 @@ export class Store extends DatabaseMaintenance {
     for (const task of plan) writeUnifiedTask(this.db, task);
     if (plan.length) this.changed();
   }
-  constructor(directory: string, options: { recover?: boolean } = {}) {
+  constructor(
+    readonly dataDir: string,
+    options: { recover?: boolean } = {},
+  ) {
+    const directory = dataDir;
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     chmodSync(directory, 0o700);
     super(directory, { create: true });
@@ -355,19 +402,114 @@ export class Store extends DatabaseMaintenance {
     }
     this.approvals = new ApprovalStore(this.db, { recover: false });
     this.reports = new ReportStore(this.db, () => this.changed());
-    this.usage = new UsageLedger(this.db);
+    this.usage = new UsageLedger(this.db, () => this.changed());
+    this.ftsTokenizer = this.initializeFts();
     this.unifiedTasks = hasUnifiedTaskModel(this.db);
     // Establish the baseline after schema setup.
     this.lastChanges = Number(this.stmt('SELECT total_changes() AS n').get()!.n);
     this.dataVersion = Number(this.stmt('PRAGMA data_version').get()!.data_version);
+    this.observedVersion = this.dataVersion;
     if (options.recover !== false) this.recover();
   }
-  recover(): void {
+  private initializeFts(): 'trigram' | 'unicode61' | undefined {
+    const existing = this.db.prepare("SELECT sql FROM sqlite_schema WHERE name='events_fts'").get();
+    for (const tokenizer of ['trigram', 'unicode61'] as const) {
+      try {
+        this.atomic(() => {
+          this.db.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(
+            text, content='events', content_rowid='id', tokenize='${tokenizer}'
+          )`);
+          // IF NOT EXISTS alone does not check that this build can open an existing index.
+          this.db
+            .prepare("SELECT rowid FROM events_fts WHERE events_fts MATCH 'probe' LIMIT 1")
+            .get();
+          this.db.exec(TASK_MIGRATION_SCHEMA);
+          this.db.exec(`
+            CREATE TRIGGER IF NOT EXISTS events_fts_ai AFTER INSERT ON events
+            WHEN new.type IN ('user','assistant') BEGIN
+              INSERT INTO events_fts(rowid,text) VALUES(new.id,new.text);
+            END;
+            CREATE TRIGGER IF NOT EXISTS events_fts_ad AFTER DELETE ON events
+            WHEN old.type IN ('user','assistant') BEGIN
+              INSERT INTO events_fts(events_fts,rowid,text) VALUES('delete',old.id,old.text);
+            END;
+            CREATE TRIGGER IF NOT EXISTS events_fts_au AFTER UPDATE OF text,type ON events
+            WHEN old.type IN ('user','assistant') OR new.type IN ('user','assistant') BEGIN
+              INSERT INTO events_fts(events_fts,rowid,text)
+                SELECT 'delete',old.id,old.text WHERE old.type IN ('user','assistant');
+              INSERT INTO events_fts(rowid,text)
+                SELECT new.id,new.text WHERE new.type IN ('user','assistant');
+            END;
+            CREATE INDEX IF NOT EXISTS events_normalization ON events(session_id)
+              WHERE ${normalizationCandidates};
+          `);
+          if (
+            !existing ||
+            !this.db.prepare("SELECT 1 FROM schema_migrations WHERE id='events_fts_v1'").get()
+          ) {
+            // A full FTS rebuild would include tool payloads from the external content table.
+            this.db.exec(`INSERT INTO events_fts(events_fts) VALUES('delete-all');
+              INSERT INTO events_fts(rowid,text)
+              SELECT id,text FROM events WHERE type IN ('user','assistant')`);
+            this.db
+              .prepare("INSERT OR REPLACE INTO schema_migrations VALUES ('events_fts_v1',?,?)")
+              .run(Date.now(), JSON.stringify({ tokenizer }));
+          }
+        });
+        if (!existing) return tokenizer;
+        return /trigram/i.test(String(existing.sql)) ? 'trigram' : 'unicode61';
+      } catch (error) {
+        if (!existing && tokenizer === 'trigram') continue;
+        // An installation without the previous tokenizer must still be able to write events.
+        if (existing) {
+          this.atomic(() => {
+            this.db.exec(TASK_MIGRATION_SCHEMA);
+            this.db.exec(`DROP TRIGGER IF EXISTS events_fts_ai;
+              DROP TRIGGER IF EXISTS events_fts_ad;
+              DROP TRIGGER IF EXISTS events_fts_au;
+              DELETE FROM schema_migrations WHERE id='events_fts_v1'`);
+          });
+        }
+        console.warn('FTS5 unavailable, falling back to message search', error);
+        return;
+      }
+    }
+  }
+  private recoverDetached(session: Session, bootTimeMs: number): void {
+    let lock;
+    try {
+      lock = readInstanceLock(join(this.dataDir, 'native', session.id));
+    } catch {
+      // An unreadable lock is not evidence that the terminal has exited.
+      return;
+    }
+    if (lock?.alive || (!lock && session.updatedAt >= bootTimeMs - 5_000)) return;
+    if (lock) {
+      try {
+        unlinkSync(lock.path);
+      } catch {
+        // A later native launch can also remove a stale lock.
+      }
+    }
+    session.status = 'idle';
+    this.save(session);
+    this.event(
+      session.id,
+      'system',
+      lock
+        ? '检测到原生终端进程已退出，服务启动时已自动交回会话。'
+        : '宿主机已重启，原终端接管会话已自动交回。',
+    );
+  }
+  recover({
+    bootTimeMs = Date.now() - Math.floor(uptime() * 1000),
+  }: { bootTimeMs?: number } = {}): void {
     this.atomic(() => {
       this.stages.recover();
       this.approvals.recover();
       this.reports.recover();
       for (const session of this.list()) {
+        if (session.status === 'detached') this.recoverDetached(session, bootTimeMs);
         if (session.tokenLedger?.current.status === 'running') {
           this.usage.recover(session);
           this.db
@@ -484,6 +626,27 @@ export class Store extends DatabaseMaintenance {
         // Best effort: SQLite also checkpoints automatically.
       }
     }, 60_000).unref();
+  }
+  startScheduledMaintenance({
+    intervalMs = 24 * 60 * 60 * 1000,
+    olderThanDays = 30,
+  }: { intervalMs?: number; olderThanDays?: number } = {}): void {
+    this.scheduledMaintenance ??= setInterval(
+      () => this.runMaintenanceOnce(olderThanDays),
+      intervalMs,
+    ).unref();
+  }
+  runMaintenanceOnce(olderThanDays = 30): void {
+    try {
+      if (!Number.isSafeInteger(olderThanDays) || olderThanDays < 1)
+        throw Error('清理天数必须是至少 1 天的整数');
+      const cutoff = Date.now() - olderThanDays * 86400_000;
+      this.pruneBlobs({ cutoff, dryRun: false });
+      this.prune({ olderThanDays, dryRun: false });
+      this.db.exec('PRAGMA wal_checkpoint(PASSIVE)');
+    } catch (error) {
+      console.warn('Scheduled database maintenance failed', error);
+    }
   }
   taskRecord(id: string): TaskRecord | undefined {
     const row = this.stmt('SELECT data FROM task_records WHERE id=?').get(id);
@@ -1153,6 +1316,13 @@ export class Store extends DatabaseMaintenance {
     ).get(id, after)?.n;
     return opened ? Number(opened) - 1 : this.lastEventId(id);
   }
+  firstTasksBySession(): Map<string, string> {
+    const rows = this.stmt(
+      `SELECT session_id,text FROM events WHERE id IN
+      (SELECT min(id) FROM events WHERE type='user' GROUP BY session_id)`,
+    ).all();
+    return new Map(rows.map((row) => [String(row.session_id), String(row.text)]));
+  }
   task(sessionId: string, position: 'first' | 'last' = 'last'): string | undefined {
     const row = this.stmt(
       `SELECT text FROM events WHERE session_id=? AND type='user' ORDER BY id ${position === 'first' ? 'ASC' : 'DESC'} LIMIT 1`,
@@ -1193,6 +1363,42 @@ export class Store extends DatabaseMaintenance {
     return this.stmt(
       "SELECT id,session_id AS sessionId,stage_id AS stageId,type,text,at FROM events WHERE session_id=? AND type='handoff_received' ORDER BY id DESC LIMIT 100",
     ).all(sessionId) as unknown as StoredEvent[];
+  }
+  ftsMatchSessionIds(
+    terms: string[],
+    normalize?: (text: string) => string,
+  ): Set<string> | undefined {
+    if (!this.ftsTokenizer || !terms.length || terms.some((t) => t.includes('\0'))) return;
+    // unicode61 cannot guarantee arbitrary substring matches for task ranking.
+    if (
+      this.ftsTokenizer === 'unicode61' &&
+      (normalize || terms.some((t) => !/^[\x20-\x7e]+$/.test(t) || !/[a-z0-9]/i.test(t)))
+    )
+      return;
+    const usable =
+      this.ftsTokenizer === 'trigram' ? terms.filter((t) => [...t].length >= 3) : terms;
+    if (!usable.length) return;
+    const query = [...new Set(usable)].map((t) => '"' + t.replaceAll('"', '""') + '"').join(' OR ');
+    try {
+      const rows = this.stmt(
+        `SELECT DISTINCT e.session_id FROM events_fts f
+        JOIN events e ON e.id=f.rowid WHERE events_fts MATCH ? AND e.type IN ('user','assistant')`,
+      ).all(query);
+      const ids = new Set(rows.map((r) => String(r.session_id)));
+      if (normalize) {
+        const exceptions = this.stmt(`SELECT session_id,text FROM events
+          INDEXED BY events_normalization WHERE ${normalizationCandidates}`);
+        for (const row of exceptions.iterate()) {
+          const id = String(row.session_id);
+          if (ids.has(id)) continue;
+          const text = normalize(String(row.text));
+          if (usable.some((term) => text.includes(term))) ids.add(id);
+        }
+      }
+      return ids;
+    } catch {
+      return undefined;
+    }
   }
   // Page each indexed stream separately. Do not hold a SQLite cursor across search yields.
   *searchMessages(sessionId: string) {
@@ -1253,6 +1459,23 @@ export class Store extends DatabaseMaintenance {
       }
     }
     return rows;
+  }
+  latestEventsByTypes(types: string[]): Map<string, Map<string, StoredEvent>> {
+    const result = new Map<string, Map<string, StoredEvent>>();
+    if (!types.length) return result;
+    const rows = this.stmt(
+      `WITH latest AS (
+      SELECT session_id,type,max(id) AS id FROM events
+      WHERE type IN (${types.map(() => '?').join(',')}) GROUP BY session_id,type
+    ) SELECT id,session_id AS sessionId,stage_id AS stageId,type,text,at
+      FROM events WHERE id IN (SELECT id FROM latest)`,
+    ).all(...types) as unknown as StoredEvent[];
+    for (const event of rows) {
+      const events = result.get(event.sessionId) ?? new Map<string, StoredEvent>();
+      events.set(event.type, event);
+      result.set(event.sessionId, events);
+    }
+    return result;
   }
   latestEvent(sessionId: string, type: string): StoredEvent | undefined {
     return this.stmt(
@@ -1350,6 +1573,8 @@ export class Store extends DatabaseMaintenance {
   }
   close(): void {
     clearInterval(this.receiptCleanup);
+    clearInterval(this.scheduledMaintenance);
+    this.scheduledMaintenance = undefined;
     this.stmts.clear();
     this.stageIds.clear();
     super.close();

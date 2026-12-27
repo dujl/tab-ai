@@ -34,11 +34,12 @@ function sendState(ctx: RouteContext): boolean {
       ...(c.defaultWorkspace ? { defaultWorkspace: c.defaultWorkspace } : {}),
     })),
   };
-  const key = JSON.stringify([manager.store.revision, manager.dashboardActivity(), live]);
+  const key = JSON.stringify([manager.store.stateRevision, manager.dashboardActivity(), live]);
   const stateCache = ctx.getStateCache();
   if (stateCache?.key === key && now < stateCache.expires)
     return json(response, 200, undefined, stateCache);
   const sessions = manager.store.list();
+  const allStages = manager.store.stages.listAll();
   const tasks = manager.tasks.snapshot(manager.store.taskRecords());
   const catalog = manager.taskCatalog({
     sessions,
@@ -55,7 +56,7 @@ function sendState(ctx: RouteContext): boolean {
     })),
     sessionUsage: manager.usageSummaries({ sessions, catalog }),
     tasks,
-    messageQueues: manager.tasks.userQueues(),
+    messageQueues: manager.tasks.userQueues(tasks),
     sessionReportStates: manager.store.reports.statuses(),
     unifiedTaskModel: manager.store.taskModelUnified(),
     taskFollowUps: true,
@@ -71,7 +72,7 @@ function sendState(ctx: RouteContext): boolean {
     agentStageStates: Object.fromEntries(
       sessions.map((s) => [
         s.id,
-        manager.store.stages.list(s.id).map((t) => ({
+        (allStages.get(s.id) ?? []).map((t) => ({
           id: t.id,
           ordinal: t.ordinal,
           agent: t.agent,

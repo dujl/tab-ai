@@ -83,13 +83,24 @@ export async function searchTasks(
     TaskCatalogEntry,
     'key' | 'title' | 'objective' | 'criteria' | 'report' | 'sessionId'
   >[],
-  store: Pick<Store, 'searchMessages'>,
+  store: Pick<Store, 'searchMessages'> & Partial<Pick<Store, 'ftsMatchSessionIds'>>,
   query: string,
   cancelled = () => false,
 ) {
   const phrase = clean(query).toLowerCase();
   if (!phrase) return [];
   const terms = queryTerms(phrase);
+  const longTerms = terms.filter((term) => [...term].length >= 3);
+  // A partial match may be made entirely of short clues, especially in Chinese.
+  // Only prefilter when every accepted match must contain an indexed substring.
+  const minMatches = Math.max(terms.length > 1 ? 2 : 1, Math.ceil(terms.length * 0.55));
+  const anchor = phrase.split(' ').find((part) => [...part].length >= 3);
+  const candidates =
+    anchor && terms.length - longTerms.length < minMatches
+      ? store.ftsMatchSessionIds?.([...new Set([phrase, ...longTerms, anchor])], (text) =>
+          clean(text).toLowerCase(),
+        )
+      : undefined;
   const hits: Hit[] = [];
   let deadline = performance.now() + 10;
   for (const task of tasks) {
@@ -109,7 +120,7 @@ export async function searchTasks(
         if (!terms.length) return;
         const positions = terms.map((term) => lower.indexOf(term)).filter((p) => p >= 0);
         const coverage = positions.length / terms.length;
-        if (coverage < 0.55 || (terms.length > 1 && positions.length < 2)) return;
+        if (positions.length < minMatches) return;
         positions.sort((a, b) => a - b);
         // Prefer several clues in the same passage to words scattered across a long reply.
         let nearby = 0;
@@ -129,7 +140,11 @@ export async function searchTasks(
     consider('title', task.title);
     consider('criteria', task.criteria);
     if (task.report) consider('summary', task.report.summary);
-    if (task.sessionId && (!best || best.score < 120 + weights.user)) {
+    if (
+      task.sessionId &&
+      (!candidates || candidates.has(task.sessionId)) &&
+      (!best || best.score < 120 + weights.user)
+    ) {
       for (const message of store.searchMessages(task.sessionId)) {
         consider(message.type, message.type === 'user' ? userText(message.text) : message.text);
         if (best && best.score >= 120 + weights.user) break;

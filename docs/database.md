@@ -12,6 +12,7 @@
 | `sessions`              | Session ID、nativeId、目录、Agent、状态、设置与关系，主体为 JSON                                    |
 | `bindings`              | Route → 当前 Session；归档节点不因路由相同覆盖当前选择                                              |
 | `events`                | 递增 ID、Session、类型、正文、毫秒时间；公开输入/输出、工具、审批、报告索引等                       |
+| `events_fts`            | FTS5 外部内容虚拟表，仅索引 `events` 中的用户输入和助手回复，按事件 ID 关联                         |
 | `receipts`              | 平台消息去重回执                                                                                    |
 | `message_inbox`         | 钉钉原文与接收状态；恢复尚未处理的消息，保留结果未知记录供核对                                      |
 | `session_cards`         | 飞书持久会话卡片身份、状态和版本                                                                    |
@@ -34,6 +35,8 @@
 | `approval_outbox`       | 已落库决定的原生发送/受理/未确认状态；不自动重发                                                    |
 
 表名和建表细节以 `core/store.ts`、`core/agent-stages.ts`、`core/report-store.ts`、`core/task-migration.ts`、`core/approval-store.ts` 为准。JSON 主体便于适配不同原生协议；查询所需身份、父级、状态和时间使用列或表达式索引，不把所有字段拆成独立关系表。
+
+首次启用全文检索时，`events_fts_v1` 在事务内回填已有的 `user` 和 `assistant` 消息。后续由触发器同步新增、修改和删除。优先使用 `trigram`，其次使用 `unicode61`。搜索先筛选候选会话，再按原文计算得分和摘要。SQLite 缺少 FTS5 或分词器无法安全筛选时，直接扫描消息。
 
 ## 聊天接续记录
 

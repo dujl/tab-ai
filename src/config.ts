@@ -218,6 +218,14 @@ export type RuntimeConfig = Pick<
   | 'maxConcurrentRuns'
   | 'unavailableWorkspaces'
 >;
+export function credentialKeys(config: Config): string[] {
+  return config.channels.flatMap((channel) =>
+    Object.entries(channel)
+      .filter(([key]) => key.endsWith('Env'))
+      .map(([, value]) => String(value)),
+  );
+}
+
 export function topicRouterAgent(config: Config) {
   return (
     config.topicRouterAgent ?? (config.defaultAgent === 'opencode' ? 'codex' : config.defaultAgent)

@@ -40,6 +40,7 @@ export class ToolProgress {
   private flight?: Promise<void>;
   private dirty = false;
   private disabled = false;
+  private consecutiveUpdateFailures = 0;
   private messageId?: string;
   private announced = false;
   private finished = false;
@@ -49,6 +50,7 @@ export class ToolProgress {
     private store: Store,
     private channel: Channel | undefined,
     private fallback: (text: string) => Promise<void>,
+    private readonly retryBaseMs = 1000,
   ) {
     this.view = {
       id: randomUUID(),
@@ -76,14 +78,14 @@ export class ToolProgress {
       this.eventIds.set(event.id, this.store.event(this.session.id, 'tool', payload).id);
     else this.store.updateEvent(id, payload);
     this.dirty = true;
-    if (!this.timer)
-      this.timer = setTimeout(
-        () => {
-          this.timer = undefined;
-          void this.flush();
-        },
-        this.announced ? 1000 : 0,
-      );
+    if (!this.timer && !this.disabled) this.schedule(this.announced ? 1000 : 0);
+  }
+  private schedule(delay: number): void {
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      void this.flush();
+    }, delay);
   }
   private snapshot(): ToolRunView {
     return {
@@ -97,16 +99,21 @@ export class ToolProgress {
   async flush(): Promise<void> {
     if (this.flight) {
       await this.flight;
+      if (this.timer && this.consecutiveUpdateFailures && !this.finished) return;
       return this.flush();
     }
     if (!this.dirty || this.disabled) return;
+    clearTimeout(this.timer);
+    this.timer = undefined;
     this.dirty = false;
     const snapshot = this.snapshot();
     const job = (async () => {
       try {
         if (this.channel?.sendToolProgress && this.channel.updateToolProgress) {
-          if (this.messageId) await this.channel.updateToolProgress(this.messageId, snapshot);
-          else this.messageId = await this.channel.sendToolProgress(this.message, snapshot);
+          if (this.messageId) {
+            await this.channel.updateToolProgress(this.messageId, snapshot);
+            this.consecutiveUpdateFailures = 0;
+          } else this.messageId = await this.channel.sendToolProgress(this.message, snapshot);
         } else if (!this.announced && this.session.route.platform !== 'local') {
           await this.fallback(
             `【tab-ai 工具进度】\n${snapshot.tools.at(-1)?.name ?? '工具执行中'}\n使用 /tab tools 查看本轮调用和结果。`,
@@ -114,7 +121,17 @@ export class ToolProgress {
         }
         this.announced = true;
       } catch {
-        this.disabled = true; // Do not duplicate cards after an uncertain create/update.
+        // Only updates have a stable target. Retrying an uncertain create could duplicate it.
+        if (this.messageId && ++this.consecutiveUpdateFailures < 3) {
+          if (!this.finished) {
+            this.dirty = true;
+            this.schedule(this.retryBaseMs * 2 ** (this.consecutiveUpdateFailures - 1));
+          }
+          return;
+        }
+        this.disabled = true;
+        clearTimeout(this.timer);
+        this.timer = undefined;
         this.store.event(
           this.session.id,
           'delivery_error',
