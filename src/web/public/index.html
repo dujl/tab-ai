@@ -233,6 +233,12 @@
         </header>
         <div id="error" class="error" role="alert" hidden></div>
         <section id="overview-page">
+          <section
+            id="ops-live-board"
+            class="ops-live-board"
+            aria-label="实时并发运维"
+            hidden
+          ></section>
           <div id="metrics" class="metrics"></div>
           <div class="panel-heading">
             <h2>最近的顶层任务</h2>
@@ -555,6 +561,19 @@
             </div>
           </section>
           <section id="message-queue" aria-label="排队中的消息" hidden></section>
+          <section
+            id="task-dependencies-banner"
+            class="task-dependencies-banner"
+            role="status"
+            aria-label="前置依赖提示"
+            hidden
+          ></section>
+          <div id="plan-approve-banner" class="plan-approve-banner" role="status" hidden>
+            <span>当前处于规划模式（只读），确认方案后可一键切换执行模式并开始实施。</span>
+            <button id="plan-approve-execute" type="button" class="primary">
+              批准计划并开始执行
+            </button>
+          </div>
           <form id="composer">
             <div id="child-created" role="status" hidden>
               已创建子任务 <button type="button" id="child-open"></button>
@@ -572,8 +591,41 @@
               <span id="compose-hint" role="status">原文发送 · 不附加管理提示词</span>
             </div>
             <label for="prompt" class="sr-only">发送给 Agent 的原文</label>
-            <textarea id="prompt" placeholder="输入任务要求或后续指令…" rows="2"></textarea>
+            <div
+              id="composer-attachments"
+              class="composer-attachments"
+              aria-label="待发送附件"
+              hidden
+            ></div>
+            <div class="prompt-field">
+              <div
+                id="composer-popover"
+                class="composer-popover"
+                role="listbox"
+                aria-label="补全建议"
+                hidden
+              ></div>
+              <textarea
+                id="prompt"
+                aria-controls="composer-popover"
+                aria-autocomplete="list"
+                placeholder="输入任务要求或后续指令…"
+                rows="2"
+              ></textarea>
+            </div>
             <div class="composer-bottom">
+              <input id="composer-file-input" type="file" multiple hidden />
+              <button id="composer-attach" type="button" title="上传附件或拖拽文件到输入框">
+                附件
+              </button>
+              <button
+                id="composer-plan-toggle"
+                type="button"
+                aria-pressed="false"
+                title="切换规划模式（只读规划）与执行模式"
+              >
+                执行模式
+              </button>
               <button id="agent-relay" type="button">Agent 接力</button>
               <button id="session-settings" type="button">
                 模型 / 思考 <span id="session-settings-summary">沿用原生配置</span>
@@ -702,6 +754,65 @@
       </form>
       <button type="button" id="diff-revert-btn" class="danger" hidden>回滚此轮改动</button>
     </aside>
+    <dialog id="command-palette" class="command-palette" aria-label="命令面板">
+      <input
+        id="command-palette-input"
+        type="search"
+        placeholder="搜索任务、#ID、>命令 或工作区文件…"
+        autocomplete="off"
+        aria-label="搜索任务、命令或文件"
+        aria-controls="command-palette-list"
+        aria-describedby="command-palette-hint"
+        role="combobox"
+        aria-expanded="true"
+        aria-autocomplete="list"
+      />
+      <div id="command-palette-list" role="listbox" aria-label="匹配结果"></div>
+      <p id="command-palette-hint" class="footnote">
+        ↑↓ 选择 · Enter 执行 · &gt; 仅查命令 · Esc 关闭
+      </p>
+    </dialog>
+    <dialog id="shortcuts-dialog" class="shortcuts-dialog" aria-labelledby="shortcuts-title">
+      <h2 id="shortcuts-title">快捷键一览</h2>
+      <h3>导航</h3>
+      <dl>
+        <dt>⌘K / Ctrl+K</dt>
+        <dd>打开命令面板</dd>
+        <dt>⌘D / Ctrl+D</dt>
+        <dd>打开或关闭 Git 改动</dd>
+        <dt>⌥N / Alt+N</dt>
+        <dd>新建任务</dd>
+        <dt>Alt+S</dt>
+        <dd>工作台分屏盯盘</dd>
+        <dt>Alt+1…9</dt>
+        <dd>切换工作台可见会话</dd>
+        <dt>?</dt>
+        <dd>查看快捷键</dd>
+      </dl>
+      <h3>输入与补全</h3>
+      <dl>
+        <dt>Enter / Shift+Enter</dt>
+        <dd>发送 / 换行</dd>
+        <dt>Cmd/Ctrl+Shift+V</dt>
+        <dd>粘贴超长原文</dd>
+        <dt>↑ ↓ / Enter / Tab</dt>
+        <dd>选择并接受补全</dd>
+        <dt>Esc</dt>
+        <dd>关闭补全或弹窗</dd>
+      </dl>
+      <h3>待处理中心</h3>
+      <dl>
+        <dt>⌘. / Ctrl+.</dt>
+        <dd>打开或收起待处理中心</dd>
+        <dt>⌘ / Ctrl + Shift+A</dt>
+        <dd>定位首项</dd>
+        <dt>J / K</dt>
+        <dd>下一项 / 上一项</dd>
+        <dt>A / D</dt>
+        <dd>允许本次 / 拒绝，高风险允许需确认</dd>
+      </dl>
+      <button id="shortcuts-close" type="button">关闭</button>
+    </dialog>
     <dialog id="approval-policy-dialog" aria-labelledby="permission-title">
       <form id="approval-policy-form">
         <div class="permission-title">

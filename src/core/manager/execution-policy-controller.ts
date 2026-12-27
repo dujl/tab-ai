@@ -1,6 +1,8 @@
 import { presetLabels } from '../../web/public/approval-labels.js';
 import {
   executionPolicySchema,
+  defaultExecutionPolicyFor,
+  isSessionPlanMode,
   executionPresets,
   executionLabel,
   executionPlan,
@@ -29,6 +31,8 @@ import {
 import { draftSession } from '../session-settings.js';
 import { managementRevision } from '../management-view.js';
 import type { ManagementButton } from '../types.js';
+
+type PlanToggle = 'enter' | 'restore';
 
 interface PolicyContext {
   active(id: string): boolean;
@@ -204,7 +208,69 @@ export class ExecutionPolicyController {
     // Queue only. The native RPC still requires its own independent answer.
     return this.setExecutionPolicy(id, policy, revision);
   }
-  async setExecutionPolicy(id: string, input: ExecutionPolicy, revision: string) {
+  async setPlanMode(id: string, enabled: boolean) {
+    const session = this.store.get(id);
+    if (!session) throw Error('会话不存在');
+    if (this.context.active(id) || ['running', 'waiting'].includes(session.status))
+      throw Error('请等待当前轮结束后再切换规划模式');
+    if (this.unavailableForExecutionPolicy(session))
+      throw Error('请先打开会话并结束维护、接力或原生接管后再切换规划模式');
+    if (isSessionPlanMode(session) === enabled) return { ok: true, planMode: enabled, session };
+
+    const revision = managementRevision(session);
+    const previous = session.previousWriteMode;
+    if (enabled) {
+      if (session.agent === 'claude' || session.agent === 'agy') {
+        await this.setApprovalPolicy(id, 'plan', revision, false, undefined, 'enter');
+      } else {
+        const preset = session.executionPolicy?.preset;
+        await this.setExecutionPolicy(
+          id,
+          {
+            version: 1,
+            preset: preset && preset !== 'inherit' ? preset : 'ask',
+            boundary: 'read-only',
+          },
+          revision,
+          'enter',
+        );
+      }
+    } else {
+      const policy =
+        previous?.executionPolicy ??
+        (previous?.approvalPolicy ? undefined : defaultExecutionPolicyFor(session.agent));
+      if (policy) await this.setExecutionPolicy(id, policy, revision, 'restore');
+      else
+        await this.setApprovalPolicy(
+          id,
+          previous?.approvalPolicy ?? 'native',
+          revision,
+          false,
+          undefined,
+          'restore',
+        );
+    }
+    const current = this.store.get(id)!;
+    return { ok: true, planMode: isSessionPlanMode(current), session: current };
+  }
+
+  // Commit the snapshot with the policy, after any asynchronous checks. Explicit
+  // policy edits also supersede a toggle's saved settings.
+  private updateWriteMode(session: Session, planToggle?: PlanToggle) {
+    if (planToggle === 'enter') {
+      session.previousWriteMode = {
+        executionPolicy: session.executionPolicy && { ...session.executionPolicy },
+        approvalPolicy: session.approvalPolicy,
+      };
+    } else delete session.previousWriteMode;
+  }
+
+  async setExecutionPolicy(
+    id: string,
+    input: ExecutionPolicy,
+    revision: string,
+    planToggle?: PlanToggle,
+  ) {
     const initial = this.store.get(id);
     if (!initial) throw Error('会话不存在');
     if (managementRevision(initial) !== revision) throw Error('会话已变化，请刷新执行策略');
@@ -219,6 +285,8 @@ export class ExecutionPolicyController {
       id,
       policy,
       (current) => managementRevision(current) === revision && !this.context.active(id),
+      undefined,
+      planToggle,
     );
     return this.approvalPolicyInfo(id);
   }
@@ -254,6 +322,7 @@ export class ExecutionPolicyController {
     policy: ExecutionPolicy,
     currentAllowed: (s: Session) => boolean,
     requestId?: string,
+    planToggle?: PlanToggle,
   ) {
     const requireCurrent = () => {
       const current = this.store.get(id);
@@ -269,12 +338,29 @@ export class ExecutionPolicyController {
     requireCurrent();
     await this.loadExecutionCapabilities(id);
     const current = requireCurrent();
-    validateExecutionPolicy(policy, this.executionCapabilities.get(this.executionKey(current))!);
+    const capabilities = this.executionCapabilities.get(this.executionKey(current))!;
+    if (planToggle === undefined || this.agents[current.agent].executionCapabilities) {
+      if (
+        planToggle === 'enter' &&
+        (!capabilities.presets.includes(policy.preset) ||
+          capabilities.unsupported?.some(
+            (item) => item.preset === policy.preset && item.boundary === 'read-only',
+          ))
+      )
+        policy.preset = 'ask';
+      validateExecutionPolicy(
+        policy,
+        planToggle === 'enter' && capabilities.readOnlyTools
+          ? { ...capabilities, boundaries: [...capabilities.boundaries, 'read-only'] }
+          : capabilities,
+      );
+    }
     // Drain the idle native worker before committing a new policy. A resumed
     // native context keeps its ID; only the transport process is replaced.
     await this.agents[current.agent].release?.(id);
     const latest = requireCurrent();
     this.store.approvals.revoke(id);
+    this.updateWriteMode(latest, planToggle);
     latest.executionPolicy = policy;
     latest.approvalControl = {
       mode: executionControl(policy),
@@ -302,7 +388,7 @@ export class ExecutionPolicyController {
         revision: latest.approvalControl.revision,
         policy,
         plan: executionPlan(latest),
-        resolvedBy: this.executionCapabilities.get(this.executionKey(latest))!.source,
+        resolvedBy: capabilities.source,
         label: executionLabel(policy),
         scope: 'session',
         effective: 'pending_native_start',
@@ -475,6 +561,7 @@ export class ExecutionPolicyController {
     revision: string,
     revoke = false,
     frameworkMode?: ApprovalMode,
+    planToggle?: PlanToggle,
   ) {
     const session = this.store.get(id);
     if (!session) throw Error('会话不存在');
@@ -509,7 +596,7 @@ export class ExecutionPolicyController {
     if (managementRevision(session) !== revision) throw Error('会话状态已变化，请刷新审批设置');
     if (
       !approvalModes(session.agent).some((m) => m.id === mode) &&
-      !(revoke && mode === 'auto-allow')
+      !(planToggle === 'restore' && mode === 'native')
     )
       throw Error('此 Agent 不支持所选审批策略');
     if (
@@ -519,6 +606,7 @@ export class ExecutionPolicyController {
     )
       throw Error('请先读取当前 Agent 支持的原生策略；未更改设置');
     this.store.approvals.revoke(id);
+    this.updateWriteMode(session, planToggle);
     if (clearAuto && session.executionPolicy)
       session.executionPolicy = { ...session.executionPolicy, preset: 'ask' };
     else delete session.executionPolicy;

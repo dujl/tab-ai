@@ -23,7 +23,7 @@ import {
   createUsageAnalytics,
 } from '../src/web/public/usage-analytics.js';
 import { createDashboard } from '../src/web/server.js';
-import { analyticsControlIds, doc, node } from './dashboard-dom.js';
+import { composerOpsControlIds, analyticsControlIds, doc, node } from './dashboard-dom.js';
 import { fixture } from './helpers.js';
 
 test('compact and exact units, ratios, duration and previous-period changes', () => {
@@ -337,7 +337,8 @@ test('all 378 existing IDs remain, analytics IDs are unique and the controller n
   const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]!);
   const prior = new Set(ids);
   assert.equal(ids.length, prior.size);
-  for (const id of analyticsControlIds) assert.ok(prior.delete(id), id);
+  for (const id of [...analyticsControlIds, ...composerOpsControlIds])
+    assert.ok(prior.delete(id), id);
   assert.equal(prior.size, 378);
   assert.equal(
     createHash('sha256')

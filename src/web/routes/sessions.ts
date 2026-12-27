@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { resolve } from 'node:path';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { extname, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { agentKindSchema } from '../../core/agent-kind.js';
 import { agentPlans } from '../../core/agent-plans.js';
@@ -12,15 +13,18 @@ import { sessionWorkspace } from '../../core/session-workspace.js';
 import { inputVersion } from '../../core/task-catalog.js';
 import { isTaskFollowUp, needsUserAcceptance } from '../../core/task-model.js';
 import { queueActionSchema } from '../../core/task-queue.js';
+import type { LocalAttachment } from '../../core/types.js';
 import { usageBreakdown } from '../../core/token-usage.js';
 import {
   extractLocalFileLinks,
   extractSessionEventLinks,
   inspectSessionFile,
+  isSensitiveWorkspacePath,
   openSessionFileStream,
   type SessionFileOptions,
 } from '../../core/workspace-document.js';
-import { body, json, optionalBody, type RouteContext } from '../http.js';
+import { listWorkspaceFiles, searchWorkspaceFiles } from '../../core/workspace-files.js';
+import { body, json, optionalBody, rawBody, type RouteContext } from '../http.js';
 
 const answerSchema = z.union([
   z
@@ -206,13 +210,33 @@ export async function handleSessionRoutes(ctx: RouteContext): Promise<boolean> {
     return json(response, 405, { error: '不支持的操作' });
   }
   const match =
-    /^\/api\/sessions\/([^/]+)\/(events|live-stream|records|usage|todos|approval-audit|approval-policy|messages?|queue|interrupt-next|turn-warning|begin|stop|answer|takeover-question|detach|attach|close|open|settings|replace-workspace|maintenance|compact|loops|loop-stop|reset|im-entry|relay|relay-models)$/.exec(
+    /^\/api\/sessions\/([^/]+)\/(events|live-stream|records|usage|todos|approval-audit|approval-policy|files|attachments|plan-mode|messages?|queue|interrupt-next|turn-warning|begin|stop|answer|takeover-question|detach|attach|close|open|settings|replace-workspace|maintenance|compact|loops|loop-stop|reset|im-entry|relay|relay-models)$/.exec(
       path,
     );
   if (match) {
     const id = match[1]!;
-    if (!manager.store.get(id)) return json(response, 404, { error: '会话不存在' });
+    const session = manager.store.get(id);
+    if (!session) return json(response, 404, { error: '会话不存在' });
     const action = match[2];
+    if (method === 'GET' && action === 'files') {
+      const requested = Number(url.searchParams.get('limit') ?? 30);
+      const limit = Number.isFinite(requested)
+        ? Math.min(100, Math.max(1, Math.trunc(requested)))
+        : 30;
+      const { files, truncated } = await listWorkspaceFiles(session.workspace);
+      return json(response, 200, {
+        files: searchWorkspaceFiles(files, url.searchParams.get('q') ?? '', limit),
+        truncated,
+      });
+    }
+    if (method === 'POST' && action === 'attachments') return uploadAttachment(ctx, id);
+    if (method === 'POST' && action === 'plan-mode') {
+      const data = z
+        .object({ enabled: z.boolean() })
+        .strict()
+        .parse(await body(request));
+      return json(response, 200, await manager.setPlanMode(id, data.enabled));
+    }
     if (method === 'GET' && action === 'live-stream')
       return json(response, 200, { stream: manager.liveStream(id) ?? null });
     if (action === 'relay-models' && method === 'GET') {
@@ -460,7 +484,7 @@ async function serveWorkspaceDocument(
     basePath: params.get('basePath') || undefined,
     referencedLinks,
     attachmentPaths,
-    attachmentsRoot: resolve(manager.config.dataDir, 'attachments'),
+    attachmentsRoot: resolve(manager.store.dataDir, 'attachments'),
   };
   if (!raw) {
     return json(response, 200, await inspectSessionFile(options));
@@ -700,6 +724,91 @@ async function handleApprovalPolicy(
   return false;
 }
 
+const uploadTypes = new Map([
+  ['image/png', 'png'],
+  ['image/jpeg', 'jpg'],
+  ['image/gif', 'gif'],
+  ['image/webp', 'webp'],
+  ['image/avif', 'avif'],
+  ['application/json', 'json'],
+  ['application/xml', 'xml'],
+  ['application/x-yaml', 'yaml'],
+  ['application/javascript', 'js'],
+  ['application/pdf', 'pdf'],
+  ['text/markdown', 'md'],
+  ['text/csv', 'csv'],
+  ['text/javascript', 'js'],
+]);
+const uploadExtension =
+  /^\.(txt|md|log|json|yaml|yml|csv|ts|tsx|js|jsx|py|sh|diff|patch|png|jpg|jpeg|gif|webp|avif|pdf)$/i;
+
+function uploadName(header: string, fallback: string): string {
+  let decoded = header;
+  try {
+    decoded = decodeURIComponent(header);
+  } catch {
+    // A literal percent in an otherwise valid filename need not be encoded.
+  }
+  const name = decoded
+    .split(/[\\/]/)
+    .pop()!
+    .replace(/[\p{Cc}\u2028\u2029]/gu, '')
+    .replace(/\.{2,}/g, '.')
+    .trim()
+    .replace(/[. ]+$/, '');
+  if (!name) return fallback;
+  // Reserve room for the UUID prefix within a 255-byte filesystem component.
+  const extension = extname(name);
+  const suffix = extension.length <= 16 ? extension : '';
+  let stem = '';
+  for (const char of name.slice(0, name.length - suffix.length)) {
+    const candidate = stem + char + suffix;
+    if (candidate.length > 120 || Buffer.byteLength(candidate) > 218) break;
+    stem += char;
+  }
+  return (stem + suffix).replace(/\.{2,}/g, '.') || fallback;
+}
+
+async function uploadAttachment({ manager, request, response }: RouteContext, id: string) {
+  const buf = await rawBody(request, 10 * 1024 * 1024);
+  if (!buf.length) return json(response, 400, { error: '附件不能为空' });
+  const mime = String(request.headers['content-type'] ?? 'application/octet-stream')
+    .split(';')[0]!
+    .trim()
+    .toLowerCase();
+  const key = crypto.randomUUID();
+  const extension = uploadTypes.get(mime) ?? (mime.startsWith('text/') ? 'txt' : undefined);
+  const name = uploadName(
+    String(request.headers['x-file-name'] ?? ''),
+    `pasted-${key.slice(0, 8)}.${extension ?? 'bin'}`,
+  );
+  if (isSensitiveWorkspacePath(name)) return json(response, 400, { error: '不允许上传敏感文件名' });
+  if (
+    (!extension && !uploadExtension.test(extname(name))) ||
+    /\.(exe|com|dll|msi|scr|bat|cmd|bin)$/i.test(name)
+  )
+    return json(response, 400, { error: '不支持的附件类型' });
+  const directory = join(manager.store.dataDir, 'attachments', id);
+  const path = join(directory, `${key}-${name}`);
+  await mkdir(directory, { recursive: true });
+  await writeFile(path, buf, { flag: 'wx', mode: 0o600 });
+  const file: LocalAttachment = {
+    messageId: `web-upload:${key}`,
+    key,
+    name,
+    path,
+    mime,
+    size: buf.length,
+  };
+  manager.store.event(id, 'attachment', JSON.stringify(file));
+  const kind = mime.startsWith('image/')
+    ? 'image'
+    : mime.startsWith('text/') || mime.includes('json')
+      ? 'text'
+      : 'file';
+  return json(response, 201, { id: key, name, path, mime, size: buf.length, kind });
+}
+
 async function submitMessage(
   { manager, request, response }: RouteContext,
   id: string,
@@ -711,6 +820,7 @@ async function submitMessage(
       reviewRevision: z.number().int().positive().optional(),
       inputVersion: z.string().max(1024).optional(),
       steerRunId: z.string().uuid().optional(),
+      attachmentIds: z.array(z.string().uuid()).max(10).optional(),
     })
     .parse(await body(request));
   if (data.steerRunId && (!data.key || !data.inputVersion || data.reviewRevision))
@@ -722,7 +832,13 @@ async function submitMessage(
         receipt,
       )
     : undefined;
-  const digest = createHash('sha256').update(data.text).digest('hex');
+  // Preserve existing text-only receipts and keep attachment receipts in a separate namespace.
+  const digest = data.attachmentIds?.length
+    ? 'attachments:' +
+      createHash('sha256')
+        .update(JSON.stringify([data.text, data.attachmentIds]))
+        .digest('hex')
+    : createHash('sha256').update(data.text).digest('hex');
   if (prior && (typeof prior === 'string' ? prior : prior.digest) !== digest)
     throw Error('相同请求标识不能用于不同的内容。');
   const unconfirmed = () =>
@@ -772,10 +888,21 @@ async function submitMessage(
         throw Error('交付或任务状态已变化，请重新核对后再返工。');
       if (!data.text.trim() || isTaskFollowUp(data.text)) throw Error('请直接填写返工要求。');
     }
+    let prompt = data.text;
+    if (data.attachmentIds?.length) {
+      const entries = sessionAttachments(manager.store, id);
+      const lines = data.attachmentIds.map((key) => {
+        const file = entries.find((entry) => entry.file?.key === key)?.file;
+        if (!file) throw Error('附件不存在或不属于此会话。');
+        return `- ${file.name} (${file.size} bytes): ${file.path}`;
+      });
+      const intro = prompt.trim() ? prompt + '\n\n' : '请查看以下附带文件：\n';
+      prompt = intro + '[附带文件]\n' + lines.join('\n');
+    }
     if (data.steerRunId && receipt && data.key) {
       let attempted = false;
       try {
-        steered = await manager.steerUser(id, data.steerRunId, data.text, data.key, () => {
+        steered = await manager.steerUser(id, data.steerRunId, prompt, data.key, () => {
           // Reserve the request before RPC, including across retries and restarts.
           manager.store.continuitySave('receipt', receipt, {
             digest,
@@ -793,7 +920,7 @@ async function submitMessage(
         checkInput();
       }
     }
-    if (!steered) manager.submit(id, data.text, data.key);
+    if (!steered) manager.submit(id, prompt, data.key);
     if (receipt)
       manager.store.continuitySave(
         'receipt',

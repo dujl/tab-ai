@@ -374,11 +374,11 @@ export class ClaudeAdapter implements AgentAdapter {
       validatedEffort = parsed.data;
     }
     let validatedPermissionMode:
-      'default' | 'acceptEdits' | 'dontAsk' | 'bypassPermissions' | 'auto' | undefined;
+      'default' | 'acceptEdits' | 'dontAsk' | 'plan' | 'bypassPermissions' | 'auto' | undefined;
     const rawPermissionMode = controlledNativePolicy(session) ?? session.approvalPolicy;
     if (rawPermissionMode) {
       const parsed = z
-        .enum(['default', 'acceptEdits', 'dontAsk', 'bypassPermissions', 'auto'])
+        .enum(['default', 'acceptEdits', 'dontAsk', 'plan', 'bypassPermissions', 'auto'])
         .safeParse(rawPermissionMode);
       if (!parsed.success) throw new AgentPreflightError('Claude 不支持所选审批模式；本轮未发送。');
       validatedPermissionMode = parsed.data;

@@ -1,5 +1,11 @@
+import {
+  createComposerEnhancements,
+  findUnmetDependencies,
+  syncTextareaHeight,
+} from './composer-enhancements.js';
+import { createCommandPalette } from './command-palette.js';
 import { createDiffDrawer } from './diff-drawer.js';
-import { copyText } from './task-structure.js';
+import { copyText, shortId } from './task-structure.js';
 import { highlightCode } from './syntax-highlight.js';
 import { createNotifier } from './notifications.js';
 import { createDraftStore } from '/workbench-extras.js';
@@ -277,7 +283,11 @@ function triggerBlobDownload(blob, filename) {
 }
 function clearSubmittedDraft(id, draft) {
   if ((selected === id ? $('prompt').value : drafts.get(id)) !== draft) return;
-  if (selected === id) $('prompt').value = '';
+  if (selected === id) {
+    $('prompt').value = '';
+    composerUI.dismiss();
+    syncTextareaHeight($('prompt'));
+  }
   drafts.clear(id);
   draftVersions.delete(id);
 }
@@ -352,7 +362,7 @@ $('composer').addEventListener('keydown', (e) => {
       !childDrafts.has(selected) &&
       !$('composer').dataset.recoveryAction &&
       !$('send').disabled &&
-      $('prompt').value.trim() &&
+      ($('prompt').value.trim() || composerUI.ids(selected).length) &&
       selectedNode(selected)?.capabilities?.canQueueInput;
     if (e.key === 'Enter' || queue) {
       e.preventDefault();
@@ -444,7 +454,9 @@ function setSelected(id) {
   $('task-recovery-evidence').value = '';
   selected = id;
   movedMessage = undefined;
+  composerUI.dismiss();
   $('prompt').value = drafts.get(id) || '';
+  syncTextareaHeight($('prompt'));
   interactionSignature = '';
   primaryTranscript.reset(id);
   transcriptStage = '';
@@ -756,13 +768,46 @@ function renderQueue(session, task) {
     movedMessage = undefined;
   }
 }
+const dependencyLabels = {
+  provisioning: '创建中',
+  queued: '排队中',
+  running: '执行中',
+  waiting: '等待补充',
+  review: '待父任务验收',
+  blocked: '需处理',
+  paused: '已暂停',
+  cancelled: '已取消',
+  missing: '未找到',
+};
+function renderDependencies(unmet) {
+  const banner = $('task-dependencies-banner');
+  banner.hidden = !unmet.length;
+  banner.replaceChildren();
+  if (!unmet.length) return;
+  banner.append(node('span', '', '正在等待前置任务完工验收，发出的消息将排队等待：'));
+  for (const dep of unmet) {
+    const button = node(
+      'button',
+      '',
+      `#${shortId(dep.id)} ${dep.title} · ${dependencyLabels[dep.state] ?? dep.state} ↗`,
+    );
+    button.type = 'button';
+    button.disabled = dep.state === 'missing';
+    button.onclick = () => select(dep.sessionId, dep.id, { tab: 'conversation' });
+    banner.append(button);
+  }
+}
+
 function renderState() {
   diffDrawer.sync();
   splitWatch?.sync();
   syncPrimaryRun();
   const session = state.sessions.find((s) => s.id === selected);
   renderApprovalPolicyFeedback(session);
-  if (!session) return;
+  if (!session) {
+    $('task-dependencies-banner').hidden = $('plan-approve-banner').hidden = true;
+    return;
+  }
   $('title').textContent =
     `${session.title || { codex: 'Codex', claude: 'Claude Code', opencode: 'OpenCode', traecli: 'TRAE CLI', agy: 'Antigravity CLI', pi: 'Pi' }[session.agent]} / ${session.id.slice(0, 8)}`;
   $('subtitle').textContent = session.workspace;
@@ -799,6 +844,26 @@ function renderState() {
       : '沿用原生会话 / 本机配置';
   $('instructions-text').textContent = session.instructions || '未设置，沿用原生指令。';
   const busy = !!session.operation || ['running', 'waiting'].includes(session.status);
+  const unavailable = cancelled || ['closed', 'detached'].includes(session.status);
+  const unmet = findUnmetDependencies(task, state.tasks);
+  renderDependencies(cancelled || session.status === 'closed' ? [] : unmet);
+  const plan = $('composer-plan-toggle');
+  plan.disabled = unavailable || busy || sending.has(session.id);
+  plan.textContent = session.planMode ? '规划模式（只读）' : '执行模式';
+  plan.classList.toggle('is-plan-mode', !!session.planMode);
+  plan.setAttribute('aria-pressed', String(!!session.planMode));
+  const hasPendingInteractions = state.interactions.some(
+    (r) =>
+      r.sessionId === session.id && (!Number.isFinite(r.expiresAt) || r.expiresAt > Date.now()),
+  );
+  $('plan-approve-banner').hidden =
+    !session.planMode ||
+    session.status !== 'idle' ||
+    !session.nativeId ||
+    cancelled ||
+    !!session.operation ||
+    hasPendingInteractions;
+  $('plan-approve-execute').disabled = plan.disabled;
   const recovery = taskRecoveryState(session, task);
   const automaticRecovery =
     task?.state === 'blocked' &&
@@ -901,18 +966,23 @@ function renderState() {
     ['closed', 'detached'].includes(session.status);
   const steerRunId = state.steerableRuns?.[session.id];
   const compose = composerState(session, task, state.interactions, Date.now(), !!steerRunId);
+  composerUI.sync({
+    id: session.id,
+    disabled: unavailable || !!compose.recoveryAction,
+    sending: sending.has(session.id),
+    child: childDrafts.has(session.id),
+    sendDisabled:
+      sending.has(session.id) ||
+      compose.disabled ||
+      automaticRecovery ||
+      taskRecoverySaving.has(session.id),
+  });
   $('composer').dataset.recoveryAction = compose.recoveryAction || '';
   $('composer').dataset.steerRunId =
     (!compose.disabled && !compose.recoveryAction && steerRunId) || '';
   $('queue-send').hidden = !steerRunId || compose.disabled || !record?.capabilities?.canQueueInput;
   $('send').title = steerRunId ? '立即追加到当前轮，发送后无法撤回（Enter）' : '';
   updateSendLabel();
-  $('send').disabled =
-    sending.has(session.id) ||
-    compose.disabled ||
-    automaticRecovery ||
-    taskRecoverySaving.has(session.id);
-  $('queue-send').disabled = $('send').disabled;
   const relayHint =
     !compose.disabled &&
     !compose.recoveryAction &&
@@ -2187,9 +2257,50 @@ $('auth-form').onsubmit = (event) => {
   $('error').hidden = true;
   reconnect();
 };
-async function sendMessage(id, text, inputVersion, steerRunId, valid, action = 'messages') {
+async function changePlanMode(approve) {
+  const id = selected;
+  const session = state?.sessions.find((s) => s.id === id);
+  if (
+    !session ||
+    $('composer-plan-toggle').disabled ||
+    (approve && $('plan-approve-banner').hidden)
+  )
+    return;
+  const inputVersion = selectedNode(id)?.inputVersion;
+  sending.add(id);
+  renderState();
+  try {
+    await api(`/sessions/${id}/plan-mode`, { enabled: approve ? false : !session.planMode });
+    if (approve)
+      await sendMessage(
+        id,
+        '已确认上述方案，请按计划开始执行修改并完成验证。',
+        inputVersion,
+        undefined,
+        () => true,
+      );
+  } finally {
+    await refresh();
+    sending.delete(id);
+    renderState();
+    consoleUI.render(state);
+  }
+}
+$('composer-plan-toggle').onclick = safe(() => changePlanMode(false));
+$('plan-approve-execute').onclick = safe(() => changePlanMode(true));
+
+async function sendMessage(
+  id,
+  text,
+  inputVersion,
+  steerRunId,
+  valid,
+  action = 'messages',
+  attachmentIds = [],
+) {
+  const content = JSON.stringify([text, attachmentIds]);
   const previous = unconfirmedInputs.get(id);
-  if (previous?.text === text && previous.unconfirmed) {
+  if (previous?.content === content && previous.unconfirmed) {
     if (
       !(await confirmAction(
         '再次发送',
@@ -2199,15 +2310,17 @@ async function sendMessage(id, text, inputVersion, steerRunId, valid, action = '
       return false;
     if (!valid()) throw Error('任务或草稿已变化，消息未发送。');
   }
-  const key = previous?.text === text && !previous.unconfirmed ? previous.key : taskCreationKey();
-  unconfirmedInputs.set(id, { text, key });
+  const key =
+    previous?.content === content && !previous.unconfirmed ? previous.key : taskCreationKey();
+  unconfirmedInputs.set(id, { content, key });
   const response = await api(`/sessions/${id}/${action}`, {
     text,
     key,
     inputVersion,
     steerRunId,
+    ...(attachmentIds.length ? { attachmentIds } : {}),
   }).catch((error) => {
-    if (error.unconfirmedSteer) unconfirmedInputs.set(id, { text, key, unconfirmed: true });
+    if (error.unconfirmedSteer) unconfirmedInputs.set(id, { content, key, unconfirmed: true });
     throw error;
   });
   if (response?.queued) queuedInputs.add(id);
@@ -2234,9 +2347,15 @@ $('composer').onsubmit = (event) => {
   void safe(async () => {
     const id = selected,
       draft = $('prompt').value,
-      text = draft,
+      attachmentIds = composerUI.ids(id),
       inputVersion = selectedNode(id)?.inputVersion;
-    if (!id || (!draft.trim() && !recoveryAction) || sending.has(id) || $('send').disabled) return;
+    if (
+      !id ||
+      (!draft.trim() && !attachmentIds.length && !recoveryAction) ||
+      sending.has(id) ||
+      $('send').disabled
+    )
+      return;
     const session = state.sessions.find((s) => s.id === id);
     const target =
       recoveryAction === 'check'
@@ -2244,6 +2363,7 @@ $('composer').onsubmit = (event) => {
         : recoveryAction === 'continue'
           ? recoveryTarget(session, task)
           : undefined;
+    if (target && attachmentIds.length) throw Error('恢复任务时无法附带文件，请先移除附件。');
     if (target?.error) throw Error(target.error);
     if (target && draft.length > 16000) throw Error('补充要求不能超过 16000 字，请精简后再继续。');
     if (inputVersion && draftVersions.get(id) && draftVersions.get(id) !== inputVersion) {
@@ -2291,7 +2411,19 @@ $('composer').onsubmit = (event) => {
           selected === id &&
           $('prompt').value === draft &&
           selectedNode(id)?.inputVersion === inputVersion;
-        if (!(await sendMessage(id, text, inputVersion, steerRunId, valid))) return;
+        if (
+          !(await sendMessage(
+            id,
+            draft,
+            inputVersion,
+            steerRunId,
+            valid,
+            'messages',
+            attachmentIds,
+          ))
+        )
+          return;
+        composerUI.clear(id);
         if (task?.state === 'blocked')
           taskRecoveryFeedback.set(id, {
             text: '补充说明已保存到故障诊断；修正执行条件后会带入原任务。',
@@ -2892,7 +3024,16 @@ const consoleUI = createConsole({
   },
   showError,
   unread,
-  onPinWatch: (id) => splitWatch.pin(id),
+  onPinWatch: daily ? (id) => splitWatch.pin(id) : undefined,
+  openInbox: (id) => globalInbox.open(id),
+});
+const composerUI = createComposerEnhancements({
+  api,
+  getToken: () => token,
+  getSelected: () => selected,
+  daily,
+  showError,
+  showView: consoleUI.show,
 });
 const notifier = createNotifier({ read, save, baseTitle: document.title });
 const notifyToggle = $('notify-toggle');
@@ -2991,6 +3132,15 @@ function hydrateRunning() {
 }
 
 const globalInbox = createGlobalInbox();
+createCommandPalette({
+  api,
+  daily,
+  getSelected: () => selected,
+  getTasks: () => state?.taskNodes || [],
+  select,
+  showView: consoleUI.show,
+  openInbox: () => globalInbox.open(),
+});
 const watchTranscript = daily && createTranscriptView($('split-watch-messages'), transcriptDeps);
 const splitWatch = daily
   ? createSplitWatch({

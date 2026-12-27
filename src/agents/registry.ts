@@ -93,6 +93,11 @@ function claudeModes() {
       label: '不询问：未预授权则拒绝',
       description: '未预先授权的操作拒绝执行，不代表允许所有工具。',
     },
+    {
+      id: 'plan',
+      label: '规划模式',
+      description: '优先调研与制定实现方案，执行实际修改前先确认。',
+    },
   ];
 }
 function agyModes() {

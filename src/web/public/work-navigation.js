@@ -202,6 +202,17 @@ export function timeGroup(stamp, now = new Date()) {
     return '本月更早';
   return day.toLocaleDateString('zh-CN', { year: 'numeric', month: 'long' });
 }
+export function appendContextBar(parent, usage, el) {
+  if (typeof usage?.contextPercent !== 'number') return;
+  const pct = Math.min(100, Math.max(0, usage.contextPercent));
+  const bar = el('span', 'session-ctx-bar');
+  bar.title = '上下文 ' + (usage.contextShort ?? usage.context ?? pct + '%');
+  const fill = el('span', `session-ctx-fill${pct >= 90 ? ' danger' : pct >= 75 ? ' warn' : ''}`);
+  if (fill.style) fill.style.width = pct.toFixed(1) + '%';
+  bar.append(fill);
+  parent.append(bar);
+}
+
 export function createWorkNavigation({
   onPinWatch,
   unread = new Set(),
@@ -291,7 +302,7 @@ export function createWorkNavigation({
   }
   filter.before(tabs, tools);
   tools.append(pending, caption, foldHistory, clear, filter);
-  const folded = new Set(),
+  const folded = setFor('folded-workspaces'),
     selectedKeys = new Set();
   let grouped = read('grouped') === 'true',
     multi = false,
@@ -620,6 +631,7 @@ export function createWorkNavigation({
       if (ids.badge) metadata.append(el('code', 'work-item-id', ids.badge));
       if (tag) metadata.append(suffix);
       if (ids.badge || tag) pick.append(metadata);
+      appendContextBar(pick, current.sessionUsage?.[n.session?.id], el);
       const conflict = current.workspaceConflicts?.[n.session?.id];
       if (conflict) pick.append(el('small', 'work-conflict', conflictLabel(conflict)));
       const run = n.session?.activeRun;
@@ -744,12 +756,13 @@ export function createWorkNavigation({
           current.workspaceConflicts,
         );
         for (const { workspace, nodes } of groupNodesByWorkspace(roots)) {
-          if (jump && nodes.includes(root)) folded.delete(workspace);
+          if (jump && nodes.includes(root) && folded.has(workspace))
+            toggle(folded, workspace, 'folded-workspaces');
           const closed = folded.has(workspace);
           const header = button(
             '',
             () => {
-              toggle(folded, workspace);
+              toggle(folded, workspace, 'folded-workspaces');
               draw();
             },
             'work-group',

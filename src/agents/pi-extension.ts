@@ -50,9 +50,10 @@ export class PiRunExtension {
     this.probe = taskBridge?.discoveryProbe?.();
   }
 
-  source(): string {
+  source(readOnly = false): string {
     const bridge = this.taskBridge;
     const config = {
+      readOnly,
       marker: this.marker,
       command: this.command,
       serverName: TASK_MCP_SERVER,
@@ -113,6 +114,8 @@ export default function (pi) {
   });
   pi.on('tool_call', async (event, ctx) => {
     if (!ready) return { block: true, reason: 'tab-ai 尚未核验此执行轮的工具。' };
+    if (config.readOnly && !localReadTools.has(event.toolName))
+      return { block: true, reason: '规划模式仅允许只读工具。' };
     if (isWorkspaceRead(event, ctx.cwd) || config.allowedTools.includes(event.toolName)) return;
     const requestId = randomUUID();
     const input = event.input;

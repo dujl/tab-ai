@@ -48,6 +48,8 @@ const publicFiles = new Map([
   ['/style.css', 'style.css'],
   ['/theme.js', 'theme.js'],
   ['/app.js', 'app.js'],
+  ['/composer-enhancements.js', 'composer-enhancements.js'],
+  ['/command-palette.js', 'command-palette.js'],
   ['/approval-drawer.js', 'approval-drawer.js'],
   ['/sse-client.js', 'sse-client.js'],
   ['/approval-labels.js', 'approval-labels.js'],

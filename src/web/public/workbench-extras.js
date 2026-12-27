@@ -144,3 +144,20 @@ export function formatElapsed(startedAt, now = Date.now()) {
   if (minutes < 60) return minutes + 'm';
   return Math.floor(minutes / 60) + 'h' + (minutes % 60 ? ' ' + (minutes % 60) + 'm' : '');
 }
+
+export function collectLiveOpsSessions(state) {
+  const started = (session) => session.activeRun?.startedAt ?? session.updatedAt ?? Infinity;
+  const sessions = (state.sessions || [])
+    .filter((s) => s.status === 'running' || s.status === 'waiting')
+    .sort(
+      (a, b) =>
+        Number(b.status === 'waiting') - Number(a.status === 'waiting') || started(a) - started(b),
+    );
+  return {
+    sessions,
+    active: state.concurrency?.active ?? sessions.length,
+    limit: state.concurrency?.limit || 0,
+    waitingCount: sessions.filter((s) => s.status === 'waiting').length,
+    conflictCount: sessions.filter((s) => state.workspaceConflicts?.[s.id]).length,
+  };
+}

@@ -332,6 +332,7 @@ export class AgentRelay {
       'nativeId',
       'modelFallback',
       'pendingSettings',
+      'previousWriteMode',
       'settingsQueueResult',
       'executionConfig',
       'taskToolsSchema',

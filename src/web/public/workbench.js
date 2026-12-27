@@ -1,3 +1,4 @@
+import { syncTextareaHeight } from './composer-enhancements.js';
 import { hasWorkspaceWriter } from './workbench-extras.js';
 import {
   createSplitPaneState,
@@ -363,6 +364,7 @@ export function createSplitWatch({
     picker.disabled = !options.length;
     swap.disabled = !selected || !pinned;
     status.hidden = form.hidden = !pinned;
+    if (previous !== pinned?.id) syncTextareaHeight(input);
     const restore =
       previous && previous === pinned?.id
         ? preserveConversationScroll(messages, { scrollContainer: messages })
@@ -431,6 +433,7 @@ export function createSplitWatch({
   });
   const version = (id) => current().taskNodes?.find((n) => n.sessionId === id)?.inputVersion;
   input.oninput = () => {
+    syncTextareaHeight(input);
     const id = pinned.id;
     if (!input.value) drafts.delete(id);
     else drafts.set(id, { text: input.value, version: drafts.get(id)?.version ?? version(id) });
@@ -464,7 +467,10 @@ export function createSplitWatch({
       }
       if (!(await sendMessage(id, text, inputVersion, steerRunId, valid, 'message'))) return;
       if (drafts.get(id)?.text === text) drafts.delete(id);
-      if (pinned?.id === id && input.value === text) input.value = '';
+      if (pinned?.id === id && input.value === text) {
+        input.value = '';
+        syncTextareaHeight(input);
+      }
       await refresh();
     } catch (err) {
       if (pinned?.id === id) error = err.message;
@@ -477,8 +483,16 @@ export function createSplitWatch({
   return {
     sync,
     pin(id) {
-      split.openWith(id);
-      sync();
+      // An Activity card can also be the current primary session.
+      if (id === primary()) {
+        const other = pinned?.id || pickWatchCandidate(current().sessions, id);
+        if (!other) return showError(new Error('没有可作为主栏的其他会话。'));
+        split.openWith(id);
+        select(other);
+      } else {
+        split.openWith(id);
+        sync();
+      }
     },
     get sessionId() {
       return pinned?.id;
@@ -492,7 +506,6 @@ export function createWorkbench({
   api,
   refresh,
   selectSession,
-  openTaskForm,
   taskCreationKey,
   showError,
   sessionDisplayTitle,
@@ -645,11 +658,7 @@ export function createWorkbench({
   });
   document.addEventListener('keydown', (e) => {
     if (e.isComposing || e.repeat || document.querySelector('dialog[open]')) return;
-    if ((e.metaKey || e.ctrlKey) && e.code === 'KeyK') {
-      e.preventDefault();
-      unfold();
-      search.select();
-    } else if (
+    if (
       e.altKey &&
       !e.ctrlKey &&
       !e.metaKey &&
@@ -658,9 +667,6 @@ export function createWorkbench({
       e.keyCode !== 229
     ) {
       if (navigation.jump(Number(e.code.slice(-1)) - 1)) e.preventDefault();
-    } else if (e.altKey && e.code === 'KeyN') {
-      e.preventDefault();
-      openTaskForm();
     }
   });
   const navigation = createWorkNavigation({

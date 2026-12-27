@@ -331,13 +331,14 @@ async function resolveFileForSession(
   }
 
   let source: SessionFileSource | undefined;
-  if (isWithin(root, file)) {
+  // Stored uploads remain session-scoped even when dataDir is inside the workspace.
+  const attachmentsRoot = options.attachmentsRoot
+    ? await safeRealpath(options.attachmentsRoot)
+    : undefined;
+  const storedAttachment = attachmentsRoot && isWithin(attachmentsRoot, file);
+  if (!storedAttachment && isWithin(root, file)) {
     source = 'workspace';
   } else {
-    // Check recorded session attachments first (may live under dataDir/attachments inside .tab-ai).
-    const attachmentsRoot = options.attachmentsRoot
-      ? await safeRealpath(options.attachmentsRoot)
-      : undefined;
     for (const candidate of options.attachmentPaths ?? []) {
       const resolvedAttachment = await safeRealpath(candidate);
       if (
@@ -349,6 +350,7 @@ async function resolveFileForSession(
         break;
       }
     }
+    if (storedAttachment && !source) throw Error('附件不属于此会话。');
     // Check explicit links from the session event/report or an already-authorized parent document.
     if (!source) {
       const matchLink = async (link: string, relativeBase?: string): Promise<boolean> => {

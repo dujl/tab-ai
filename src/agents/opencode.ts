@@ -117,6 +117,7 @@ export class OpenCodeAdapter implements AgentAdapter {
     return {
       presets: v1 ? ['inherit', 'ask', 'risk', 'quiet'] : ['inherit'],
       boundaries: ['inherit'],
+      readOnlyTools: v1,
       source: 'OpenCode version probe',
       detail: v1
         ? 'V1 原生权限规则通过本次进程配置设置；不提供操作系统沙箱开关，显式禁止与原生规则仍可能生效。'
@@ -310,6 +311,15 @@ export class OpenCodeAdapter implements AgentAdapter {
       if (type === 'permission.asked') {
         const request = permission.parse(properties);
         if (!(await owns(request.sessionID))) return;
+        if (
+          session.executionPolicy?.boundary === 'read-only' &&
+          !readTools.includes(request.permission)
+        ) {
+          await server.request(`/permission/${encodeURIComponent(request.id)}/reply`, combined, {
+            reply: 'reject',
+          });
+          return;
+        }
         if (
           taskBridge &&
           (isTaskBridgeToolName(request.permission) ||
@@ -689,6 +699,7 @@ const taskPermissions = Object.fromEntries(
   TASK_BRIDGE_TOOL_NAMES.map((name) => [taskPrefix + name, 'allow']),
 );
 
+const readTools = ['read', 'glob', 'grep', 'list'];
 type Permission = 'allow' | 'ask' | 'deny' | Record<string, unknown>;
 
 function nativePermissionEffect(
@@ -700,6 +711,19 @@ function nativePermissionEffect(
   const permissions = bridge ? taskPermissions : { [taskPrefix + '*']: 'allow' };
   const preset = session.executionPolicy?.preset;
   const configured: unknown = content ? JSON.parse(content).permission : undefined;
+  if (session.executionPolicy?.boundary === 'read-only') {
+    // Only retain read tools. Keep existing restrictions on those reads.
+    const rules =
+      configured && typeof configured === 'object' && !Array.isArray(configured)
+        ? (configured as Record<string, unknown>)
+        : undefined;
+    const fallback = rules ? rules['*'] : configured;
+    const readOnly: Record<string, unknown> = { '*': 'deny' };
+    for (const key of readTools) {
+      readOnly[key] = rules?.[key] ?? fallback ?? 'allow';
+    }
+    return readOnly;
+  }
   // OpenCode applies the last matching rule. Put the fallback before exceptions.
   const caps =
     preset === 'quiet'
@@ -722,8 +746,7 @@ function nativePermissionEffect(
     const base = rules['*'] === undefined || rules['*'] === 'allow' ? caps : { '*': 'ask' };
     const merged: Record<string, unknown> = { ...base, ...rules };
     for (const [key, value] of Object.entries(merged)) {
-      if (['read', 'glob', 'grep', 'list'].includes(key) || Object.hasOwn(permissions, key))
-        continue;
+      if (readTools.includes(key) || Object.hasOwn(permissions, key)) continue;
       if (value === 'allow') merged[key] = 'ask';
       else if (value && typeof value === 'object' && !Array.isArray(value))
         merged[key] = Object.fromEntries(

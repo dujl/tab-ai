@@ -50,11 +50,15 @@ export async function optionalBody(request: IncomingMessage, maxBytes = 300_000)
   return readJson(request, maxBytes, true);
 }
 
-async function readJson(
+export function rawBody(request: IncomingMessage, maxBytes = 10 * 1024 * 1024): Promise<Buffer> {
+  return readBytes(request, maxBytes, '附件过大（上限 10 MB）');
+}
+
+async function readBytes(
   request: IncomingMessage,
   maxBytes: number,
-  optional: boolean,
-): Promise<unknown> {
+  message: string,
+): Promise<Buffer> {
   let size = 0;
   const chunks: Buffer[] = [];
   // Keep the socket open for the 413 response even if the upload is still in progress.
@@ -66,9 +70,17 @@ async function readJson(
   if (size > maxBytes) {
     // Drain after the iterator removes its readable listener so keep-alive can continue.
     request.resume();
-    throw new HttpError(413, '请求过大', 'payload_too_large');
+    throw new HttpError(413, message, 'payload_too_large');
   }
-  const text = Buffer.concat(chunks).toString('utf8');
+  return Buffer.concat(chunks);
+}
+
+async function readJson(
+  request: IncomingMessage,
+  maxBytes: number,
+  optional: boolean,
+): Promise<unknown> {
+  const text = (await readBytes(request, maxBytes, '请求过大')).toString('utf8');
   if (optional && text.trim() === '') return {};
   try {
     return JSON.parse(text) as unknown;

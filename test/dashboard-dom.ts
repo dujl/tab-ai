@@ -109,3 +109,12 @@ export const analyticsControlIds = `
 `
   .trim()
   .split(/\s+/);
+
+export const composerOpsControlIds = `
+  ops-live-board task-dependencies-banner plan-approve-banner plan-approve-execute
+  composer-attachments composer-popover composer-file-input composer-attach composer-plan-toggle
+  command-palette command-palette-input command-palette-list command-palette-hint
+  shortcuts-dialog shortcuts-title shortcuts-close
+`
+  .trim()
+  .split(/\s+/);

@@ -1,5 +1,13 @@
+import { collectLiveOpsSessions, formatElapsed } from './workbench-extras.js';
+import { syncTextareaHeight } from './composer-enhancements.js';
 import { confirmAction } from './action-dialog.js';
-import { awaitingUserReview, byProgress, compareCreated, isArchived } from './work-navigation.js';
+import {
+  appendContextBar,
+  awaitingUserReview,
+  byProgress,
+  compareCreated,
+  isArchived,
+} from './work-navigation.js';
 import {
   appendMatch,
   compareMatches,
@@ -560,6 +568,7 @@ export function taskInbox(tree, interactions = [], now = Date.now()) {
 }
 import {
   appendNodeId,
+  shortId,
   buildContinuationDraft,
   taskPath,
   taskRoot,
@@ -788,6 +797,7 @@ export function createConsole({
   selectSession,
   showError,
   onPinWatch,
+  openInbox,
   unread,
 }) {
   const daily = location.pathname === '/work';
@@ -982,7 +992,6 @@ export function createConsole({
         api,
         refresh,
         selectSession,
-        openTaskForm,
         taskCreationKey,
         sessionDisplayTitle,
         platforms,
@@ -1150,7 +1159,9 @@ export function createConsole({
       remember();
     }
     $('agent-plans-panel').hidden = !isTaskView || !plansAvailable || tab !== 'todos';
+    const wasHidden = $('workspace').hidden;
     $('workspace').hidden = !isTaskView || tab !== 'conversation' || !n?.session;
+    if (wasHidden && !$('workspace').hidden) syncTextareaHeight($('prompt'));
     $('empty').hidden = !isTaskView || !!n;
     $('task-context').hidden = !isTaskView || !n;
     $('task-detail').hidden =
@@ -1305,17 +1316,7 @@ export function createConsole({
           );
           ctxLine.title = usage.context;
           b.append(ctxLine);
-          if (typeof usage.contextPercent === 'number') {
-            const pct = Math.min(100, Math.max(0, usage.contextPercent));
-            const bar = el('div', 'session-ctx-bar');
-            const fill = el(
-              'div',
-              `session-ctx-fill${pct >= 90 ? ' danger' : pct >= 75 ? ' warn' : ''}`,
-            );
-            if (fill.style) fill.style.width = `${pct.toFixed(1)}%`;
-            bar.append(fill);
-            b.append(bar);
-          }
+          appendContextBar(b, usage, el);
         }
       }
     }
@@ -1355,6 +1356,7 @@ export function createConsole({
     if (work) {
       work.sidebar({
         workspaceConflicts: state.workspaceConflicts,
+        sessionUsage: state.sessionUsage,
         tree,
         inbox,
         matches,
@@ -2307,8 +2309,93 @@ export function createConsole({
     section.append(moreButton);
     void load();
   }
+  const board = $('ops-live-board');
+  let opsTimer;
+  function syncOpsTimer() {
+    clearInterval(opsTimer);
+    if (document.hidden || board.hidden || $('overview-page').hidden) return;
+    const timers = board.querySelectorAll('[data-started-at]');
+    if (!timers.length) return;
+    const tick = () => {
+      for (const timer of timers)
+        timer.textContent = formatElapsed(Number(timer.dataset.startedAt));
+    };
+    tick();
+    opsTimer = setInterval(tick, 1000);
+  }
+  document.addEventListener('visibilitychange', syncOpsTimer);
+  function renderLiveOps() {
+    const { sessions, active, limit, waitingCount, conflictCount } = collectLiveOpsSessions(state);
+    const summary = el('div', 'ops-summary');
+    summary.append(
+      el('strong', '', `运行中 ${active} / ${limit || '并发上限 无限制'}`),
+      el('span', waitingCount ? 'waiting' : '', '待处理 ' + waitingCount),
+      el('span', conflictCount ? 'conflict' : '', '目录冲突 ' + conflictCount),
+    );
+    board.replaceChildren(summary);
+    if (!sessions.length) {
+      board.append(el('p', 'ops-idle', '当前没有运行中的任务 · Agent 空闲待命'));
+    } else {
+      const grid = el('div', 'ops-grid');
+      const byId = new Map([...tree.nodes.values()].map((n) => [n.session?.id, n]));
+      for (const session of sessions) {
+        const { id, workspace, activeRun } = session;
+        const n = byId.get(id);
+        const card = el('article', 'ops-card');
+        const waiting = session.status === 'waiting';
+        const meta = el('div', 'ops-meta');
+        const dir = el('span', '', workspace?.split(/[/\\]/).filter(Boolean).at(-1) || workspace);
+        dir.title = workspace;
+        meta.append(
+          el('code', '', '#' + shortId(n?.task?.id || id)),
+          el('span', 'tag', session.agent),
+          dir,
+        );
+        const runInfo = el('div', 'ops-run');
+        runInfo.append(el('span', waiting ? 'waiting' : '', waiting ? '待处理' : '运行中'));
+        if (activeRun?.tool) runInfo.append(el('span', '', activeRun.tool));
+        if (Number.isFinite(activeRun?.startedAt)) {
+          const timer = el('span');
+          timer.dataset.startedAt = activeRun.startedAt;
+          runInfo.append(timer);
+        }
+        card.append(el('strong', '', n?.title || sessionDisplayTitle(session)), meta, runInfo);
+        appendContextBar(card, state.sessionUsage?.[id], el);
+        const actions = el('div', 'ops-actions');
+        const open = () => selectSession(id, n?.task?.id, { tab: 'conversation' });
+        actions.append(button('打开', open));
+        if (onPinWatch) actions.append(button('分屏盯盘', () => onPinWatch(id)));
+        if (waiting) actions.append(button('去处理', () => openInbox(id), 'primary'));
+        else {
+          const stop = button(
+            '停止',
+            run(async () => {
+              stop.disabled = true;
+              try {
+                await api('/sessions/' + id + '/stop', {});
+                await refresh();
+              } finally {
+                stop.disabled = false;
+              }
+            }),
+            'danger',
+          );
+          actions.append(stop);
+        }
+        card.append(actions);
+        grid.append(card);
+      }
+      board.append(grid);
+    }
+    syncOpsTimer();
+  }
   function renderOverview() {
-    if (view !== 'overview' || $('overview-page').hidden) return;
+    board.hidden = view !== 'overview';
+    if (board.hidden) {
+      clearInterval(opsTimer);
+      return;
+    }
+    renderLiveOps();
     const metrics = [
       ['已接入 BOT', state.channels.length, '各通道保持独立授权'],
       ['任务', tree.nodes.size, `${tree.roots.length} 个顶层任务`],

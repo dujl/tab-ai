@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
+import { isSessionPlanMode } from '../../core/execution-policy.js';
 import { applyTaskBatch } from '../../core/manager/batch-operations.js';
 import { recoveryInputSchema } from '../../core/task-recovery.js';
 import { searchTasks } from '../../core/task-search.js';
@@ -53,6 +54,7 @@ function sendState(ctx: RouteContext): boolean {
     workspaceConflicts: manager.workspaceConflicts(sessions),
     sessions: sessions.map((session) => ({
       ...session,
+      planMode: isSessionPlanMode(session),
       activeRun: manager.activeRun(session.id),
     })),
     sessionUsage: manager.usageSummaries({ sessions, catalog }),

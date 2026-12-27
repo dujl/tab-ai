@@ -17,6 +17,12 @@ export type ExecutionPolicy = z.infer<typeof executionPolicySchema>;
 export const DEFAULT_TRAE_EXECUTION_POLICY = AGENT_DESCRIPTORS.traecli.defaultExecutionPolicy;
 export const DEFAULT_CODEX_EXECUTION_POLICY = AGENT_DESCRIPTORS.codex.defaultExecutionPolicy;
 
+export function isSessionPlanMode(
+  session: Pick<Session, 'agent' | 'executionPolicy' | 'approvalPolicy'>,
+): boolean {
+  return session.executionPolicy?.boundary === 'read-only' || session.approvalPolicy === 'plan';
+}
+
 export function defaultExecutionPolicyFor(agent: AgentKind): ExecutionPolicy | undefined {
   const policy = agentDescriptor(agent).defaultExecutionPolicy;
   return policy && { ...policy };
@@ -107,6 +113,8 @@ export function translateExecutionPolicy(
   };
 }
 export interface ExecutionCapabilities {
+  /** Plan mode can restrict tools even if the native sandbox is inherited. */
+  readOnlyTools?: boolean;
   presets: ExecutionPolicy['preset'][];
   boundaries: ExecutionPolicy['boundary'][];
   unsupported?: Pick<ExecutionPolicy, 'preset' | 'boundary'>[];

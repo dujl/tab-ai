@@ -175,9 +175,10 @@ export class PiAdapter implements AgentAdapter {
     return {
       presets: ['inherit', 'ask', 'risk'] as ['inherit', 'ask', 'risk'],
       boundaries: ['inherit'] as ['inherit'],
+      readOnlyTools: true,
       source: 'Pi 执行前审批扩展',
       detail:
-        '支持人工确认和风险分级，沙箱沿用运行环境。' +
+        '支持人工确认和风险分级。只读模式由工具扩展限制，沙箱沿用运行环境。' +
         (this.runAs ? `使用独立系统账号 UID ${this.runAs.uid} 隔离执行。` : ''),
     };
   }
@@ -289,7 +290,11 @@ export class PiAdapter implements AgentAdapter {
       let instructions = agentInstructions(session);
       directory = await mkdtemp(join(tmpdir(), 'tab-ai-pi-'));
       const extensionFile = join(directory, 'tab-ai.ts');
-      await writeFile(extensionFile, extension.source(), { mode: 0o600 });
+      await writeFile(
+        extensionFile,
+        extension.source(session.executionPolicy?.boundary === 'read-only'),
+        { mode: 0o600 },
+      );
       if (this.runAs) {
         await chown(extensionFile, this.runAs.uid, this.runAs.gid);
         await chown(directory, this.runAs.uid, this.runAs.gid);

@@ -1684,7 +1684,6 @@
 }
 #split-watch-input {
   min-height: 48px;
-  max-height: 30dvh;
   font-size: 14px;
 }
 #split-watch-hint {
@@ -1954,4 +1953,24 @@
   #diff-drawer :is(input, select) {
     font-size: 16px;
   }
+}
+
+.work-lookup kbd {
+  cursor: pointer;
+  padding: 3px 5px;
+  border-radius: 4px;
+  border: 1px solid currentColor;
+}
+.work-lookup kbd:hover {
+  opacity: 1;
+}
+.work-item .session-ctx-bar {
+  margin-top: 6px;
+  background: var(--line);
+}
+.workbench #composer.drop-active {
+  outline: 2px dashed var(--accent);
+}
+.workbench .composer-bottom :is(#composer-plan-toggle, #composer-attach) {
+  padding: 6px 9px;
 }

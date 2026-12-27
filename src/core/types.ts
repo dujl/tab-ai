@@ -66,6 +66,7 @@ export interface AttachmentRef {
   sourceId?: string;
 }
 export interface LocalAttachment {
+  mime?: string;
   name: string;
   path: string;
   size: number;
@@ -146,6 +147,10 @@ export interface Session {
   taskToolsSchema?: string;
   imEntry?: { state: 'pending' | 'unknown'; detail: string };
   executionPolicy?: import('./execution-policy.js').ExecutionPolicy;
+  previousWriteMode?: {
+    executionPolicy?: import('./execution-policy.js').ExecutionPolicy;
+    approvalPolicy?: string;
+  };
   pendingExecutionPolicy?: {
     id: string;
     policy: import('./execution-policy.js').ExecutionPolicy;

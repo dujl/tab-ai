@@ -1597,6 +1597,7 @@ export class Manager {
         'approvalPolicy',
         'approvalControl',
         'executionPolicy',
+        'previousWriteMode',
         'pendingExecutionPolicy',
         'pendingSettings',
         'settingsQueueResult',
@@ -1635,6 +1636,9 @@ export class Manager {
     revision: string,
   ) {
     return this.policies.setFutureTurnPolicy(id, requestId, preset, revision);
+  }
+  async setPlanMode(id: string, enabled: boolean) {
+    return this.policies.setPlanMode(id, enabled);
   }
   setExecutionPolicy(id: string, input: ExecutionPolicy, revision: string) {
     return this.policies.setExecutionPolicy(id, input, revision);
