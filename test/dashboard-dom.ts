@@ -118,3 +118,10 @@ export const composerOpsControlIds = `
 `
   .trim()
   .split(/\s+/);
+
+export const scriptsControlIds = `
+  project-scripts-open scripts-dialog scripts-title scripts-target scripts-status scripts-list
+  scripts-output-wrap scripts-output-title scripts-copy-output scripts-output scripts-refresh scripts-close
+`
+  .trim()
+  .split(/\s+/);

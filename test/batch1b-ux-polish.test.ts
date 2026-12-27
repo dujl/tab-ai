@@ -16,6 +16,7 @@ import {
   diffControlIds,
   analyticsControlIds,
   composerOpsControlIds,
+  scriptsControlIds,
 } from './dashboard-dom.js';
 
 test('highlight tokens preserve source, including markup, CRLF and fallback text', () => {
@@ -345,6 +346,7 @@ test('all 349 original dashboard IDs remain and all new controls have unique IDs
     ...diffControlIds,
     ...analyticsControlIds,
     ...composerOpsControlIds,
+    ...scriptsControlIds,
   ])
     assert.ok(unique.delete(key), key);
   assert.equal(unique.size, 349);

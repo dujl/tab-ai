@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
+import { discoverProjectScripts, runProjectScript } from '../src/core/project-scripts.js';
 import { Store } from '../src/core/store.js';
 import { searchTasks } from '../src/core/task-search.js';
 import { ToolProgress } from '../src/core/tool-progress.js';
@@ -374,3 +375,121 @@ for (const scenario of ['recover', 'disable', 'create', 'finish'] as const) {
     assert.equal(f.store.eventsByTypes(s.id, ['delivery_error']).length, failed ? 1 : 0);
   });
 }
+
+test('script discovery validates entries, respects manager precedence, clips output and rechecks the workspace', async (t) => {
+  const dir = workspace(t);
+  mkdirSync(join(dir, '.tab-ai'));
+  const file = join(dir, '.tab-ai', 'scripts.json');
+  writeFileSync(
+    file,
+    JSON.stringify([
+      { name: 'broken', command: [] },
+      { name: 'extra', command: ['noop'], extra: true },
+      {
+        name: 'short',
+        command: [
+          process.execPath,
+          '-e',
+          "process.stdout.write('中文');process.stderr.write('abcdef');process.exitCode=7",
+        ],
+      },
+    ]),
+  );
+  writeFileSync(
+    join(dir, 'package.json'),
+    JSON.stringify({ scripts: { test: 'x'.repeat(200), bad: false } }),
+  );
+  writeFileSync(join(dir, 'yarn.lock'), '');
+  const { scripts } = await discoverProjectScripts(dir);
+  assert.deepEqual(
+    scripts.map((s) => s.id),
+    ['tab-ai:short', 'pkg:test'],
+  );
+  assert.deepEqual(scripts[1]?.command, ['yarn', 'run', 'test']);
+  assert.equal(scripts[1]?.description?.length, 160);
+  const result = await runProjectScript(dir, 'tab-ai:short', { maxOutputBytes: 4 });
+  assert.equal(result.ok, false);
+  assert.equal(result.exitCode, 7);
+  assert.equal(result.truncated, true);
+  assert.equal(result.stdout, '中');
+  assert.equal(result.stderr, 'abcd');
+  writeFileSync(file, '{');
+  writeFileSync(join(dir, 'pnpm-lock.yaml'), '');
+  writeFileSync(
+    join(dir, 'Makefile'),
+    Array.from({ length: 100 }, (_, i) => 'target' + i + ':').join('\n'),
+  );
+  const changed = await discoverProjectScripts(dir);
+  assert.equal(changed.scripts.length, 60);
+  assert.deepEqual(changed.scripts[0]?.command, ['pnpm', 'run', 'test']);
+  await assert.rejects(runProjectScript(dir, 'tab-ai:short'), { status: 404 });
+});
+
+test('authenticated scripts API only executes discovered IDs for eligible sessions and strips credentials', async (t) => {
+  const { dir, session, store, request } = await dashboard(t);
+  const path = '/sessions/' + session.id + '/scripts';
+  const run = (scriptId: string) => request(path + '/run', { scriptId });
+  mkdirSync(join(dir, '.tab-ai'));
+  const previous = process.env.TEST_APP_SECRET;
+  process.env.TEST_APP_SECRET = 'must-not-inherit';
+  t.after(() => {
+    if (previous === undefined) delete process.env.TEST_APP_SECRET;
+    else process.env.TEST_APP_SECRET = previous;
+  });
+  writeFileSync(
+    join(dir, '.tab-ai', 'scripts.json'),
+    JSON.stringify({
+      scripts: [
+        {
+          id: 'hello',
+          name: 'Hello',
+          command: [
+            process.execPath,
+            '-e',
+            'console.log(process.env.TEST_APP_SECRET ?? process.argv[1])',
+            'literal $HOME',
+          ],
+        },
+      ],
+    }),
+  );
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ scripts: { build: 'echo build' } }));
+  writeFileSync(join(dir, 'Makefile'), '.PHONY: check\nVAR := ignore\ncheck:\ncheck:\n\techo ok\n');
+  const response = await request(path);
+  assert.equal(response.status, 200);
+  const { scripts, sources } = await response.json();
+  assert.deepEqual(sources, ['.tab-ai/scripts.json', 'package.json', 'Makefile']);
+  assert.deepEqual(
+    scripts.map((s: { id: string }) => s.id),
+    ['tab-ai:hello', 'pkg:build', 'make:check'],
+  );
+  assert.deepEqual(scripts[1].command, ['npm', 'run', 'build']);
+  assert.deepEqual(scripts[2].command, ['make', 'check']);
+  assert.equal((await request('/sessions/missing/scripts')).status, 404);
+  assert.equal(
+    (await request('/sessions/missing/scripts/run', { scriptId: 'tab-ai:hello' })).status,
+    404,
+  );
+  const unknown = await run('echo command');
+  assert.equal(unknown.status, 404);
+  assert.deepEqual(await unknown.json(), { error: '未找到对应的工作区脚本' });
+  assert.equal(
+    (await request(path + '/run', { scriptId: 'tab-ai:hello', command: ['echo'] })).status,
+    400,
+  );
+  const ran = await run('tab-ai:hello');
+  assert.equal(ran.status, 200);
+  const result = await ran.json();
+  assert.equal(result.stdout, 'literal $HOME\n');
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.signal, null);
+  assert.equal(result.ok, true);
+  assert.ok(result.durationMs >= 0);
+  const audit = store.latestEvent(session.id, 'system')!.text;
+  assert.match(audit, /tab-ai:hello/);
+  assert.doesNotMatch(audit, /literal/);
+  for (const status of ['detached', 'closed'] as const) {
+    store.save({ ...session, status });
+    assert.equal((await run('tab-ai:hello')).status, 400);
+  }
+});

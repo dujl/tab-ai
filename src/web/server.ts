@@ -14,6 +14,7 @@ import { handleAnalyticsRoutes } from './routes/analytics.js';
 import { handleChannelRoutes, handleHealthz } from './routes/channels.js';
 import { handleContinuityRoutes } from './routes/continuity.js';
 import { handleGitRoutes } from './routes/git.js';
+import { handleScriptRoutes } from './routes/scripts.js';
 import { handleSessionRoutes } from './routes/sessions.js';
 import { handleSetupRoutes } from './routes/setup.js';
 import { createSseHub, type DashboardOptions } from './routes/sse.js';
@@ -31,6 +32,7 @@ const publicFiles = new Map([
   ['/transcript-view.js', 'transcript-view.js'],
   ['/workbench.js', 'workbench.js'],
   ['/diff-drawer.js', 'diff-drawer.js'],
+  ['/scripts-drawer.js', 'scripts-drawer.js'],
   ['/action-dialog.js', 'action-dialog.js'],
   ['/markdown.js', 'markdown.js'],
   ['/syntax-highlight.js', 'syntax-highlight.js'],
@@ -86,6 +88,7 @@ export function createDashboard(
     handleChannelRoutes,
     handleTaskRoutes,
     handleGitRoutes,
+    handleScriptRoutes,
     handleSessionRoutes,
   ];
   let stateCache: StateCache | undefined;

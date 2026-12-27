@@ -97,12 +97,18 @@ export function createCommandPalette({
         detail: 'Alt+S',
         run: () => $('work-split-watch').click(),
       });
-    if (getSelected())
+    if (getSelected()) {
+      items.push({
+        id: 'scripts',
+        label: '打开工作区快捷脚本',
+        run: () => $('project-scripts-open').click(),
+      });
       items.push({
         id: 'plan',
         label: '切换规划 / 执行模式',
         run: () => $('composer-plan-toggle').click(),
       });
+    }
     for (const [id, label] of [
       ['analytics', 'Token 消耗分析'],
       ['tasks', '切换到任务工作台'],

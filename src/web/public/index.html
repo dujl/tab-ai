@@ -500,6 +500,7 @@
             <div class="actions">
               <button id="approval-policy-quick">任务权限</button>
               <button id="workspace-settings">切换工作目录</button>
+              <button id="project-scripts-open" type="button">快捷脚本</button>
               <button id="reset-session">重置上下文</button>
               <button id="compact-session">压缩会话</button>
               <button id="session-loops">循环管理</button>
@@ -771,6 +772,23 @@
       <p id="command-palette-hint" class="footnote">
         ↑↓ 选择 · Enter 执行 · &gt; 仅查命令 · Esc 关闭
       </p>
+    </dialog>
+    <dialog id="scripts-dialog" class="scripts-dialog" aria-labelledby="scripts-title">
+      <h2 id="scripts-title">工作区快捷脚本</h2>
+      <p id="scripts-target" class="footnote"></p>
+      <p id="scripts-status" class="footnote" role="status"></p>
+      <div id="scripts-list" class="scripts-list"></div>
+      <div id="scripts-output-wrap" class="scripts-output-wrap" hidden>
+        <div class="scripts-output-head">
+          <strong id="scripts-output-title"></strong>
+          <button id="scripts-copy-output" type="button">复制输出</button>
+        </div>
+        <pre id="scripts-output" class="scripts-output"></pre>
+      </div>
+      <div class="dialog-actions">
+        <button id="scripts-refresh" type="button">重新扫描</button>
+        <button id="scripts-close" type="button">关闭</button>
+      </div>
     </dialog>
     <dialog id="shortcuts-dialog" class="shortcuts-dialog" aria-labelledby="shortcuts-title">
       <h2 id="shortcuts-title">快捷键一览</h2>

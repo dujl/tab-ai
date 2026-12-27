@@ -4963,3 +4963,77 @@ main {
     max-width: 100%;
   }
 }
+
+.scripts-row,
+.scripts-output-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.scripts-row button,
+.scripts-output-head button {
+  flex: none;
+  padding: 6px 12px;
+  font-size: 12px;
+}
+.scripts-dialog .footnote {
+  margin: 6px 0 0;
+}
+.scripts-dialog {
+  max-width: 720px;
+  max-height: 90dvh;
+  padding: clamp(16px, 4vw, 28px);
+  overflow-wrap: anywhere;
+}
+.scripts-dialog h2 {
+  margin-bottom: 8px;
+}
+.scripts-list {
+  margin-top: 12px;
+  max-height: 38dvh;
+  overflow: auto;
+}
+.scripts-list h3 {
+  margin: 0;
+  padding: 8px 12px;
+  border-radius: 6px;
+  background: var(--rail);
+  font-size: 13px;
+}
+.scripts-row {
+  padding: 12px;
+  font-size: 13px;
+}
+.scripts-row + .scripts-row {
+  border-top: 1px solid var(--line);
+}
+.scripts-row code,
+.scripts-row small {
+  display: block;
+  margin-top: 4px;
+  white-space: pre-wrap;
+}
+.scripts-row small {
+  color: var(--muted);
+}
+.scripts-output-wrap {
+  margin-top: 16px;
+  font-size: 13px;
+}
+.scripts-output {
+  max-height: 24dvh;
+  overflow: auto;
+  margin: 8px 0 0;
+  padding: 12px;
+  background: var(--rail);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  white-space: pre-wrap;
+  font:
+    12px/1.6 ui-monospace,
+    monospace;
+}
+.scripts-dialog .dialog-actions {
+  margin-top: 16px;
+}

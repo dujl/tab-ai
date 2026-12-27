@@ -21,6 +21,7 @@ import { createDashboard } from '../src/web/server.js';
 import { fixture } from './helpers.js';
 import {
   composerOpsControlIds,
+  scriptsControlIds,
   analyticsControlIds,
   diffControlIds,
   doc,
@@ -275,7 +276,12 @@ test('all 353 prior IDs remain intact and each new control is unique', () => {
   );
   const original = new Set(ids);
   assert.equal(original.size, ids.length);
-  for (const id of [...diffControlIds, ...analyticsControlIds, ...composerOpsControlIds])
+  for (const id of [
+    ...diffControlIds,
+    ...analyticsControlIds,
+    ...composerOpsControlIds,
+    ...scriptsControlIds,
+  ])
     assert.ok(original.delete(id), id);
   assert.equal(original.size, 353);
   assert.equal(

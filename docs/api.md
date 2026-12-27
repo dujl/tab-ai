@@ -255,6 +255,14 @@ data: {"version":42}
 
 `GET /api/sessions/:id/approval-audit` 返回 `{items,metrics}`。指标针对整个会话，口径见[审批设计](risk-based-approvals-design.md)。列表最多返回 100 条最近请求，含请求身份、最新风险/规则、决定来源及原生回执状态；不返回原始证据载荷。不重放操作。认证与会话范围沿用其他 Dashboard 管理接口。
 
+## 工作区脚本
+
+`GET /api/sessions/:id/scripts` 按顺序读取工作区的 `.tab-ai/scripts.json`、`package.json` 和 `Makefile`，返回 `{scripts,sources}`，最多 60 项。自定义脚本文件可以写成 `{"scripts":[{"id":"check","name":"检查","command":["npm","run","check"]}]}`，也可直接使用数组。无效条目会跳过。脚本 ID 分别以 `tab-ai:`、`pkg:`、`make:` 开头。
+
+`POST /api/sessions/:id/scripts/run` 只接受 `{"scriptId":"tab-ai:check"}` 这样的请求。服务重新读取工作区配置并按 ID 执行，仅应运行可信工作区中的脚本。脚本以服务进程的系统权限运行，包管理器和 Make 可以执行项目定义的命令。会话已关闭或交由终端接管时返回 400，找不到会话或脚本时返回 404。
+
+执行结果包含 `id`、`name`、`source`、`ok`、`exitCode`、`signal`、`durationMs`、`stdout`、`stderr` 和 `truncated`。超时为 60 秒，两个输出流各保留最多 256 KiB。请检查 `ok` 判断脚本是否成功，非零退出码也会返回 HTTP 200。会话系统事件仅记录脚本 ID、执行结果和耗时。
+
 ## 记录、待办与交付
 
 | 路径                             | 查询 / 参数                                                          | 返回                                                    |

@@ -180,6 +180,7 @@ export function createComposerEnhancements({
     ['relay', 'Agent 接力', 'agent-relay'],
     ['split', '开启/关闭双栏分屏盯盘', 'work-split-watch'],
     ['child', '新增子任务', daily ? 'child-new' : 'create-child-session'],
+    ['scripts', '运行工作区快捷脚本', 'project-scripts-open'],
     ['analytics', '打开 Token 消耗分析视图'],
   ].map(([id, label, target]) => ({ id, label, target }));
   let rawPasteUntil = 0;

@@ -5,6 +5,7 @@ import {
 } from './composer-enhancements.js';
 import { createCommandPalette } from './command-palette.js';
 import { createDiffDrawer } from './diff-drawer.js';
+import { createScriptsDialog } from './scripts-drawer.js';
 import { copyText, shortId } from './task-structure.js';
 import { highlightCode } from './syntax-highlight.js';
 import { createNotifier } from './notifications.js';
@@ -805,6 +806,8 @@ function renderState() {
   const session = state.sessions.find((s) => s.id === selected);
   renderApprovalPolicyFeedback(session);
   if (!session) {
+    $('project-scripts-open').disabled = true;
+    scriptsDialog.sync();
     $('task-dependencies-banner').hidden = $('plan-approve-banner').hidden = true;
     return;
   }
@@ -845,6 +848,8 @@ function renderState() {
   $('instructions-text').textContent = session.instructions || '未设置，沿用原生指令。';
   const busy = !!session.operation || ['running', 'waiting'].includes(session.status);
   const unavailable = cancelled || ['closed', 'detached'].includes(session.status);
+  $('project-scripts-open').disabled = unavailable || session.status === 'cancelled';
+  scriptsDialog.sync();
   const unmet = findUnmetDependencies(task, state.tasks);
   renderDependencies(cancelled || session.status === 'closed' ? [] : unmet);
   const plan = $('composer-plan-toggle');
@@ -3000,6 +3005,14 @@ $('settings-form').onsubmit = (event) => {
     }
   })();
 };
+const getSelectedSession = () => state?.sessions.find((s) => s.id === selected);
+const scriptsDialog = createScriptsDialog({
+  api,
+  copyText,
+  getSelectedSession,
+  showError,
+  refresh,
+});
 const diffDrawer = createDiffDrawer({
   api,
   confirmAction,
@@ -3007,7 +3020,7 @@ const diffDrawer = createDiffDrawer({
   highlightCode,
   refreshState: refresh,
   getState: () => (stateCache?.token === token ? state : undefined),
-  getSelectedSession: () => state?.sessions.find((s) => s.id === selected),
+  getSelectedSession,
   showError,
 });
 const unread = new Set();

@@ -40,6 +40,24 @@ export function appendNodeId(parent, node) {
   parent.append(code);
 }
 
+const copyTimers = new WeakMap();
+export async function copyWithFeedback(copy, text, button, label) {
+  let ok;
+  try {
+    ok = (await copy(text, button)) !== false;
+  } catch {
+    ok = false;
+  }
+  clearTimeout(copyTimers.get(button));
+  button.textContent = ok ? '已复制' : '复制失败';
+  copyTimers.set(
+    button,
+    setTimeout(() => {
+      button.textContent = label;
+    }, 1400),
+  );
+}
+
 export async function copyText(text) {
   try {
     if (globalThis.navigator?.clipboard?.writeText) {
@@ -56,7 +74,8 @@ export async function copyText(text) {
     input.value = text;
     input.readOnly = true;
     input.style.cssText = 'position:fixed;inset:0 auto auto 0;opacity:0;pointer-events:none';
-    document.body.append(input);
+    // Outside a modal dialog, the page is inert and cannot receive focus.
+    (previous?.closest?.('dialog[open]') ?? document.body).append(input);
     input.focus({ preventScroll: true });
     input.select();
     return document.execCommand('copy');
@@ -64,7 +83,8 @@ export async function copyText(text) {
     return false;
   } finally {
     input.remove();
-    previous?.focus?.({ preventScroll: true });
+    if (previous && 'focus' in previous && typeof previous.focus === 'function')
+      previous.focus({ preventScroll: true });
   }
 }
 
