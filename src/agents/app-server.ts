@@ -401,16 +401,33 @@ export class AppServerAdapter implements AgentAdapter {
         return;
       }
       try {
-        const context = message.params as { threadId?: string; turnId?: string } | undefined;
+        const context = message.params as
+          | { threadId?: string; turnId?: string; delta?: unknown; itemId?: unknown; id?: unknown }
+          | undefined;
         if (context?.threadId && session.nativeId && context.threadId !== session.nativeId) return;
         if (context?.turnId && turnId && context.turnId !== turnId) return;
         if (
           message.method?.startsWith('item/') &&
           (message.method.endsWith('/delta') || message.method.endsWith('Delta')) &&
-          typeof (message.params as { delta?: unknown })?.delta === 'string' &&
-          (message.params as { delta: string }).delta.length > 0
-        )
+          typeof context?.delta === 'string' &&
+          context.delta.length > 0
+        ) {
           hooks.outputActivity?.();
+          const { delta } = context;
+          const itemId =
+            typeof context.itemId === 'string'
+              ? context.itemId
+              : typeof context.id === 'string'
+                ? context.id
+                : undefined;
+          if (
+            message.method === 'item/agentMessage/delta' ||
+            message.method === 'item/agentMessageDelta'
+          )
+            hooks.streamDelta?.({ kind: 'text', delta, itemId });
+          else if (message.method.startsWith('item/reasoning/'))
+            hooks.streamDelta?.({ kind: 'reasoning', delta, itemId });
+        }
         if (message.method === 'serverRequest/resolved') {
           const p = message.params as { threadId?: string; requestId?: string | number };
           if (p?.threadId === session.nativeId && p.requestId !== undefined) {

@@ -50,6 +50,17 @@
       </nav>
       <div class="app-tools">
         <button
+          id="notify-toggle"
+          type="button"
+          aria-pressed="false"
+          aria-label="后台桌面与声音提醒"
+          title="后台桌面与声音提醒"
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M3 9h4l5-4v14l-5-4H3zM16 9q3 3 0 6M19 6q6 6 0 12" />
+          </svg>
+        </button>
+        <button
           id="global-inbox-launch"
           type="button"
           title="全局审批与待办 (⌘.)"
@@ -179,6 +190,31 @@
                 <rect x="2" y="3" width="16" height="14" rx="2" />
                 <path d="M8 3v14" />
               </svg>
+            </button>
+            <button
+              type="button"
+              id="work-split-watch"
+              title="双栏分屏并行盯盘 (Alt+S)"
+              aria-pressed="false"
+              aria-controls="split-watch-pane"
+              aria-keyshortcuts="Alt+S"
+            >
+              <svg viewBox="0 0 20 20" aria-hidden="true">
+                <rect x="2" y="3" width="16" height="14" rx="2" />
+                <path d="M10 3v14M5 7h2m6 0h2" />
+              </svg>
+              分屏盯盘
+            </button>
+            <button
+              type="button"
+              id="work-diff-toggle"
+              title="查看 Git 改动与快照 (⌘D / Ctrl+D)"
+              aria-pressed="false"
+              aria-controls="diff-drawer"
+              aria-keyshortcuts="Meta+D Control+D"
+              disabled
+            >
+              改动 Diff
             </button>
             <button type="button" id="work-fullscreen">
               <svg viewBox="0 0 20 20" aria-hidden="true">
@@ -324,8 +360,24 @@
             </div>
             <div class="actions">
               <button id="attach" hidden>已退出终端，交回</button>
+              <button
+                id="continue-from-task"
+                type="button"
+                hidden
+                title="保留原任务上下文与目录，新建续接任务"
+              >
+                基于此记录续建
+              </button>
               <button id="open-session" hidden title="重新打开会话，不自动执行任务">
                 取消归档
+              </button>
+              <button
+                id="close-descendants"
+                type="button"
+                hidden
+                title="归档当前父任务下尚未结束的子任务"
+              >
+                归档剩余子任务
               </button>
               <button id="stop" class="danger" disabled>停止</button>
             </div>
@@ -459,7 +511,90 @@
           </form>
         </section>
       </main>
+      <div
+        id="split-watch-resizer"
+        class="split-watch-resizer"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="调整分屏宽度"
+        tabindex="0"
+        hidden
+      ></div>
+      <aside id="split-watch-pane" class="split-watch-pane" aria-label="分屏盯盘" hidden>
+        <header>
+          <select id="split-watch-select" aria-label="选择盯盘任务"></select>
+          <button type="button" id="split-watch-close">关闭分屏</button>
+          <span id="split-watch-status" role="status"></span>
+          <div class="watch-actions">
+            <button id="split-watch-stop" type="button" class="danger" hidden>停止</button>
+            <button type="button" id="split-watch-swap">换到主栏</button>
+          </div>
+        </header>
+        <div id="split-watch-alert" hidden>
+          <span role="status"></span>
+          <button type="button">处理待办</button>
+        </div>
+        <div id="split-watch-messages" class="messages" aria-label="盯盘任务对话"></div>
+        <form id="split-watch-form">
+          <textarea
+            id="split-watch-input"
+            aria-label="回复盯盘任务"
+            rows="2"
+            maxlength="16000"
+            placeholder="回复盯盘任务…"
+            required
+          ></textarea>
+          <button id="split-watch-send" type="submit" class="primary">发送</button>
+          <small id="split-watch-hint" role="status"></small>
+        </form>
+      </aside>
     </div>
+    <aside id="diff-drawer" aria-label="Git 改动与快照" hidden>
+      <div class="diff-bar">
+        <strong>改动 Diff</strong>
+        <button type="button" id="diff-refresh">刷新</button>
+        <button type="button" id="diff-close">关闭</button>
+      </div>
+      <div id="diff-branch"></div>
+      <div class="diff-bar" id="diff-worktree-meta" hidden>
+        <span></span>
+        <button type="button" id="diff-worktree-remove" class="danger">清理独立 Worktree</button>
+      </div>
+      <div class="diff-bar" id="diff-controls" hidden>
+        <select id="diff-scope" aria-label="改动范围">
+          <option value="working">当前工作区改动</option>
+          <option value="turn" disabled>按轮次快照</option>
+        </select>
+        <select id="diff-checkpoint-select" aria-label="轮次快照" hidden></select>
+      </div>
+      <div id="diff-status-msg" role="status"></div>
+      <div id="diff-notice"></div>
+      <div id="diff-files"></div>
+      <div class="diff-bar" id="diff-filter" hidden>
+        <button type="button" id="diff-all">全部文件</button>
+        <input
+          id="diff-search"
+          type="search"
+          placeholder="搜索文件或改动…"
+          aria-label="搜索文件或改动"
+        />
+        <button type="button" id="diff-copy-patch">复制补丁</button>
+      </div>
+      <div id="diff-content" tabindex="0" aria-label="文件改动"></div>
+      <small id="diff-running" hidden></small>
+      <form class="diff-bar" id="diff-commit-form" hidden>
+        <input
+          type="text"
+          id="diff-commit-msg"
+          placeholder="输入提交说明…"
+          aria-label="提交说明"
+          required
+          maxlength="4000"
+        />
+        <button type="submit" class="primary" id="diff-commit-submit">提交所选文件</button>
+      </form>
+      <button type="button" id="diff-revert-btn" class="danger" hidden>回滚此轮改动</button>
+    </aside>
     <dialog id="approval-policy-dialog" aria-labelledby="permission-title">
       <form id="approval-policy-form">
         <div class="permission-title">
@@ -664,6 +799,10 @@
           <datalist id="work-dirs"></datalist>
           <label>聊天入口<select id="work-source"></select></label>
         </div>
+        <label id="work-worktree-label" class="checkbox-row">
+          <input id="work-worktree" type="checkbox" />
+          <span>使用独立 Git Worktree 隔离改动（避免并发任务写冲突）</span>
+        </label>
         <p class="work-note" id="work-visibility"></p>
         <label id="work-pin-label" hidden
           ><input type="checkbox" id="work-pin" />将此私聊设为本机常用入口</label
@@ -755,6 +894,7 @@
         <p id="action-detail"></p>
         <div class="dialog-actions">
           <button value="cancel" autofocus>取消</button>
+          <button id="action-secondary" value="secondary" hidden></button>
           <button value="confirm" class="primary"></button>
         </div>
       </form>

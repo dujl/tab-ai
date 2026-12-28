@@ -393,6 +393,7 @@ export class ClaudeAdapter implements AgentAdapter {
       prompt: text,
       options: {
         ...nativeClaudeOptions(session.workspace, this.command, this.secretKeys),
+        includePartialMessages: true,
         ...(agentInstructions(session)
           ? {
               systemPrompt: {
@@ -575,6 +576,22 @@ export class ClaudeAdapter implements AgentAdapter {
           (message.type === 'assistant' || message.type === 'stream_event')
         )
           hooks.outputActivity?.();
+        if (
+          message.type === 'stream_event' &&
+          message.session_id === session.nativeId &&
+          !message.parent_tool_use_id &&
+          message.event?.type === 'content_block_delta'
+        ) {
+          const { delta } = message.event;
+          if (delta?.type === 'text_delta' && typeof delta.text === 'string' && delta.text)
+            hooks.streamDelta?.({ kind: 'text', delta: delta.text });
+          else if (
+            delta?.type === 'thinking_delta' &&
+            typeof delta.thinking === 'string' &&
+            delta.thinking
+          )
+            hooks.streamDelta?.({ kind: 'reasoning', delta: delta.thinking });
+        }
         if (
           !capturedNativeId &&
           ((message.type === 'system' && message.subtype === 'init') || message.type === 'result')

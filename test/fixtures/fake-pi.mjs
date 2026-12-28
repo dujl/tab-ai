@@ -77,6 +77,15 @@ for await (const line of createInterface({ input: process.stdin })) {
       emit({ type: 'entry_appended' });
       answer(command, { disposition: 'started' });
       if (command.message === 'stop me') break;
+      if (command.message === 'stream-fixture') {
+        for (const type of ['toolcall_delta', 'thinking_delta'])
+          emit({
+            type: 'message_update',
+            assistantMessageEvent: { type, delta: 'private thought' },
+          });
+        complete('Visible result');
+        break;
+      }
       if (['approve tool', 'deny tool', 'timeout tool'].includes(command.message)) {
         approval = {
           type: 'approval',

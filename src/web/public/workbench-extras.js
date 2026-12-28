@@ -3,12 +3,37 @@ function workspaceKey(value) {
   return path || (value?.trim() ? '/' : '');
 }
 
-export function detectWorkspaceConflicts(sessions) {
+export function hasWorkspaceWriter(state, workspace) {
+  const resolve = (dir) =>
+    workspaceKey(state.continuity?.workspaces?.[dir] || state.workspacePaths?.[dir] || dir);
+  const target = resolve(workspace);
+  return (
+    !!target &&
+    state.sessions.some((session) => {
+      const path = resolve(session.workspace);
+      if (!path || session.executionPolicy?.boundary === 'read-only') return false;
+      if (session.status !== 'running' && !state.workspaceConflicts?.[session.id]) return false;
+      return (
+        target === '/' ||
+        path === '/' ||
+        (target + '/').startsWith(path + '/') ||
+        (path + '/').startsWith(target + '/')
+      );
+    })
+  );
+}
+
+export function detectWorkspaceConflicts(sessions, server = {}) {
   const counts = new Map();
   for (const session of sessions) {
     if (session.status !== 'running' || session.executionPolicy?.boundary === 'read-only') continue;
     const key = workspaceKey(session.workspace);
     if (key) counts.set(key, (counts.get(key) || 0) + 1);
+  }
+  // Server groups also cover aliases, symlinks and nested workspaces.
+  for (const session of sessions) {
+    const conflict = server[session.id];
+    if (conflict) counts.set(workspaceKey(session.workspace), conflict.count);
   }
   return new Map([...counts].filter(([, count]) => count >= 2));
 }

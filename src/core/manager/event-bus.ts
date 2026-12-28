@@ -1,6 +1,14 @@
 import type { Store } from '../store.js';
 export type ManagerStreamEvent =
   | { type: 'state_version'; version: number }
+  | {
+      type: 'stream_delta';
+      sessionId: string;
+      runId: string;
+      seq: number;
+      kind: 'text' | 'reasoning' | 'clear' | 'end';
+      delta?: string;
+    }
   | { type: 'transcript_event'; sessionId: string; eventId: number; eventType: string }
   | { type: 'interaction_changed'; sessionId: string; requestId?: string }
   | { type: 'channel_state'; channelId: string; state: string };

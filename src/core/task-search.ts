@@ -43,7 +43,15 @@ function queryTerms(phrase: string) {
     : Array.from({ length: 32 }, (_, i) => all[Math.round((i * (all.length - 1)) / 31)]!);
 }
 
-const weights = { objective: 24, title: 21, user: 16, criteria: 12, summary: 10, assistant: 0 };
+const weights = {
+  id: 30,
+  objective: 24,
+  title: 21,
+  user: 16,
+  criteria: 12,
+  summary: 10,
+  assistant: 0,
+};
 type Source = keyof typeof weights;
 interface Hit {
   key: string;
@@ -81,7 +89,7 @@ function userText(text: string) {
 export async function searchTasks(
   tasks: Pick<
     TaskCatalogEntry,
-    'key' | 'title' | 'objective' | 'criteria' | 'report' | 'sessionId'
+    'key' | 'taskId' | 'sessionId' | 'title' | 'objective' | 'criteria' | 'report'
   >[],
   store: Pick<Store, 'searchMessages'> & Partial<Pick<Store, 'ftsMatchSessionIds'>>,
   query: string,
@@ -89,6 +97,8 @@ export async function searchTasks(
 ) {
   const phrase = clean(query).toLowerCase();
   if (!phrase) return [];
+  const idQuery = phrase.replace(/^#+/, '');
+  const searchIds = idQuery.length >= 4 && /^[0-9a-f-]+$/i.test(idQuery);
   const terms = queryTerms(phrase);
   const longTerms = terms.filter((term) => [...term].length >= 3);
   // A partial match may be made entirely of short clues, especially in Chinese.
@@ -105,6 +115,30 @@ export async function searchTasks(
   let deadline = performance.now() + 10;
   for (const task of tasks) {
     let best: Hit | undefined;
+    if (searchIds) {
+      const keyId = task.key.replace(/^(?:task|session):/, '');
+      for (const id of new Set([task.taskId, task.sessionId, keyId])) {
+        if (!id) continue;
+        const index = id.toLowerCase().indexOf(idQuery);
+        if (index < 0) continue;
+        const isTask = id === task.taskId || (id === keyId && task.key.startsWith('task:'));
+        const label = isTask ? '任务 ID ' : '会话 ID ';
+        const start = label.length + index;
+        const score = 120 + weights.id + (index === 0 ? 10 : 0);
+        if (!best || score > best.score)
+          best = {
+            key: task.key,
+            source: 'id',
+            score,
+            snippet: label + id,
+            ranges: [[start, start + idQuery.length]],
+          };
+      }
+      if (best) {
+        hits.push(best);
+        continue;
+      }
+    }
     function consider(source: Source, input: string) {
       if (!input) return;
       const value = clean(input);

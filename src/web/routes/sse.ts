@@ -1,6 +1,9 @@
 import type { Manager } from '../../core/manager.js';
 import { json, type RouteContext } from '../http.js';
 
+// One flush can contain 160,000 UTF-16 units, each up to six bytes when JSON-escaped.
+const maxQueuedBytes = 1024 * 1024;
+
 export interface DashboardOptions {
   heartbeatMs?: number;
 }
@@ -23,11 +26,13 @@ export function createSseHub(manager: Manager, { heartbeatMs = 20_000 }: Dashboa
     }
     function send(type: string, data: object) {
       if (res.destroyed || res.writableEnded) return close();
-      // A slow client can resync from /state instead of buffering unbounded events.
-      if (!res.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`)) {
+      const frame = `event: ${type}\ndata: ${JSON.stringify(data)}\n\n`;
+      // A single valid frame can exceed Node's high-water mark. Bound the queue instead.
+      if (res.writableLength + Buffer.byteLength(frame) > maxQueuedBytes) {
         res.destroy();
-        close();
+        return close();
       }
+      res.write(frame);
     }
     const unsubscribe = manager.subscribe((event) => {
       if (manager.isClosing()) return close();

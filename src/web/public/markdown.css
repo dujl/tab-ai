@@ -132,3 +132,83 @@
 .message .body.markdown-body.markdown-fallback {
   white-space: pre-wrap;
 }
+
+:root {
+  --tok-string: #166534;
+  --tok-number: #994400;
+  --tok-keyword: #7735ab;
+  --tok-key: #165aa4;
+  --tok-del: #ac252d;
+}
+:root[data-theme='dark'] {
+  --tok-string: #91dda4;
+  --tok-number: #ffc582;
+  --tok-keyword: #d9a8ff;
+  --tok-key: #8bcaff;
+  --tok-del: #ff999d;
+}
+.tok-comment {
+  color: var(--muted);
+  font-style: italic;
+}
+.tok-string,
+.tok-diff-add {
+  color: var(--tok-string);
+}
+.tok-keyword {
+  color: var(--tok-keyword);
+  font-weight: 600;
+}
+.tok-number {
+  color: var(--tok-number);
+}
+.tok-key,
+.tok-diff-hunk {
+  color: var(--tok-key);
+}
+.tok-diff-del {
+  color: var(--tok-del);
+}
+.code-block {
+  margin: 0.75em 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--rail);
+  overflow: hidden;
+}
+.code-block-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 8px 4px 14px;
+  border-bottom: 1px solid var(--line);
+  color: var(--muted);
+  font:
+    12px ui-monospace,
+    monospace;
+}
+.code-block-head .code-copy {
+  font-size: 12px;
+  padding: 4px 8px;
+  color: var(--accent);
+}
+.markdown-body .code-block pre {
+  margin: 0;
+  border: 0;
+}
+.markdown-local-image {
+  margin: 0.75em 0;
+  max-width: 100%;
+}
+.markdown-local-image button {
+  max-width: 100%;
+  padding: 0;
+  cursor: zoom-in;
+}
+.markdown-local-image img {
+  display: block;
+  max-width: 100%;
+  max-height: 320px;
+  object-fit: contain;
+  border-radius: 7px;
+}

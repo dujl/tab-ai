@@ -86,6 +86,7 @@ export interface TaskTemplate {
 }
 
 export interface Session {
+  worktree?: import('./git-workspace.js').WorktreeMetadata;
   id: string;
   currentStageId?: string;
   executionRevision?: number;
@@ -267,6 +268,15 @@ export interface ToolRunView {
   total: number;
   summaryOnly?: boolean;
 }
+export interface LiveStreamDelta {
+  kind: 'text' | 'reasoning';
+  /** Incremental appended chunk. */
+  delta?: string;
+  /** Cumulative full text snapshot from protocols such as OpenCode. */
+  snapshot?: string;
+  /** Native message or part ID separating streamed segments. */
+  itemId?: string;
+}
 export interface AgentHooks {
   // A live process does not prove the turn is advancing.
   observeProcess?(alive: () => boolean): void;
@@ -286,6 +296,7 @@ export interface AgentHooks {
   }): void;
   inputAccepted?(value: { nativeId?: string; nativeTurnId?: string; evidence: string }): void;
   nativeId(id: string): void;
+  streamDelta?(chunk: LiveStreamDelta): void;
   text(text: string): void;
   activity(text: string): void;
   // Content-bearing native output, including buffered text/thought deltas.

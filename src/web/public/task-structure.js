@@ -1,3 +1,73 @@
+export function shortId(id) {
+  return typeof id === 'string' && id.trim() ? id.trim().slice(0, 8) : '';
+}
+
+export function nodeIdentifiers(node) {
+  const taskId = node?.task?.id || node?.record?.taskId || '';
+  const sessionId = node?.session?.id || node?.record?.sessionId || '';
+  const primaryId = taskId || sessionId;
+  const primaryShort = shortId(primaryId);
+  const taskShort = shortId(taskId);
+  const sessionShort = shortId(sessionId);
+  const distinctSession = Boolean(taskId && sessionId && taskId !== sessionId);
+  const badge = primaryShort ? '#' + primaryShort : '';
+  return {
+    taskId,
+    sessionId,
+    primaryId,
+    primaryShort,
+    taskShort,
+    sessionShort,
+    distinctSession,
+    badge,
+    summary: distinctSession ? '#' + taskShort + ' · 会话 ' + sessionShort : badge,
+    tooltip: [
+      taskId && '任务 ID：' + taskId,
+      sessionId && sessionId !== taskId && '会话 ID：' + sessionId,
+    ]
+      .filter(Boolean)
+      .join('\n'),
+  };
+}
+
+export function appendNodeId(parent, node) {
+  const { badge, tooltip } = nodeIdentifiers(node);
+  if (!badge) return;
+  const code = document.createElement('code');
+  code.className = 'node-short-id';
+  code.textContent = badge;
+  code.title = tooltip;
+  parent.append(code);
+}
+
+export async function copyText(text) {
+  try {
+    if (globalThis.navigator?.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Some browsers expose the API but deny writes.
+  }
+  if (!globalThis.document?.body || !document.execCommand) return false;
+  const previous = document.activeElement;
+  const input = document.createElement('textarea');
+  try {
+    input.value = text;
+    input.readOnly = true;
+    input.style.cssText = 'position:fixed;inset:0 auto auto 0;opacity:0;pointer-events:none';
+    document.body.append(input);
+    input.focus({ preventScroll: true });
+    input.select();
+    return document.execCommand('copy');
+  } catch {
+    return false;
+  } finally {
+    input.remove();
+    previous?.focus?.({ preventScroll: true });
+  }
+}
+
 export function taskPath(tree, key) {
   const result = [],
     seen = new Set();
@@ -49,4 +119,26 @@ export function outlineRows(tree, focusKey, collapsed = new Set(), visible) {
   };
   visit(tree.nodes.get(focusKey), 0);
   return rows;
+}
+
+export function buildContinuationDraft(node, tree) {
+  const parent = node.parentKey ? tree.nodes.get(node.parentKey) : undefined;
+  const canAttach =
+    parent?.session?.id &&
+    parent.session.status !== 'closed' &&
+    parent.task?.state !== 'cancelled' &&
+    parent.record?.goalState !== 'cancelled' &&
+    !['archived', 'closed', 'cancelled'].includes(parent.record?.presentation?.state) &&
+    !parent.anomaly;
+  const title =
+    node.title || node.task?.title || node.record?.title || node.session?.title || '未命名任务';
+  const ids = nodeIdentifiers(node);
+  return {
+    parentNode: canAttach ? parent : undefined,
+    workspace:
+      node.record?.workspace || node.session?.workspace || node.task?.workspace || node.workspace,
+    agent: node.agent || node.session?.agent || node.task?.agent || node.record?.agent,
+    objective: `延续原任务「${title}」（${ids.summary}）的已有产出与历史报告，请先读取相关报告与目录现状，继续完成以下要求：\n`,
+    title,
+  };
 }

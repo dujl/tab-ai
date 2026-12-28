@@ -76,11 +76,11 @@ export function createTranscriptPatch(container) {
   const next = [];
   function keep(key, signature, create) {
     const prior = old.get(key);
-    const element = prior && itemSignatures.get(prior) === signature ? prior : create();
+    const element = prior && itemSignatures.get(prior) === signature ? prior : create(prior);
     if (element !== prior) {
       element.dataset.scrollKey = key;
-      itemSignatures.set(element, signature);
     }
+    itemSignatures.set(element, signature);
     next.push(element);
   }
 

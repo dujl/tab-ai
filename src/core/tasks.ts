@@ -7,6 +7,8 @@ import {
   type QueueAction,
 } from './task-queue.js';
 import { statusText, type TaskPresentation } from './task-status.js';
+import { join } from 'node:path';
+import { createTaskWorktree } from './git-workspace.js';
 import { randomUUID } from 'node:crypto';
 import type { Store } from './store.js';
 import { lessonExcerpts } from './report-model.js';
@@ -215,6 +217,7 @@ export class Tasks {
           context: '',
           agent: session.agent,
           workspace: session.workspace,
+          ...(session.worktree ? { worktree: session.worktree } : {}),
           route: { ...session.route },
           dependencies: [],
           state: 'waiting',
@@ -555,6 +558,11 @@ export class Tasks {
   private children(task: TaskRecord): TaskRecord[] {
     return this.store.taskRecordsByParent(task.id);
   }
+  descendantTasks(sessionId: string): TaskRecord[] {
+    const task = this.forSession(sessionId);
+    if (!task) return [];
+    return this.descendants(task).slice(1);
+  }
   private descendants(task: TaskRecord): TaskRecord[] {
     const byParent = new Map<string, TaskRecord[]>();
     for (const item of this.tree(task)) {
@@ -809,6 +817,13 @@ export class Tasks {
     this.creations.set(key, promise);
     return promise;
   }
+  createWorktree(repoDir: string, id: string) {
+    return createTaskWorktree({
+      repoDir,
+      worktreesRoot: join(this.store.dataDir, 'worktrees'),
+      shortId: id.slice(0, 12),
+    });
+  }
   async createRoot(
     message: Incoming,
     input: {
@@ -818,6 +833,7 @@ export class Tasks {
       criteria: string;
       workspace: string;
       agent: AgentKind;
+      workspaceMode?: 'shared' | 'worktree';
       sourceSessionId?: string;
       instructions?: string;
       executionPolicy?: Session['executionPolicy'];
@@ -831,6 +847,10 @@ export class Tasks {
     return this.dedupe(key, async () => {
       const id = randomUUID(),
         now = Date.now();
+      const worktree =
+        input.workspaceMode === 'worktree'
+          ? await this.createWorktree(input.workspace, id)
+          : undefined;
       const task: TaskRecord = {
         id,
         rootId: id,
@@ -839,7 +859,8 @@ export class Tasks {
         objective: input.objective,
         criteria: input.criteria,
         context: '',
-        workspace: input.workspace,
+        workspace: worktree?.path ?? input.workspace,
+        ...(worktree ? { worktree } : {}),
         agent: input.agent,
         route: { ...message.route },
         dependencies: [],
@@ -909,7 +930,10 @@ export class Tasks {
       }
       const id = randomUUID(),
         now = Date.now(),
-        workspace = explicitWorkspace ?? currentParent.workspace;
+        source = explicitWorkspace ?? currentParent.workspace,
+        worktree =
+          input.workspaceMode === 'worktree' ? await this.createWorktree(source, id) : undefined,
+        workspace = worktree?.path ?? source;
       const prepared = await this.host.prepare?.(
         input.agent ?? currentParent.agent,
         workspace,
@@ -928,6 +952,7 @@ export class Tasks {
         context: input.context,
         agent: input.agent ?? currentParent.agent,
         workspace,
+        ...(worktree ? { worktree } : {}),
         route: { ...currentParent.route },
         dependencies: [...new Set(input.dependencies)],
         state: 'provisioning',

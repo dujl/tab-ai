@@ -40,6 +40,7 @@ export function interactiveTask(
     context: '',
     agent: session.agent,
     workspace: session.workspace,
+    ...(session.worktree ? { worktree: session.worktree } : {}),
     route: { ...session.route },
     dependencies: [],
     state: session.topicReportsPaused ? 'paused' : completed ? 'completed' : 'waiting',

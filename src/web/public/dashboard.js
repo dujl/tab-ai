@@ -1,8 +1,14 @@
 import { confirmAction } from './action-dialog.js';
 import { awaitingUserReview, byProgress, compareCreated, isArchived } from './work-navigation.js';
-import { appendMatch, compareMatches, createHistorySearch } from './history-search.js';
+import {
+  appendMatch,
+  compareMatches,
+  createHistorySearch,
+  idMatchGroup,
+} from './history-search.js';
 import {
   createWorkbench,
+  setupCreation,
   taskDisplayState,
   executionIssue,
   taskDisplayLabel,
@@ -552,7 +558,15 @@ export function taskInbox(tree, interactions = [], now = Date.now()) {
   preparation.sort((a, b) => byProgress(a.node, b.node));
   return { attention, preparation, recent, branches };
 }
-import { taskPath, taskRoot, isInBranch, taskColumns, outlineRows } from './task-structure.js';
+import {
+  appendNodeId,
+  buildContinuationDraft,
+  taskPath,
+  taskRoot,
+  isInBranch,
+  taskColumns,
+  outlineRows,
+} from './task-structure.js';
 const $ = (id) => document.getElementById(id);
 const platforms = {
   local: '本地',
@@ -686,14 +700,14 @@ export function filterSessionTree(
     if (
       query &&
       !hits?.has(n.key) &&
+      idMatchGroup(n, query) === undefined &&
       !`${n.title} ${taskPath(tree, n.key)
         .map((p) => p.title)
         .join(
           ' / ',
-        )} ${n.agent} ${n.record?.workspace || n.session?.workspace || ''} ${n.route?.account || ''} ${n.route?.platform || ''} ${n.record?.objective || n.task?.objective || n.session?.topicObjective || ''} ${n.task?.id || ''} ${n.session?.id || ''}`
+        )} ${n.agent} ${n.record?.workspace || n.session?.workspace || ''} ${n.route?.account || ''} ${n.route?.platform || ''} ${n.record?.objective || n.task?.objective || n.session?.topicObjective || ''}`
         .toLowerCase()
-        .includes(query) &&
-      ![n.task?.id, n.session?.id].some((id) => id && ('#' + id).toLowerCase().includes(query))
+        .includes(query)
     )
       continue;
     matches.add(n.key);
@@ -759,7 +773,7 @@ export function taskTabs(daily) {
   ];
 }
 
-export function createConsole({ api, refresh, selectSession, showError }) {
+export function createConsole({ api, refresh, selectSession, showError, onPinWatch, unread }) {
   const daily = location.pathname === '/work';
   const tabs = taskTabs(daily);
   const pending = pendingReviews(),
@@ -920,6 +934,8 @@ export function createConsole({ api, refresh, selectSession, showError }) {
   }
   const work = daily
     ? createWorkbench({
+        onPinWatch,
+        unread,
         showError,
         api,
         refresh,
@@ -948,6 +964,26 @@ export function createConsole({ api, refresh, selectSession, showError }) {
         },
       })
     : null;
+  let createContinuation = work?.create;
+  const continueButton = $('continue-from-task');
+  continueButton.onclick = () => {
+    const node = tree.nodes.get(selectedKey);
+    if (!node || !isArchived(node)) return;
+    const draft = buildContinuationDraft(node, tree);
+    createContinuation ??= setupCreation({
+      api,
+      current: () => state,
+      selectSession,
+      refresh,
+      platforms,
+      sessionDisplayTitle,
+      taskCreationKey,
+      showError,
+      sourceLabel: (n) => platforms[n.route.platform] || n.route.platform,
+      revealSelected: () => {},
+    });
+    createContinuation(draft.parentNode, draft.agent, { continuation: draft });
+  };
   if (work && !selectedKey) selectedKey = work.lastKey();
   function remember(push = false) {
     const url = new URL(location.href);
@@ -1080,6 +1116,15 @@ export function createConsole({ api, refresh, selectSession, showError }) {
     if ($('interactions').parentElement !== target) target.append($('interactions'));
     $('token-usage-panel').hidden = !isTaskView || !n?.session || !state.tokenUsage;
     $('session-pending').hidden = !isTaskView || !n || tab !== 'conversation' || !!n.session;
+    // Cancelled jobs may retain their workspace without ever opening a session.
+    // Their normal session toolbar is hidden in both dashboard layouts.
+    if (n && !n.session) {
+      continueButton.hidden = !isArchived(n) || !(n.record.workspace || n.task?.workspace);
+      if (!continueButton.hidden && continueButton.parentElement !== $('task-tabs').parentElement)
+        $('task-tabs').after(continueButton);
+    } else if (n && continueButton.parentElement !== $('open-session').parentElement) {
+      $('open-session').before(continueButton);
+    }
     $('create-child-session').hidden =
       !n?.session || (tab === 'structure' && mode === 'flow' && !n.children.length);
     $('create-child-session').disabled = !!n?.anomaly || n?.task?.state === 'cancelled';
@@ -1159,6 +1204,7 @@ export function createConsole({ api, refresh, selectSession, showError }) {
     b.append(el('strong', '', n.title));
     const meta = el('small', 'session-meta');
     meta.append(el('span', 'session-status', nodeState(n)));
+    appendNodeId(meta, n);
     meta.title = taskStatusDetail(n);
     b.append(meta);
     const usage = state.sessionUsage?.[n.session?.id];
@@ -1245,6 +1291,7 @@ export function createConsole({ api, refresh, selectSession, showError }) {
       state.taskNodes,
       state.tasks,
       state.sessions,
+      state.workspaceConflicts,
       state.sessionUsage,
       state.interactions,
       selectedKey,
@@ -1260,6 +1307,7 @@ export function createConsole({ api, refresh, selectSession, showError }) {
       list = [];
     if (work) {
       work.sidebar({
+        workspaceConflicts: state.workspaceConflicts,
         tree,
         inbox,
         matches,
@@ -1755,8 +1803,9 @@ export function createConsole({ api, refresh, selectSession, showError }) {
         () => (daily && child.session ? choose(child, true) : focus(child)),
         'direct-child',
       );
+      jump.append(el('strong', '', child.title));
+      appendNodeId(jump, child);
       jump.append(
-        el('strong', '', child.title),
         el(
           'span',
           branch || child.displayState === 'attention' ? 'flow-pending' : '',
@@ -2659,12 +2708,12 @@ export function createConsole({ api, refresh, selectSession, showError }) {
     show,
     sync,
     activate,
-    markUnread: work?.markUnread,
+    redrawUnread: work?.redrawUnread,
     configureChild(sessionId, draft) {
       const parent = tree.nodes.get(selectedKey);
       if (!work || !parent?.session || parent.session.id !== sessionId || parent.anomaly)
         throw Error('当前任务已变化，请重新选择。');
-      work.create(parent, undefined, undefined, draft);
+      work.create(parent, undefined, { childDraft: draft });
     },
     clearPendingReviews: pending.clear,
     pendingInteractions: () => inbox?.branches.get(selectedKey)?.requests ?? [],

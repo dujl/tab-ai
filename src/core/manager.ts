@@ -1,4 +1,11 @@
+import {
+  captureCheckpoint,
+  summarizeCheckpointDiff,
+  type TurnCheckpointRecord,
+} from './git-checkpoint.js';
+import { detectServerWorkspaceConflicts } from './workspace-conflicts.js';
 import { ManagerEventBus, type ManagerStreamEvent } from './manager/event-bus.js';
+import { LiveStreamStore, type LiveStreamSnapshot } from './manager/live-stream.js';
 import { applyTaskAction } from './manager/batch-operations.js';
 import { ExecutionPolicyController } from './manager/execution-policy-controller.js';
 import { InteractionCoordinator } from './manager/interaction-coordinator.js';
@@ -230,8 +237,21 @@ class ChannelStates extends Map<string, ChannelState> {
   }
 }
 
+export interface CloseSessionTreeResult {
+  ok: true;
+  closed: string[];
+  alreadyClosed: string[];
+  skipped: {
+    sessionId?: string;
+    taskId?: string;
+    title: string;
+    reason: string;
+  }[];
+}
+
 export class Manager {
   private readonly streamListeners: ManagerEventBus;
+  private readonly liveStreams: LiveStreamStore;
   private readonly policies: ExecutionPolicyController;
   private readonly interaction: InteractionCoordinator;
   private get pending() {
@@ -242,6 +262,9 @@ export class Manager {
   }
   streamStateVersion(): number {
     return this.streamListeners.streamVersion();
+  }
+  liveStream(sessionId: string): LiveStreamSnapshot | undefined {
+    return this.liveStreams.snapshot(sessionId);
   }
   private active = new Map<
     string,
@@ -310,6 +333,7 @@ export class Manager {
   ) {
     this.blobs = store.blobs;
     this.streamListeners = new ManagerEventBus(store);
+    this.liveStreams = new LiveStreamStore(this.streamListeners);
     this.approvals = new ApprovalService(store, config.approvalReuse);
     this.continuity = new TaskContinuity(
       this,
@@ -711,6 +735,7 @@ export class Manager {
       session.settings = settings;
       session.settingsRevision = 1;
     }
+    if (task.worktree) session.worktree = task.worktree;
     session.title = task.title;
     session.taskId = task.id;
     session.ownedTopicRoot = destination.ownedTopicRoot;
@@ -825,6 +850,9 @@ export class Manager {
   activeRun(id: string) {
     const run = this.active.get(id)?.run;
     if (run) return { startedAt: run.startedAt, tool: [...run.tools.values()].at(-1) };
+  }
+  workspaceConflicts(sessions = this.store.list()) {
+    return detectServerWorkspaceConflicts(sessions);
   }
   dashboardActivity() {
     return {
@@ -967,6 +995,7 @@ export class Manager {
         criteria: z.string().max(4000).default('按目标完成并提供可核验成果'),
         agent: agentKindSchema.optional(),
         workspace: z.string().max(4096).optional(),
+        workspaceMode: z.enum(['shared', 'worktree']).optional(),
         sourceSessionId: z.string().uuid().optional(),
         discoverLink: z.string().uuid().optional(),
         startMode: childStartModeSchema.optional(),
@@ -1030,6 +1059,7 @@ export class Manager {
               ? { workspace }
               : {}),
           start: input.start,
+          workspaceMode: input.workspaceMode,
           startMode: input.startMode,
         },
         { settings, executionPolicy: input.executionPolicy, origin: 'user' },
@@ -1072,6 +1102,7 @@ export class Manager {
         instructions: input.instructions,
         criteria: input.criteria || '按目标完成并提供可核验成果',
         agent,
+        workspaceMode: input.workspaceMode,
         workspace,
         settings,
         executionPolicy: input.executionPolicy,
@@ -2693,9 +2724,9 @@ export class Manager {
     let outcome: TaskTurnOutcome = 'completed';
     let hasAsyncQuestion = false;
     let rejectedBeforeSubmission = false;
-    // Adapters emit completed assistant messages, not individual token deltas.
-    // Deliver these while the agent runs (e.g. a QR login followed by polling).
+    // Deliver completed messages while the agent runs (e.g. a QR login followed by polling).
     let bridge: Awaited<ReturnType<typeof taskBridge>> | undefined;
+    let preCp: Awaited<ReturnType<typeof captureCheckpoint>> | undefined;
     let topicDraft: TopicReport | undefined;
     let delivery = Promise.resolve();
     const progress = new ToolProgress(
@@ -3059,6 +3090,9 @@ export class Manager {
         this.controls.refresh(session.id);
         return report;
       });
+      this.liveStreams.startRun(session.id, run.runId);
+      preCp = await captureCheckpoint(session.workspace, session.id + '/' + run.runId + '-pre');
+      controller.signal.throwIfAborted();
       await this.agents[session.agent].run({
         session,
         text,
@@ -3161,10 +3195,16 @@ export class Manager {
             });
             this.controls.refresh(session.id);
           },
+          streamDelta: (chunk) => {
+            if (!isCurrentStage()) return;
+            deadline.activity();
+            this.liveStreams.push(session.id, run.runId, chunk);
+          },
           text: (text) => {
             if (!isCurrentStage()) return;
             deadline.activity();
             chunks.push(text);
+            this.liveStreams.clearText(session.id, run.runId);
             this.store.event(session.id, 'assistant', text);
             delivery = delivery.then(async () => {
               await progress.flush();
@@ -3354,6 +3394,39 @@ export class Manager {
         await this.send(message, `tab-ai：${detail}`, session.id);
     } finally {
       deadline.close();
+      if (preCp?.ok) {
+        try {
+          const postCp = await captureCheckpoint(
+            session.workspace,
+            session.id + '/' + run.runId + '-post',
+          );
+          if (postCp.ok && postCp.tree !== preCp.tree) {
+            const { files, additions, deletions, hasChanges } = await summarizeCheckpointDiff(
+              session.workspace,
+              preCp.ref,
+              postCp.ref,
+            );
+            if (hasChanges)
+              this.store.event(
+                session.id,
+                'turn_checkpoint',
+                JSON.stringify({
+                  runId: run.runId,
+                  preRef: preCp.ref,
+                  postRef: postCp.ref,
+                  branch: postCp.branch,
+                  files,
+                  additions,
+                  deletions,
+                  at: Date.now(),
+                } satisfies TurnCheckpointRecord),
+              );
+          }
+        } catch {
+          /* Checkpoints must not change the turn outcome. */
+        }
+      }
+      this.liveStreams.endRun(session.id, run.runId);
       this.relay.finish(session.id, session.currentStageId, run.runId, rejectedBeforeSubmission);
       this.topicDraftHandlers.delete(session.id);
       this.testHandlers.delete(session.id);
@@ -4123,6 +4196,42 @@ export class Manager {
   ): void {
     applyTaskAction(this, (id) => this.active.has(id), action, target);
   }
+  closeSessionTree(id: string): CloseSessionTreeResult {
+    const session = this.store.get(id);
+    if (!session) throw new Error('会话不存在');
+    const closed = new Set<string>();
+    const alreadyClosed = new Set<string>();
+    const skipped: CloseSessionTreeResult['skipped'] = [];
+    if (session.status === 'closed') alreadyClosed.add(id);
+    else {
+      this.closeSession(id);
+      closed.add(id);
+    }
+
+    for (const task of this.tasks.descendantTasks(id)) {
+      if (task.executionMode !== 'interactive' && ['completed', 'cancelled'].includes(task.state))
+        continue;
+      const { sessionId, id: taskId, title } = task;
+      if (!sessionId) {
+        skipped.push({ taskId, title, reason: '子任务尚未建立会话' });
+        continue;
+      }
+      if (closed.has(sessionId) || alreadyClosed.has(sessionId)) continue;
+      const child = this.store.get(sessionId);
+      if (!child) continue;
+      if (child.status === 'closed') {
+        alreadyClosed.add(sessionId);
+        continue;
+      }
+      try {
+        this.closeSession(sessionId);
+        closed.add(sessionId);
+      } catch (error) {
+        skipped.push({ sessionId, taskId, title, reason: errorMessage(error) });
+      }
+    }
+    return { ok: true, closed: [...closed], alreadyClosed: [...alreadyClosed], skipped };
+  }
   closeSession(id: string): void {
     const session = this.store.get(id);
     if (!session) throw new Error('会话不存在');
@@ -4329,6 +4438,7 @@ export class Manager {
         objective: z.string().max(8000).default(''),
         agent: agentKindSchema.optional(),
         workspace: z.string().min(1).max(4096).optional(),
+        workspaceMode: z.enum(['shared', 'worktree']).optional(),
         instructions: z.string().max(16000).optional(),
       })
       .strict()
@@ -4341,6 +4451,7 @@ export class Manager {
         : undefined;
       const task = await this.tasks.createChild(parentId, {
         key: input.key,
+        workspaceMode: input.workspaceMode,
         title: input.title.slice(0, 60),
         objective: input.objective,
         criteria: '按用户目标完成并提供可核验成果',
@@ -4374,7 +4485,12 @@ export class Manager {
       undefined,
       input.instructions ?? this.config.defaultInstructions,
       input.workspace !== undefined,
-      { key: input.key, title: input.title, objective: input.objective },
+      {
+        key: input.key,
+        title: input.title,
+        objective: input.objective,
+        workspaceMode: input.workspaceMode,
+      },
     );
     this.childCreations.set(key, job);
     try {
@@ -4391,9 +4507,14 @@ export class Manager {
     task?: string,
     instructions = this.config.defaultInstructions,
     workspaceSpecified = false,
-    options?: { key: string; title: string; objective: string },
+    options?: {
+      key: string;
+      title: string;
+      objective: string;
+      workspaceMode?: 'shared' | 'worktree';
+    },
   ): Promise<Session> {
-    const workspace = sessionWorkspace(alias, this.config.workspaces);
+    const source = sessionWorkspace(alias, this.config.workspaces);
     if (current?.taskId) {
       const additions = sessionInstructions(instructions);
       const created = await this.tasks.createChild(
@@ -4404,7 +4525,8 @@ export class Manager {
           objective: options?.objective ?? task ?? '',
           criteria: '按用户目标完成并提供可核验成果',
           agent,
-          workspace,
+          workspace: source,
+          workspaceMode: options?.workspaceMode,
           ...(additions !== undefined ? { instructions: additions } : {}),
           start: !!task,
         },
@@ -4412,6 +4534,11 @@ export class Manager {
       );
       return this.store.get(created.sessionId!)!;
     }
+    const worktree =
+      options?.workspaceMode === 'worktree'
+        ? await this.tasks.createWorktree(source, randomUUID())
+        : undefined;
+    const workspace = worktree?.path ?? source;
     const additions = sessionInstructions(instructions);
     if (task && Buffer.byteLength(task) > 256_000)
       throw new Error('单条消息过大，请缩短到 256 KB 以内。');
@@ -4440,6 +4567,7 @@ export class Manager {
     // different session that replaced the originally selected parent.
     if (current) this.topics.validateParent(current);
     const created = this.createSession(destination, agent, workspace, additions);
+    if (worktree) created.worktree = worktree;
     if (destination.ownedTopicRoot) {
       created.ownedTopicRoot = destination.ownedTopicRoot;
       this.store.save(created);
@@ -5754,6 +5882,7 @@ export class Manager {
   }
   async close(): Promise<void> {
     this.beginShutdown();
+    this.liveStreams.close();
     for (const timer of this.usageRefreshTimers.values()) clearTimeout(timer);
     this.usageRefreshTimers.clear();
     this.topics.close();

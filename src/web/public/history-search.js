@@ -47,11 +47,20 @@ export function createHistorySearch(api, render) {
   return state;
 }
 
+export function idMatchGroup(n, raw) {
+  const idQuery = raw.replace(/^#+/, '');
+  if (!idQuery) return;
+  const ids = [n.task?.id, n.session?.id, n.record?.taskId, n.record?.sessionId];
+  if (ids.some((id) => id?.toLowerCase().startsWith(idQuery))) return 0;
+  if (idQuery.length >= 4 && ids.some((id) => id?.toLowerCase().includes(idQuery))) return 1;
+}
+
 export function matchGroup(n, q, hits) {
+  const raw = q.trim().toLowerCase();
   const title = n.title.toLowerCase();
-  if (title === q || [n.task?.id, n.session?.id].some((id) => id?.startsWith(q.replace(/^#/, ''))))
-    return 0;
-  if (title.includes(q)) return 1;
+  const group = idMatchGroup(n, raw);
+  if (title === raw || group === 0) return 0;
+  if (title.includes(raw) || group === 1) return 1;
   return hits.has(n.key) ? 2 : 3;
 }
 
@@ -63,6 +72,7 @@ export function compareMatches(a, b, q, hits) {
 }
 
 const labels = {
+  id: '任务 / 会话 ID',
   title: '任务名称',
   objective: '任务目标',
   user: '你的消息',
@@ -75,8 +85,10 @@ export function appendMatch(pick, hit, el) {
   if (!hit) return;
   const { source, snippet, ranges } = hit;
   const line = el('span', 'search-excerpt');
-  line.append(el('span', 'search-source', labels[source]));
-  let from = 0;
+  // ID snippets already specify whether the match belongs to the task or its session.
+  const idLabel = source === 'id' ? snippet.match(/^(?:任务|会话) ID /)?.[0] : '';
+  line.append(el('span', 'search-source', idLabel?.trim() || labels[source]));
+  let from = idLabel?.length || 0;
   for (const [start, end] of ranges) {
     if (end <= from) continue;
     line.append(
@@ -91,6 +103,8 @@ export function appendMatch(pick, hit, el) {
   if (pick.hasAttribute('aria-label'))
     pick.setAttribute(
       'aria-label',
-      [pick.getAttribute('aria-label'), labels[source], snippet].join(' · '),
+      [pick.getAttribute('aria-label'), idLabel ? '' : labels[source], snippet]
+        .filter(Boolean)
+        .join(' · '),
     );
 }

@@ -12,6 +12,7 @@ import {
 } from './http.js';
 import { handleChannelRoutes, handleHealthz } from './routes/channels.js';
 import { handleContinuityRoutes } from './routes/continuity.js';
+import { handleGitRoutes } from './routes/git.js';
 import { handleSessionRoutes } from './routes/sessions.js';
 import { handleSetupRoutes } from './routes/setup.js';
 import { createSseHub, type DashboardOptions } from './routes/sse.js';
@@ -21,9 +22,15 @@ const publicDirUrl = new URL('./public/', import.meta.url);
 const publicFiles = new Map([
   ['/', 'index.html'],
   ['/work', 'index.html'],
+  ['/split-pane.js', 'split-pane.js'],
+  ['/approval-card.js', 'approval-card.js'],
+  ['/transcript-view.js', 'transcript-view.js'],
   ['/workbench.js', 'workbench.js'],
+  ['/diff-drawer.js', 'diff-drawer.js'],
   ['/action-dialog.js', 'action-dialog.js'],
   ['/markdown.js', 'markdown.js'],
+  ['/syntax-highlight.js', 'syntax-highlight.js'],
+  ['/notifications.js', 'notifications.js'],
   ['/markdown.css', 'markdown.css'],
   ['/vendor/marked-15.0.12.js', 'vendor/marked-15.0.12.js'],
   ['/work-navigation.js', 'work-navigation.js'],
@@ -71,6 +78,7 @@ export function createDashboard(
     handleContinuityRoutes,
     handleChannelRoutes,
     handleTaskRoutes,
+    handleGitRoutes,
     handleSessionRoutes,
   ];
   let stateCache: StateCache | undefined;

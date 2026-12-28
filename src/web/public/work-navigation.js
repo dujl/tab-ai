@@ -5,9 +5,11 @@ import {
   formatElapsed,
 } from './workbench-extras.js';
 import { confirmAction } from './action-dialog.js';
-import { taskPath } from './task-structure.js';
+import { nodeIdentifiers, taskPath } from './task-structure.js';
 import { appendMatch, compareMatches, matchGroup } from './history-search.js';
 
+export const conflictLabel = (conflict) =>
+  `⚠ ${conflict.count} 个并发写入${conflict.overlap === 'nested' ? '（目录重叠）' : ''}`;
 const created = (n) => n.task?.createdAt || n.session?.createdAt || 0;
 export const recentAt = (n) =>
   Math.max(created(n), n.record?.lastUserAt || 0, n.record?.lastProgressAt || 0);
@@ -36,6 +38,97 @@ export function isHistory(n) {
     return n.task.state === 'completed' && !awaitingUserReview(n.task);
   return (n.record?.goalState ?? n.task?.state) === 'completed';
 }
+
+export function describeArchiveImpact({ tasks = [], sessions = [], taskNodes = [] }, sessionId) {
+  const impact = {
+    total: 0,
+    closable: [],
+    running: 0,
+    attention: 0,
+    detached: [],
+    noSession: [],
+    titles: [],
+  };
+  if (!sessionId) return impact;
+  const rootId =
+    tasks.find((t) => t.sessionId === sessionId)?.id ??
+    taskNodes.find((n) => n.sessionId === sessionId)?.taskId;
+  if (!rootId || !tasks.some((t) => t.parentId === rootId)) return impact;
+
+  const children = new Map();
+  for (const task of tasks) {
+    if (!task.parentId) continue;
+    if (!children.has(task.parentId)) children.set(task.parentId, []);
+    children.get(task.parentId).push(task);
+  }
+  const bySession = new Map(sessions.map((s) => [s.id, s]));
+  const records = new Map(taskNodes.map((n) => [n.taskId, n]));
+  const sessionRecords = new Map(taskNodes.map((n) => [n.sessionId, n]));
+  const visited = new Set([rootId]);
+  const queue = [...children.get(rootId)];
+  for (const task of queue) {
+    if (visited.has(task.id)) continue;
+    visited.add(task.id);
+    // An archived branch can still have active grandchildren.
+    queue.push(...(children.get(task.id) || []));
+    const session = bySession.get(task.sessionId);
+    const record = records.get(task.id) ?? (task.sessionId && sessionRecords.get(task.sessionId));
+    const displayState = record?.presentation?.state;
+    const node = { task, session, record, displayState };
+    // A completed interactive task can still have an open conversation.
+    if (
+      task.state === 'completed'
+        ? task.executionMode !== 'interactive' || isArchived(node)
+        : isHistory(node)
+    )
+      continue;
+
+    impact.total++;
+    if (!session) impact.noSession.push(task);
+    else if (session.status === 'detached') impact.detached.push(task);
+    else impact.closable.push(task);
+    if (session?.status === 'running' || displayState === 'active') impact.running++;
+    if (
+      ['review', 'blocked'].includes(task.state) ||
+      session?.status === 'waiting' ||
+      displayState === 'attention'
+    )
+      impact.attention++;
+    if (impact.titles.length < 4) impact.titles.push(task.title || record?.title || '未命名子任务');
+  }
+  return impact;
+}
+
+export function buildArchiveDialogSpec(impact, { parentClosed = false } = {}) {
+  const { total, closable, running, attention, detached, noSession, titles } = impact;
+  const summary = [];
+  if (running) summary.push(`运行中 ${running} 项`);
+  if (attention) summary.push(`待验收或待处理 ${attention} 项`);
+  if (detached.length) summary.push(`原生终端中 ${detached.length} 项`);
+  const lines = [
+    `还有 ${total} 个子任务未结束${summary.length ? '（' + summary.join('，') + '）' : ''}。`,
+  ];
+  const sample = titles.slice(0, 4);
+  if (sample.length)
+    lines.push(
+      sample.map((title) => `「${title}」`).join('、') +
+        (total > sample.length ? `等 ${total} 项。` : '。'),
+    );
+  if (!parentClosed) lines.push('仅归档当前任务，任务树仍会留在活跃列表中。');
+  if (detached.length) lines.push('要归档终端接管中的子任务，请先退出原生终端并交回会话。');
+  if (noSession.length) lines.push(`${noSession.length} 个子任务尚未建立会话，暂时无法归档。`);
+  return {
+    title: parentClosed ? '归档剩余子任务' : '归档任务及子任务',
+    detail: lines.join('\n'),
+    primary: parentClosed
+      ? `归档剩余子任务（${closable.length}）`
+      : closable.length
+        ? `一并归档（共 ${1 + closable.length} 项）`
+        : '仅归档当前任务',
+    secondary: !parentClosed && closable.length ? '仅归档当前任务' : '',
+  };
+}
+
 export const doneCount = (n) =>
   n.children.filter((c) => c.record?.goalState === 'completed').length;
 
@@ -110,6 +203,8 @@ export function timeGroup(stamp, now = new Date()) {
   return day.toLocaleDateString('zh-CN', { year: 'numeric', month: 'long' });
 }
 export function createWorkNavigation({
+  onPinWatch,
+  unread = new Set(),
   api,
   refresh,
   el,
@@ -196,8 +291,7 @@ export function createWorkNavigation({
   }
   filter.before(tabs, tools);
   tools.append(pending, caption, foldHistory, clear, filter);
-  const unread = new Set(),
-    folded = new Set(),
+  const folded = new Set(),
     selectedKeys = new Set();
   let grouped = read('grouped') === 'true',
     multi = false,
@@ -491,6 +585,7 @@ export function createWorkNavigation({
           active: 'busy',
           paused: 'closed',
           archived: 'closed',
+          cancelled: 'closed',
           completed: 'done',
         }[n.displayState] || 'idle';
       const top = el('span', 'work-item-top');
@@ -518,8 +613,15 @@ export function createWorkNavigation({
         dot.title = '有新进展';
         top.append(dot);
       }
-      top.append(label, suffix);
+      top.append(label);
       pick.append(top);
+      const ids = nodeIdentifiers(n);
+      const metadata = el('span', 'work-item-meta');
+      if (ids.badge) metadata.append(el('code', 'work-item-id', ids.badge));
+      if (tag) metadata.append(suffix);
+      if (ids.badge || tag) pick.append(metadata);
+      const conflict = current.workspaceConflicts?.[n.session?.id];
+      if (conflict) pick.append(el('small', 'work-conflict', conflictLabel(conflict)));
       const run = n.session?.activeRun;
       if (run && n.session.status === 'running') {
         const pill = el('small', 'work-run');
@@ -536,7 +638,7 @@ export function createWorkNavigation({
         !entry &&
         !flat &&
         detail &&
-        !['completed', 'paused', 'archived'].includes(n.displayState)
+        !['completed', 'paused', 'archived', 'cancelled'].includes(n.displayState)
       ) {
         const info = [
           tag !== status ? status : '',
@@ -572,15 +674,29 @@ export function createWorkNavigation({
             '第 ' + (depth + 1) + ' 层 · ' + tree.nodes.get(n.parentKey)?.title,
           ),
         );
-      pick.title = [parentPath, n.title, status, branch?.label, n.record.workspace, n.key]
+      pick.title = [parentPath, n.title, status, branch?.label, n.record.workspace]
         .filter(Boolean)
         .join(' · ');
+      if (ids.tooltip) pick.title += '\n' + ids.tooltip;
       pick.setAttribute(
         'aria-label',
-        [n.title, status, entry && tag, branch?.label, parentPath].filter(Boolean).join(' · '),
+        [n.title, ids.summary, status, entry && tag, branch?.label, parentPath]
+          .filter(Boolean)
+          .join(' · '),
       );
       if (!entry || entry.included) appendMatch(pick, hits.get(n.key), el);
       wrap.append(pick);
+      if (
+        onPinWatch &&
+        n.session &&
+        n.session.status !== 'closed' &&
+        n.session.id !== selectedSession
+      ) {
+        const pin = button('分屏', () => onPinWatch(n.session.id), 'work-split-pin');
+        pin.title = '在右侧分屏盯盘中打开';
+        pin.setAttribute('aria-label', '分屏盯盘：' + n.title);
+        wrap.append(pin);
+      }
       out.push(wrap);
     }
     if (archive) {
@@ -604,7 +720,7 @@ export function createWorkNavigation({
       let last;
       for (const n of !filtering && view === 'recent' ? items.slice(0, 10) : items) {
         const g = q
-          ? ['编号或名称匹配', '名称匹配', '内容匹配 · 按相关度', '路径或其他信息匹配'][
+          ? ['编号或名称匹配', '编号或名称部分匹配', '内容匹配 · 按相关度', '路径或其他信息匹配'][
               matchGroup(n, q, hits)
             ]
           : timeGroup(recentAt(n));
@@ -625,6 +741,7 @@ export function createWorkNavigation({
       else {
         const conflicts = detectWorkspaceConflicts(
           [...tree.nodes.values()].map((n) => n.session).filter(Boolean),
+          current.workspaceConflicts,
         );
         for (const { workspace, nodes } of groupNodesByWorkspace(roots)) {
           if (jump && nodes.includes(root)) folded.delete(workspace);
@@ -696,10 +813,8 @@ export function createWorkNavigation({
       choose(node);
       return true;
     },
-    markUnread(id) {
-      if (unread.has(id)) return;
-      unread.add(id);
-      draw();
+    redrawUnread: () => {
+      if (current) draw();
     },
     sidebar(data) {
       const previous = current?.tree.nodes.get(data.selectedKey);

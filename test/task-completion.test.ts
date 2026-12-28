@@ -274,7 +274,7 @@ test('the workbench filters use the same single task status as the tree and head
     await import('../src/web/public/workbench.js');
   const { filterSessionTree } = await import('../src/web/public/dashboard.js');
   const { taskLabels } = await import('../src/core/task-status.js');
-  assert.deepEqual(taskStatusLabels, taskLabels);
+  assert.deepEqual(taskStatusLabels, { ...taskLabels, cancelled: '已取消' });
   assert.deepEqual(Object.values(taskStatusLabels), [
     '待开始',
     '进行中',
@@ -282,6 +282,7 @@ test('the workbench filters use the same single task status as the tree and head
     '已暂停',
     '已完成',
     '已归档',
+    '已取消',
   ]);
   const cases = [
     ['provisioning', 'idle', 'active'],
@@ -292,7 +293,7 @@ test('the workbench filters use the same single task status as the tree and head
     ['running', 'waiting', 'paused'],
     ['active', 'error', 'attention'],
     ['active', 'interrupted', 'attention'],
-    ['cancelled', 'idle', 'archived'],
+    ['cancelled', 'idle', 'cancelled'],
     ['blocked', 'idle', 'attention'],
     ['review', 'idle', 'paused'],
     ['paused', 'idle', 'paused'],
@@ -301,7 +302,7 @@ test('the workbench filters use the same single task status as the tree and head
     ['paused', 'closed', 'archived'],
     ['completed', 'idle', 'completed'],
     ['completed', 'closed', 'archived'],
-    ['cancelled', 'closed', 'archived'],
+    ['cancelled', 'closed', 'cancelled'],
   ];
   const nodes = new Map();
   for (const [goalState, status, expected] of cases) {

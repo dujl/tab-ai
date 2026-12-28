@@ -37,6 +37,7 @@ export const taskResultSchema = z
   .strict();
 export type TaskResult = z.infer<typeof taskResultSchema>;
 export interface TaskRecord {
+  worktree?: import('./git-workspace.js').WorktreeMetadata;
   id: string;
   rootId: string;
   parentId?: string;
@@ -283,10 +284,10 @@ export const childTaskSchema = z
       ),
     instructions: z.string().max(16000).optional(),
     workspaceMode: z
-      .literal('shared')
+      .enum(['shared', 'worktree'])
       .default('shared')
       .describe(
-        'New children inherit the direct parent workspace unless workspace is explicitly specified. No automatic worktree or filesystem isolation.',
+        'New children inherit the direct parent workspace unless workspace is explicitly specified. Select worktree for an isolated Git branch.',
       ),
     dependencies: z.array(z.string().uuid()).max(12).default([]),
     startMode: childStartModeSchema
@@ -301,6 +302,7 @@ export type ChildTaskInput = z.infer<typeof childTaskSchema>;
 export const rootTaskSchema = z
   .object({
     sourceSessionId: z.string().uuid(),
+    workspaceMode: z.enum(['shared', 'worktree']).optional(),
     instructions: dashboardInstructionsSchema.optional(),
     key: z.string().min(1).max(200),
     title: z.string().min(1).max(60),

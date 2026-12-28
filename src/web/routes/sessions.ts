@@ -20,7 +20,7 @@ import {
   openSessionFileStream,
   type SessionFileOptions,
 } from '../../core/workspace-document.js';
-import { body, json, type RouteContext } from '../http.js';
+import { body, json, optionalBody, type RouteContext } from '../http.js';
 
 const answerSchema = z.union([
   z
@@ -206,13 +206,15 @@ export async function handleSessionRoutes(ctx: RouteContext): Promise<boolean> {
     return json(response, 405, { error: '不支持的操作' });
   }
   const match =
-    /^\/api\/sessions\/([^/]+)\/(events|records|usage|todos|approval-audit|approval-policy|messages|queue|interrupt-next|turn-warning|begin|stop|answer|takeover-question|detach|attach|close|open|settings|replace-workspace|maintenance|compact|loops|loop-stop|reset|im-entry|relay|relay-models)$/.exec(
+    /^\/api\/sessions\/([^/]+)\/(events|live-stream|records|usage|todos|approval-audit|approval-policy|messages?|queue|interrupt-next|turn-warning|begin|stop|answer|takeover-question|detach|attach|close|open|settings|replace-workspace|maintenance|compact|loops|loop-stop|reset|im-entry|relay|relay-models)$/.exec(
       path,
     );
   if (match) {
     const id = match[1]!;
     if (!manager.store.get(id)) return json(response, 404, { error: '会话不存在' });
     const action = match[2];
+    if (method === 'GET' && action === 'live-stream')
+      return json(response, 200, { stream: manager.liveStream(id) ?? null });
     if (action === 'relay-models' && method === 'GET') {
       const agent = agentKindSchema.parse(url.searchParams.get('agent'));
       return json(response, 200, await manager.relay.targetPreview(id, agent));
@@ -390,12 +392,18 @@ export async function handleSessionRoutes(ctx: RouteContext): Promise<boolean> {
           .strict()
           .parse(await body(request));
         manager.interruptAndContinue(id, data.runningId, data.jobId, data.revision);
-      } else if (action === 'messages') {
+      } else if (action === 'messages' || action === 'message') {
         return submitMessage(ctx, id);
       } else if (action === 'begin') manager.startInitial(id);
       else if (action === 'stop') manager.stop(id);
-      else if (action === 'close') manager.closeSession(id);
-      else if (action === 'open') manager.openSession(id);
+      else if (action === 'close') {
+        const data = z
+          .object({ cascade: z.boolean().optional() })
+          .strict()
+          .parse(await optionalBody(request));
+        if (data.cascade) return json(response, 200, manager.closeSessionTree(id));
+        manager.closeSession(id);
+      } else if (action === 'open') manager.openSession(id);
       else if (action === 'takeover-question') {
         const data = z.object({ id: z.string().uuid() }).parse(await body(request));
         manager.questions.takeover(id, data.id);

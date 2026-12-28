@@ -560,3 +560,7 @@ export async function workspaceDocument(workspace: string, path: string) {
     await handle.close();
   }
 }
+
+export function isSensitiveWorkspacePath(file: string): boolean {
+  return isSensitivePath(file, false);
+}

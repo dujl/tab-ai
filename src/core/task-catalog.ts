@@ -2,6 +2,7 @@ import type { Session, Route, AgentKind } from './types.js';
 import type { TaskResult } from './task-model.js';
 import type { TopicReport } from './topic-control.js';
 export interface TaskCatalogEntry {
+  worktree?: import('./git-workspace.js').WorktreeMetadata;
   key: string;
   id: string;
   sessionId?: string;
@@ -104,6 +105,7 @@ export function taskCatalog(
       agent: t.agent,
       route: t.route,
       workspace: t.workspace,
+      ...(t.worktree ? { worktree: t.worktree } : {}),
       updatedAt: Math.max(t.updatedAt, s?.updatedAt ?? 0),
       lastUserAt: s ? lastUserAt(s.id) : undefined,
       lastProgressAt: Math.max(
@@ -149,6 +151,7 @@ export function taskCatalog(
       agent: s.agent,
       route: s.route,
       workspace: s.workspace,
+      ...(s.worktree ? { worktree: s.worktree } : {}),
       updatedAt: s.updatedAt,
       lastUserAt: lastUserAt(s.id),
       lastProgressAt: progress(s.id) ?? s.createdAt,

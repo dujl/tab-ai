@@ -43,6 +43,18 @@ export interface RouteContext {
 export type RouteHandler = (ctx: RouteContext) => Promise<boolean> | boolean;
 
 export async function body(request: IncomingMessage, maxBytes = 300_000): Promise<unknown> {
+  return readJson(request, maxBytes, false);
+}
+
+export async function optionalBody(request: IncomingMessage, maxBytes = 300_000): Promise<unknown> {
+  return readJson(request, maxBytes, true);
+}
+
+async function readJson(
+  request: IncomingMessage,
+  maxBytes: number,
+  optional: boolean,
+): Promise<unknown> {
   let size = 0;
   const chunks: Buffer[] = [];
   // Keep the socket open for the 413 response even if the upload is still in progress.
@@ -57,6 +69,7 @@ export async function body(request: IncomingMessage, maxBytes = 300_000): Promis
     throw new HttpError(413, '请求过大', 'payload_too_large');
   }
   const text = Buffer.concat(chunks).toString('utf8');
+  if (optional && text.trim() === '') return {};
   try {
     return JSON.parse(text) as unknown;
   } catch {

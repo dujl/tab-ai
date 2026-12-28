@@ -1,3 +1,4 @@
+import { highlightCode } from './syntax-highlight.js';
 import { Lexer } from './vendor/marked-15.0.12.js';
 
 // Parse with Marked, but never insert its HTML output. Every rendered tag and
@@ -7,17 +8,35 @@ const MAX_TOKENS = 20_000;
 const MAX_DEPTH = 32;
 const ENTITY = /&(?:#(?:x[\da-f]+|\d+)|[a-z][a-z\d]+);/gi;
 
+const copyTimers = new WeakMap();
+export async function copyWithFeedback(copy, text, button, label) {
+  let ok;
+  try {
+    ok = (await copy(text, button)) !== false;
+  } catch {
+    ok = false;
+  }
+  clearTimeout(copyTimers.get(button));
+  button.textContent = ok ? '已复制' : '复制失败';
+  copyTimers.set(
+    button,
+    setTimeout(() => {
+      button.textContent = label;
+    }, 1400),
+  );
+}
+
 /**
  * Render Markdown into one existing element, synchronously. The caller retains
  * the original text for copying or a raw view and owns scroll/focus restoration.
- * HTML is literal text; images display alt text without requesting resources.
+ * HTML is literal text; only validated local images may be hydrated by the caller.
  *
  * @param {HTMLElement} target
  * @param {string} text
- * @param {{onFileLink?: (reference: {path: string, line?: number}, event: MouseEvent) => void}} [options]
+ * @param {{onFileLink?: (reference: {path: string, line?: number}, event: MouseEvent) => void, onCopyCode?: Function, onLocalImage?: Function}} [options]
  * @returns {HTMLElement}
  */
-export function renderMarkdown(target, text, { onFileLink } = {}) {
+export function renderMarkdown(target, text, { onFileLink, onCopyCode, onLocalImage } = {}) {
   const source = String(text ?? ''),
     document = target.ownerDocument;
   let count = 0;
@@ -116,10 +135,21 @@ export function renderMarkdown(target, text, { onFileLink } = {}) {
         case 'br':
           node = element('br');
           break;
-        case 'image':
+        case 'image': {
           node = element('span', `[图片：${decode(token.text || '未提供说明')}]`);
           node.classList.add('markdown-image-placeholder');
+          if (typeof onLocalImage === 'function') {
+            const { file } = linkTarget(token.href);
+            if (file && /\.(png|jpe?g|gif|webp|svg|bmp|avif)$/i.test(file.path)) {
+              const figure = element('figure');
+              figure.classList.add('markdown-local-image');
+              figure.append(node);
+              onLocalImage(file, figure, decode(token.text || ''));
+              node = figure;
+            }
+          }
           break;
+        }
         case 'link': {
           const destination = linkTarget(token.href);
           node = element(
@@ -179,11 +209,27 @@ export function renderMarkdown(target, text, { onFileLink } = {}) {
           continue;
         case 'code': {
           node = element('pre');
-          const code = element('code', token.text),
-            language = token.lang?.split(/\s+/)[0];
-          if (language && /^[a-z\d_+-]{1,40}$/i.test(language))
-            code.classList.add('language-' + language);
+          const code = element('code'),
+            info = token.lang?.split(/\s+/)[0],
+            language = info && /^[a-z\d_+-]{1,40}$/i.test(info) ? info : '';
+          if (language) code.classList.add('language-' + language);
+          highlightCode(code, token.text, language);
           node.append(code);
+          if (typeof onCopyCode === 'function') {
+            const block = element('div'),
+              head = element('div'),
+              copy = element('button', '复制代码');
+            block.classList.add('code-block');
+            head.classList.add('code-block-head');
+            copy.classList.add('code-copy');
+            copy.setAttribute('type', 'button');
+            copy.addEventListener('click', () =>
+              copyWithFeedback(onCopyCode, token.text, copy, '复制代码'),
+            );
+            head.append(element('span', language || 'text'), copy);
+            block.append(head, node);
+            node = block;
+          }
           break;
         }
         case 'hr':

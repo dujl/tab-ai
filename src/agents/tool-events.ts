@@ -1,3 +1,4 @@
+import { isSensitiveWorkspacePath } from '../core/workspace-document.js';
 import type { ToolActivity } from '../core/types.js';
 
 export const toolText = (value: unknown): string =>
@@ -18,6 +19,10 @@ export const toolText = (value: unknown): string =>
         );
 const object = (v: unknown): Record<string, any> | undefined =>
   v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, any>) : undefined;
+function diffBlock(path: string, diff: string) {
+  const body = diff.trim();
+  return body.startsWith('diff --git ') ? body : `diff --git a/${path} b/${path}\n${body}`;
+}
 export function codexTool(value: unknown, done: boolean): ToolActivity | undefined {
   const item = object(value);
   if (!item || typeof item.id !== 'string') return;
@@ -31,7 +36,17 @@ export function codexTool(value: unknown, done: boolean): ToolActivity | undefin
     case 'fileChange':
       name = '修改文件';
       input = Array.isArray(item.changes) ? item.changes.map((c: any) => c.path).join('\n') : '';
-      output = item.changes;
+      output = Array.isArray(item.changes)
+        ? item.changes
+            .map((change) =>
+              typeof change.diff === 'string' &&
+              typeof change.path === 'string' &&
+              !isSensitiveWorkspacePath(change.path)
+                ? diffBlock(change.path, change.diff)
+                : `${change.kind?.type ?? change.kind ?? 'update'}: ${change.path}`,
+            )
+            .join('\n\n')
+        : undefined;
       break;
     case 'mcpToolCall':
       name = `${item.server ?? 'MCP'} / ${item.tool ?? '工具'}`;
@@ -127,8 +142,32 @@ function acpContentText(content: unknown): string | undefined {
     else if (entry.type === 'content') {
       const inner = object(entry.content);
       if (inner?.type === 'text' && typeof inner.text === 'string') parts.push(inner.text);
-    } else if (entry.type === 'diff' && typeof entry.path === 'string')
-      parts.push(`diff: ${entry.path}`);
+    } else if (entry.type === 'diff' && typeof entry.path === 'string') {
+      const { path, diff, oldText, newText } = entry;
+      if (isSensitiveWorkspacePath(path)) parts.push(`diff: ${path} [已脱敏]`);
+      else if (typeof diff === 'string') parts.push(diffBlock(path, diff).slice(0, 8000));
+      else if (typeof oldText === 'string' || typeof newText === 'string') {
+        const lines = (text: unknown, sign: string) =>
+          typeof text === 'string' && text
+            ? text
+                .slice(0, 8000)
+                .replace(/\n$/, '')
+                .split('\n')
+                .map((line) => sign + line)
+            : [];
+        parts.push(
+          [
+            `diff --git a/${path} b/${path}`,
+            `--- a/${path}`,
+            `+++ b/${path}`,
+            ...lines(oldText, '-'),
+            ...lines(newText, '+'),
+          ]
+            .join('\n')
+            .slice(0, 8000),
+        );
+      } else parts.push(`diff: ${path}`);
+    }
   }
   return parts.length ? parts.join('\n') : undefined;
 }

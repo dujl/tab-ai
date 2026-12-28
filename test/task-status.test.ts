@@ -45,7 +45,10 @@ function sample(
       n,
       inbox.attention.some((e: any) => e.node === n),
     );
-    assert.equal(n.displayState, n.record.presentation.state);
+    assert.equal(
+      n.displayState,
+      n.task?.state === 'cancelled' ? 'cancelled' : n.record.presentation.state,
+    );
     assert.equal(
       n.displayState === 'attention' ||
         (n.displayState === 'archived' && n.record.presentation.action === 'review'),

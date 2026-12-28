@@ -215,7 +215,21 @@ createInterface({ input: process.stdin }).on('line', (line) => {
           },
         },
       });
-    else if (text === 'output-activity-fixture') {
+    else if (text === 'stream-fixture') {
+      const context = { threadId: 'native-test-1', turnId: 'turn-1' };
+      for (const [method, params] of [
+        ['item/reasoning/summaryTextDelta', { itemId: 'r', delta: 'private thought' }],
+        ['item/agentMessage/delta', { itemId: 'a', delta: 'Visible' }],
+        ['item/commandExecution/outputDelta', { delta: 'tool output' }],
+        ['item/fileChange/outputDelta', { delta: 'file output' }],
+        ['item/mcpToolCall/delta', { delta: 'tool result' }],
+        ['item/agentMessage/delta', { threadId: 'other', delta: 'foreign' }],
+        ['item/reasoning/delta', { turnId: 'old', delta: 'stale' }],
+        ['item/agentMessageDelta', { id: 'a', delta: ' result' }],
+      ])
+        send({ method, params: { ...context, ...params } });
+      complete('Visible result');
+    } else if (text === 'output-activity-fixture') {
       for (const [threadId, nativeTurn, delta] of [
         ['foreign-session', 'turn-1', 'foreign'],
         ['native-test-1', 'foreign-turn', 'foreign'],

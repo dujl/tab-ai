@@ -1,27 +1,35 @@
+import { hasWorkspaceWriter } from './workbench-extras.js';
+import {
+  createSplitPaneState,
+  formatSplitStatus,
+  pickWatchCandidate,
+  splitWatchOptions,
+} from './split-pane.js';
 import { confirmAction } from './action-dialog.js';
 import { presetLabels, boundaryLabels } from './approval-labels.js';
 import {
   awaitingUserReview,
   isArchived,
   createWorkNavigation,
+  conflictLabel,
   doneCount,
   recentAt,
   byProgress,
 } from './work-navigation.js';
 import { preserveConversationScroll } from './transcript-scroll.js';
 import { createWorkSettings } from './work-settings.js';
-import { taskPath } from './task-structure.js';
+import { appendNodeId, copyText, nodeIdentifiers, shortId, taskPath } from './task-structure.js';
 import { createContinuity, chatLabel } from './continuity.js';
 // /work shares the dashboard's authenticated state, transcript and task actions.
 const $ = (id) => document.getElementById(id);
-const read = (key) => {
+export const read = (key) => {
   try {
     return localStorage.getItem('tab-ai-work-' + key) || '';
   } catch {
     return '';
   }
 };
-const save = (key, value) => {
+export const save = (key, value) => {
   try {
     localStorage.setItem('tab-ai-work-' + key, value);
   } catch {}
@@ -188,6 +196,7 @@ function setupWorkLayout(lookup) {
   document.addEventListener('keydown', (e) => {
     if (
       e.key === 'Escape' &&
+      !e.defaultPrevented &&
       !e.isComposing &&
       body.classList.contains('work-focus') &&
       !document.querySelector('dialog[open]')
@@ -205,7 +214,281 @@ function setupWorkLayout(lookup) {
   };
 }
 
+function setupWatchResizer(handle) {
+  const shell = handle.parentElement;
+  let ratio, drag;
+  function resize(value, persist = true) {
+    ratio = Math.max(35, Math.min(72, Math.round(value)));
+    shell.style.setProperty('--split-watch-ratio', ratio / 100);
+    handle.setAttribute('aria-valuenow', ratio);
+    handle.setAttribute('aria-valuetext', ratio + '%');
+    if (persist) save('split-ratio', ratio);
+  }
+  handle.setAttribute('aria-valuemin', 35);
+  handle.setAttribute('aria-valuemax', 72);
+  resize(Number(read('split-ratio')) || 58, false);
+  handle.onpointerdown = (e) => {
+    if (e.button !== 0 || !e.isPrimary || drag) return;
+    handle.setPointerCapture(e.pointerId);
+    const main = shell.querySelector('main');
+    drag = {
+      id: e.pointerId,
+      x: e.clientX,
+      ratio,
+      width: main.offsetWidth + $('split-watch-pane').offsetWidth,
+      restore: [main.querySelector('#messages'), $('split-watch-messages')].map((container) =>
+        preserveConversationScroll(container, { scrollContainer: container }),
+      ),
+    };
+    document.body.classList.add('work-resizing');
+  };
+  handle.onpointermove = (e) => {
+    if (drag?.id === e.pointerId)
+      resize(drag.ratio + ((e.clientX - drag.x) * 100) / drag.width, false);
+  };
+  handle.onlostpointercapture = (e) => {
+    if (drag?.id !== e.pointerId) return;
+    resize(ratio);
+    drag.restore.forEach((restore) => restore());
+    document.body.classList.remove('work-resizing');
+    drag = null;
+  };
+  handle.ondblclick = () => resize(58);
+  handle.onkeydown = (e) => {
+    if (!['ArrowLeft', 'ArrowRight', 'Enter'].includes(e.key)) return;
+    e.preventDefault();
+    resize(e.key === 'Enter' ? 58 : ratio + (e.key === 'ArrowRight' ? 2 : -2));
+  };
+}
+
+export function createSplitWatch({
+  api,
+  clearUnread,
+  current,
+  primary,
+  transcript,
+  select,
+  openInbox,
+  sessionDisplayTitle,
+  sendMessage,
+  sending,
+  refresh,
+  renderState,
+  showError,
+}) {
+  const split = createSplitPaneState({ read, save });
+  const pane = $('split-watch-pane'),
+    resizer = $('split-watch-resizer'),
+    stop = $('split-watch-stop'),
+    messages = $('split-watch-messages'),
+    toggle = $('work-split-watch'),
+    picker = $('split-watch-select'),
+    status = $('split-watch-status'),
+    swap = $('split-watch-swap'),
+    alert = $('split-watch-alert'),
+    form = $('split-watch-form'),
+    input = $('split-watch-input'),
+    send = $('split-watch-send'),
+    hint = $('split-watch-hint');
+  const drafts = new Map();
+  let pinned, choices, timer, error;
+  const stopping = new Set();
+  setupWatchResizer(resizer);
+  stop.onclick = async () => {
+    if (!pinned || stop.disabled) return;
+    const id = pinned.id;
+    stopping.add(id);
+    stop.disabled = true;
+    try {
+      await api('/sessions/' + id + '/stop', {});
+    } catch (err) {
+      showError(err);
+    } finally {
+      await refresh();
+      stopping.delete(id);
+      sync();
+    }
+  };
+
+  function updateStatus() {
+    if (!pinned) return;
+    const { label, tone, meta } = formatSplitStatus(pinned);
+    status.dataset.tone = tone;
+    const text = [label, meta].filter(Boolean).join(' · ');
+    if (status.textContent !== text) status.textContent = status.title = text;
+  }
+  function sync() {
+    const state = current();
+    if (!state) return;
+    const { sessions, tasks, interactions } = state;
+    const selected = primary();
+    const { open, sessionId } = split.reconcile(sessions, selected);
+    const visible = !pane.hidden;
+    if (visible !== open) {
+      const restore = preserveConversationScroll($('messages'));
+      pane.hidden = resizer.hidden = !open;
+      document.body.classList.toggle('split-watch-open', open);
+      toggle.setAttribute('aria-pressed', String(open));
+      restore();
+      clearInterval(timer);
+      if (open) timer = setInterval(updateStatus, 1000);
+    }
+    const previous = pinned?.id,
+      wasRunning = pinned?.status === 'running';
+    pinned = open ? sessions.find((s) => s.id === sessionId) : undefined;
+    if (previous !== pinned?.id) {
+      transcript.reset(pinned?.id);
+      input.value = drafts.get(pinned?.id)?.text || '';
+      error = '';
+      if (pinned) {
+        clearUnread(pinned.id);
+        void transcript.refresh().catch(showError);
+      }
+    }
+    if (!open) return;
+    if (pinned?.status === 'running' && (previous !== pinned.id || !wasRunning))
+      void transcript.hydrateLiveStream().catch(showError);
+    const options = splitWatchOptions(sessions, tasks, selected, sessionId, sessionDisplayTitle);
+    stop.hidden = !pinned || (pinned.status !== 'running' && !pinned.operation);
+    stop.disabled = stop.hidden || stopping.has(sessionId);
+    transcript.setRunningHint(pinned?.status === 'running' ? pinned.activeRun || {} : null);
+    const signature = JSON.stringify(options);
+    if (signature !== choices) {
+      choices = signature;
+      const prompt = new Option(options.length ? '选择盯盘任务' : '暂无其他任务', '');
+      prompt.disabled = true;
+      picker.replaceChildren(prompt, ...options.map(([id, label]) => new Option(label, id)));
+    }
+    if (picker.value !== (sessionId || '')) picker.value = sessionId || '';
+    picker.disabled = !options.length;
+    swap.disabled = !selected || !pinned;
+    status.hidden = form.hidden = !pinned;
+    const restore =
+      previous && previous === pinned?.id
+        ? preserveConversationScroll(messages, { scrollContainer: messages })
+        : undefined;
+    const pending =
+      pinned &&
+      interactions.find(
+        (r) =>
+          r.sessionId === sessionId &&
+          ['question', 'approval'].includes(r.kind) &&
+          (!Number.isFinite(r.expiresAt) || r.expiresAt > Date.now()),
+      );
+    alert.hidden = !pending;
+    if (!pinned) return;
+    updateStatus();
+    if (pending)
+      alert.querySelector('span').textContent =
+        pending.kind === 'approval' ? '有待审批的操作' : '有待回答的问题';
+    const task = tasks.find((task) => task.sessionId === sessionId);
+    const canSteer = !!state.steerableRuns?.[sessionId];
+    const compose = composerState(pinned, task, interactions, Date.now(), canSteer);
+    send.disabled = compose.disabled || !!compose.recoveryAction || sending.has(sessionId);
+    hint.textContent =
+      error ||
+      (compose.recoveryAction
+        ? '请换到主栏恢复任务。'
+        : canSteer && !compose.disabled
+          ? 'Enter 追加到当前轮，Shift + Enter 换行'
+          : compose.hint || 'Enter 发送，Shift + Enter 换行');
+    hint.classList.toggle('form-error', !!error);
+    restore?.();
+  }
+  toggle.onclick = () => {
+    if (!current()) return;
+    const { open } = split.toggle(pickWatchCandidate(current().sessions, primary()));
+    sync();
+    (open ? $('split-watch-close') : toggle).focus({ preventScroll: true });
+  };
+  $('split-watch-close').onclick = toggle.onclick;
+  picker.onchange = () => {
+    split.openWith(picker.value);
+    sync();
+  };
+  swap.onclick = () => {
+    const result = split.swap(primary());
+    if (result) select(result.nextPrimary);
+  };
+  alert.querySelector('button').onclick = () => openInbox(pinned.id);
+  document.addEventListener('keydown', (event) => {
+    if (
+      !event.altKey ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.shiftKey ||
+      event.repeat ||
+      event.isComposing ||
+      event.defaultPrevented ||
+      (event.code !== 'KeyS' && event.key.toLowerCase() !== 's') ||
+      event.target.isContentEditable ||
+      event.target.closest?.('input, textarea, select') ||
+      document.querySelector('dialog[open]')
+    )
+      return;
+    event.preventDefault();
+    toggle.click();
+  });
+  const version = (id) => current().taskNodes?.find((n) => n.sessionId === id)?.inputVersion;
+  input.oninput = () => {
+    const id = pinned.id;
+    if (!input.value) drafts.delete(id);
+    else drafts.set(id, { text: input.value, version: drafts.get(id)?.version ?? version(id) });
+    if (error) {
+      error = '';
+      sync();
+    }
+  };
+  input.onkeydown = (event) => {
+    if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
+    event.preventDefault();
+    if (!send.disabled) form.requestSubmit();
+  };
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    if (!pinned || send.disabled || !input.value.trim()) return;
+    const id = pinned.id,
+      text = input.value,
+      inputVersion = version(id);
+    const steerRunId = current().steerableRuns?.[id];
+    const valid = () => pinned?.id === id && input.value === text && version(id) === inputVersion;
+    sending.add(id);
+    error = '';
+    sync();
+    try {
+      const draft = drafts.get(id);
+      if (draft?.version && draft.version !== inputVersion) {
+        if (!(await confirmAction('发送消息', '任务或交付版本已变化，确认向当前版本发送？')))
+          return;
+        if (!valid()) throw Error('任务或草稿已变化，消息未发送。');
+      }
+      if (!(await sendMessage(id, text, inputVersion, steerRunId, valid, 'message'))) return;
+      if (drafts.get(id)?.text === text) drafts.delete(id);
+      if (pinned?.id === id && input.value === text) input.value = '';
+      await refresh();
+    } catch (err) {
+      if (pinned?.id === id) error = err.message;
+      else showError(err);
+    } finally {
+      sending.delete(id);
+      renderState();
+    }
+  };
+  return {
+    sync,
+    pin(id) {
+      split.openWith(id);
+      sync();
+    },
+    get sessionId() {
+      return pinned?.id;
+    },
+  };
+}
+
 export function createWorkbench({
+  onPinWatch,
+  unread,
   api,
   refresh,
   selectSession,
@@ -269,6 +552,7 @@ export function createWorkbench({
     graph = el('div', 'work-children');
   const heading = el('div', 'work-path'),
     trail = el('div', 'work-trail');
+  heading.id = 'work-heading';
   const foldedChildren = new Set();
   const title = $('title'),
     status = el('span', 'work-status'),
@@ -304,9 +588,16 @@ export function createWorkbench({
   menu.append(
     $('pause-task'),
     $('close-session'),
-    el('small', '', '归档会停止当前轮并关闭会话。对话和成果保留在历史中。'),
+    el('small', '', '归档会停止当前轮并关闭会话；存在未结束子任务时可选择一并归档。'),
   );
-  actions.append($('open-session'), $('attach'), add, more);
+  actions.append(
+    $('continue-from-task'),
+    $('open-session'),
+    $('close-descendants'),
+    $('attach'),
+    add,
+    more,
+  );
   document.addEventListener('pointerdown', (event) => {
     if (!more.contains(event.target)) more.open = false;
   });
@@ -373,6 +664,8 @@ export function createWorkbench({
     }
   });
   const navigation = createWorkNavigation({
+    onPinWatch,
+    unread,
     api,
     refresh,
     el,
@@ -389,6 +682,34 @@ export function createWorkbench({
   const settings = createWorkSettings({ api, refresh, el, button, name, effortNames });
   const { sidebar } = navigation;
   line.append(navigation.pin, navigation.locate);
+  function copyIdButton(kind, id, label = '复制') {
+    let timer;
+    const copy = button(
+      label,
+      async () => {
+        const copied = await copyText(id);
+        clearTimeout(timer);
+        copy.style.width = copy.offsetWidth + 'px';
+        copy.textContent = copied ? '已复制' : '失败';
+        timer = setTimeout(() => {
+          copy.textContent = label;
+          copy.style.width = '';
+        }, 1400);
+      },
+      'work-id-badge',
+    );
+    copy.dataset.copyId = id;
+    copy.title = '点击复制完整' + kind + ' ID：' + id;
+    copy.setAttribute('aria-live', 'polite');
+    return copy;
+  }
+  function idField(kind, id) {
+    const row = el('div', 'detail-field');
+    const value = el('dd', 'work-id-row');
+    value.append(el('code', 'work-id-full', id), copyIdButton(kind, id));
+    row.append(el('dt', '', kind + ' ID'), value);
+    return row;
+  }
   function displayOrigin(n) {
     const s = n.session;
     const channel = current().channels.find((c) => c.id === n.route.account);
@@ -410,15 +731,10 @@ export function createWorkbench({
       a.rel = 'noopener noreferrer';
       meta.append(a);
     } else if (s && ['wechat', 'dingtalk', 'wecom'].includes(n.route.platform)) {
-      const cmd = '/tab to ' + s.id.slice(0, 8) + ' ';
+      const cmd = '/tab to ' + shortId(s.id) + ' ';
       const command = el('code', '', cmd + '补充要求');
       const copy = button('复制定向命令', async () => {
-        try {
-          await navigator.clipboard.writeText(cmd);
-          copy.textContent = '已复制';
-        } catch {
-          copy.textContent = '请选择左侧命令复制';
-        }
+        copy.textContent = (await copyText(cmd)) ? '已复制' : '请选择左侧命令复制';
       });
       meta.append(command, copy);
     }
@@ -448,19 +764,17 @@ export function createWorkbench({
           .slice(0, 30)
           .map((item) => {
             const row = button('', () => choose(item), 'work-update');
-            row.append(
-              el('strong', '', item.title),
-              el(
-                'span',
-                '',
-                [
-                  name(item.agent),
-                  sourceLabel(item),
-                  nodeState(item),
-                  shortTime(recentAt(item)),
-                ].join(' · '),
-              ),
+            const metadata = el('span');
+            appendNodeId(metadata, item);
+            metadata.append(
+              [
+                name(item.agent),
+                sourceLabel(item),
+                nodeState(item),
+                shortTime(recentAt(item)),
+              ].join(' · '),
             );
+            row.append(el('strong', '', item.title), metadata);
             return row;
           }),
       );
@@ -473,7 +787,8 @@ export function createWorkbench({
       lastView = view;
       return;
     }
-    more.hidden = !n.session || ($('pause-task').hidden && $('close-session').hidden);
+    actions.hidden = !n.session;
+    more.hidden = $('pause-task').hidden && $('close-session').hidden;
     if (n.key !== selected || lastView !== view) {
       more.open = false;
       selected = n.key;
@@ -483,6 +798,8 @@ export function createWorkbench({
     drafts.set(n.key, !!$('prompt').value.trim());
     markDrafts();
     const s = n.session;
+    const worktree = s?.worktree || n.record?.worktree;
+    const conflict = state.workspaceConflicts?.[s?.id];
     const signature = JSON.stringify([
       n.key,
       tab,
@@ -493,6 +810,8 @@ export function createWorkbench({
       s?.settings,
       s?.status,
       s?.imEntry,
+      worktree,
+      conflict,
       n.task?.link,
       n.children.map((c) => [c.key, c.record, c.agent, c.displayState]),
       state.interactions,
@@ -524,6 +843,21 @@ export function createWorkbench({
       detailsTab.click(),
     );
     heading.append(folder, el('span', '', '来源'), origin);
+    if (worktree) {
+      const badge = button(
+        'Worktree · ' + worktree.branch,
+        () => {
+          const toggle = $('work-diff-toggle');
+          if ($('diff-drawer').hidden) toggle.click();
+          else $('diff-close').focus();
+        },
+        'work-tree-badge',
+      );
+      badge.disabled = !s;
+      badge.title = worktree.repoRoot;
+      heading.append(badge);
+    }
+    if (conflict) heading.append(el('span', 'work-conflict', conflictLabel(conflict)));
     const action = n.record.presentation?.action;
     if (action === 'held')
       heading.prepend(
@@ -540,6 +874,19 @@ export function createWorkbench({
     }
     const stage = state.agentStageStates?.[s?.id]?.find((t) => t.id === s?.currentStageId);
     if (stage?.ordinal > 1) heading.append(el('span', '', '第 ' + stage.ordinal + ' 阶段'));
+    const ids = nodeIdentifiers(n);
+    if (ids.taskId)
+      heading.append(
+        copyIdButton('任务', ids.taskId, ids.distinctSession ? '任务 ' + ids.badge : ids.badge),
+      );
+    if (ids.sessionId && (!ids.taskId || ids.distinctSession))
+      heading.append(
+        copyIdButton(
+          '会话',
+          ids.sessionId,
+          ids.distinctSession ? '会话 #' + ids.sessionShort : ids.badge,
+        ),
+      );
     const total = n.children.length;
     add.hidden = !s || tab === 'conversation' || tab === 'details';
     add.disabled = !!n.anomaly || n.task?.state === 'cancelled';
@@ -580,11 +927,9 @@ export function createWorkbench({
         const reason = branch || child.displayState === 'attention';
         const label = branch?.label || nodeState(child);
         const row = button('', () => choose(child), 'direct-child');
-        row.append(
-          el('strong', '', child.title),
-          el('span', reason ? 'flow-pending' : '', label),
-          el('span', '', '›'),
-        );
+        row.append(el('strong', '', child.title));
+        appendNodeId(row, child);
+        row.append(el('span', reason ? 'flow-pending' : '', label), el('span', '', '›'));
         list.append(row);
       }
       graph.append(head, list);
@@ -595,6 +940,9 @@ export function createWorkbench({
       field('当前状态', status.title || status.textContent),
       field('工作目录', directory || '未指定'),
     );
+    if (worktree) fields.append(field('独立工作树', worktree.branch + ' · ' + worktree.repoRoot));
+    if (ids.taskId) fields.append(idField('任务', ids.taskId));
+    if (ids.sessionId) fields.append(idField('会话', ids.sessionId));
     meta.replaceChildren(fields);
     const presentation = n.record.presentation;
     if (presentation?.state) {
@@ -647,7 +995,7 @@ export function createWorkbench({
   });
   return {
     sidebar,
-    markUnread: navigation.markUnread,
+    redrawUnread: navigation.redrawUnread,
     render,
     create,
     lastKey: () => read('last'),
@@ -663,6 +1011,7 @@ export const taskStatusLabels = {
   paused: '已暂停',
   completed: '已完成',
   archived: '已归档',
+  cancelled: '已取消',
 };
 
 export function taskDisplayLabel(n) {
@@ -685,6 +1034,7 @@ export function executionIssue(n) {
 }
 
 export function taskDisplayState(n, needsInput) {
+  if (n.task?.state === 'cancelled' || n.record?.goalState === 'cancelled') return 'cancelled';
   if (isArchived(n)) return 'archived';
   const { record, session, task } = n;
   const goal = record.goalState;
@@ -779,7 +1129,7 @@ export function composerButtonLabel(recoveryAction, draft) {
 export function composerState(session, task, requests = [], now = Date.now(), canSteer = false) {
   const disabled = (hint) => ({ disabled: true, hint });
   const enabled = (hint) => ({ disabled: false, hint });
-  if (task?.state === 'cancelled') return disabled('任务已取消，仅可查看历史。');
+  if (task?.state === 'cancelled') return disabled('任务已取消，可查看历史或基于此记录续建。');
   if (session.status === 'closed') return disabled('取消归档后可重新打开会话。');
   if (session.status === 'detached') return disabled('终端接管中，请先交回会话。');
   const recovery = taskRecoveryState(session, task);
@@ -965,7 +1315,7 @@ export function createRecoveryEvidenceDrafts() {
   };
 }
 
-function setupCreation({
+export function setupCreation({
   api,
   current,
   selectSession,
@@ -1152,9 +1502,7 @@ function setupCreation({
   function warn() {
     const s = origin(),
       workspace = dir.value.trim();
-    const busy = current().sessions.some(
-      (s) => s.workspace === workspace && ['running', 'waiting'].includes(s.status),
-    );
+    const busy = hasWorkspaceWriter(current(), workspace);
     const owners = personalEntries(workspace);
     if (!parent)
       source.options[0].textContent = owners.length ? '本人可在私聊接续' : '仅工作台 · 可单独授权';
@@ -1173,7 +1521,14 @@ function setupCreation({
               : direct(s)
                 ? '将关联所选私聊。'
                 : '标题、目标和目录可能发送到群聊，请确认可见范围。';
-    $('work-visibility').textContent = text + (busy ? ' 同目录有任务执行中，请留意文件冲突。' : '');
+    const visibility = $('work-visibility');
+    visibility.textContent = text;
+    if (busy && !$('work-worktree').checked) {
+      const warning = document.createElement('strong');
+      warning.textContent =
+        '此目录或重叠目录有任务写入。建议勾选「使用独立 Git Worktree 隔离改动」避免文件冲突。';
+      visibility.append(warning);
+    }
   }
   function clearPreset() {
     for (const b of presets) b.setAttribute('aria-pressed', 'false');
@@ -1283,6 +1638,7 @@ function setupCreation({
     updateEfforts();
   };
   effort.onchange = clearPreset;
+  $('work-worktree').onchange = warn;
   dir.oninput = () => {
     if (!parent && (!source.value || source.value.startsWith('discover:'))) {
       const key = read('discover-' + dir.value.trim());
@@ -1304,7 +1660,7 @@ function setupCreation({
     if (saving) e.preventDefault();
   };
   $('work-cancel').onclick = () => dialog.close();
-  function create(target, preferredAgent, previous, childDraft) {
+  function create(target, preferredAgent, { previous, childDraft, continuation } = {}) {
     if (dialog.open) return;
     const state = current();
     parent = target;
@@ -1316,13 +1672,15 @@ function setupCreation({
       return;
     }
     form.reset();
+    $('work-worktree').checked = false;
     templateBusy = false;
     templates = [];
     renderTemplates();
     templateStatus.textContent = '';
     policy.onchange();
     void manageTemplates('GET');
-    goal.value = inline?.text || '';
+    goal.value = continuation?.objective || inline?.text || '';
+    if (continuation) title.value = continuation.title;
     const pinned = state.sessions.find((s) => s.id === read('source') && direct(s));
     $('work-create-title').textContent = parent ? '新增子任务' : '新建任务';
     $('work-context').textContent = parent
@@ -1385,8 +1743,10 @@ function setupCreation({
           ? 'discover:' + preferred
           : pinned?.id || '';
     }
+    if (continuation && !parent) source.value = '';
     changeOrigin();
     dir.value =
+      continuation?.workspace ||
       previous?.workspace ||
       parent?.record.workspace ||
       parent?.session?.workspace ||
@@ -1403,6 +1763,7 @@ function setupCreation({
     error.textContent = '';
     dialog.showModal();
     goal.focus();
+    if (continuation) goal.setSelectionRange(goal.value.length, goal.value.length);
     if (previous?.settings) void catalog(null, previous.settings);
   }
   form.onsubmit = async (e) => {
@@ -1432,6 +1793,7 @@ function setupCreation({
       title: name || undefined,
       objective: goal.value,
       ...creationOptions(),
+      workspaceMode: $('work-worktree').checked ? 'worktree' : 'shared',
       ...(parent
         ? childLaunch(
             e.submitter?.value === 'queued' ? 'queued' : start ? 'parallel' : 'defer',
@@ -1511,7 +1873,7 @@ function setupCreation({
       saving = false;
       templateButtons();
     }
-    if (next) create(undefined, input.agent, input);
+    if (next) create(undefined, input.agent, { previous: input });
   };
   return create;
 }

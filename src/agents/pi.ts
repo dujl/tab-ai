@@ -342,6 +342,16 @@ export class PiAdapter implements AgentAdapter {
             if (event.type === 'entry_appended') recordNative();
             if (event.type === 'message_update' || event.type === 'auto_retry_start') {
               hooks.outputActivity?.();
+              if (event.type === 'message_update') {
+                const update = event.assistantMessageEvent as
+                  { type?: unknown; delta?: unknown } | undefined;
+                if (typeof update?.delta === 'string' && update.delta) {
+                  if (update.type === 'text_delta')
+                    hooks.streamDelta?.({ kind: 'text', delta: update.delta });
+                  else if (update.type === 'thinking_delta')
+                    hooks.streamDelta?.({ kind: 'reasoning', delta: update.delta });
+                }
+              }
             } else if (event.type === 'message_end') {
               const parsed = messageSchema.safeParse(event.message);
               if (!parsed.success) return;

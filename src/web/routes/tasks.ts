@@ -50,6 +50,7 @@ function sendState(ctx: RouteContext): boolean {
   const continuity = manager.continuity.state();
   const body = JSON.stringify({
     ...live,
+    workspaceConflicts: manager.workspaceConflicts(sessions),
     sessions: sessions.map((session) => ({
       ...session,
       activeRun: manager.activeRun(session.id),

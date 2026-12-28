@@ -838,14 +838,14 @@ export class AgyAdapter implements AgentAdapter {
         )
       )
         acceptInput('ACP prompt event');
-      if (
-        (kind === 'agent_message_chunk' || kind === 'agent_thought_chunk') &&
-        contentText(update.content)
-      )
-        hooks.outputActivity?.();
-      if (kind === 'agent_message_chunk') {
+      if (kind === 'agent_message_chunk' || kind === 'agent_thought_chunk') {
         const piece = contentText(update.content);
-        if (piece) pendingText += piece;
+        if (piece) {
+          hooks.outputActivity?.();
+          const isText = kind === 'agent_message_chunk';
+          hooks.streamDelta?.({ kind: isText ? 'text' : 'reasoning', delta: piece });
+          if (isText) pendingText += piece;
+        }
       } else if (kind === 'tool_call' || kind === 'tool_call_update') {
         if (kind === 'tool_call') flushText();
         const id = typeof update.toolCallId === 'string' ? update.toolCallId : undefined;

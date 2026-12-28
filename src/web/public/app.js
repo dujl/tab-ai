@@ -1,8 +1,13 @@
+import { createDiffDrawer } from './diff-drawer.js';
+import { copyText } from './task-structure.js';
+import { highlightCode } from './syntax-highlight.js';
+import { createNotifier } from './notifications.js';
 import { createDraftStore } from '/workbench-extras.js';
 import { createSseClient } from '/sse-client.js';
 import { collectAttentionItems, handleDrawerKey } from '/approval-drawer.js';
-import { riskLabels } from '/approval-labels.js';
-import { confirmAction } from './action-dialog.js';
+import { renderApprovalCardBody, appendElicitationLink } from './approval-card.js';
+import { chooseAction, confirmAction } from './action-dialog.js';
+import { buildArchiveDialogSpec, describeArchiveImpact } from './work-navigation.js';
 import {
   createConsole,
   taskCreationKey,
@@ -10,10 +15,8 @@ import {
   createExecutionRecords,
   createAgentPlans,
   createTokenUsage,
-  showReportDocument,
-  showToolDetail,
 } from '/dashboard.js';
-import { renderMarkdown } from '/markdown.js';
+import { createTranscriptView } from './transcript-view.js';
 import { showAgentRelay, relayInputHint } from '/agent-relay.js';
 import {
   createApprovalPolicySaver,
@@ -26,16 +29,17 @@ import {
   recommendNativeReview,
   approvalReason,
   updateApprovalPolicyNotice,
-  supportedApprovalOptions,
   futureTurnPresets,
   savedNotice,
 } from '/approval-policy-save.js';
-import { preserveConversationScroll, createTranscriptPatch } from '/transcript-scroll.js';
+import { preserveConversationScroll } from '/transcript-scroll.js';
 import {
+  createSplitWatch,
+  read,
+  save,
   taskRecoveryState,
   recoveryTarget,
   reconciliationTarget,
-  taskEventText,
   completedTaskActions,
   childLaunch,
   composerState,
@@ -105,93 +109,24 @@ let maintenanceTarget,
   maintenanceRevision,
   maintenanceMode,
   maintenanceGeneration = 0;
-let transcriptCursor,
-  transcriptStage = '',
-  transcriptStageOptions = '',
-  transcriptLoaded = false,
-  transcriptAfter = 0,
-  transcriptUpdatedAfter = 0,
-  transcriptMinId,
-  transcriptController = new AbortController();
-const transcriptRows = new Map();
-function resetTranscript() {
-  transcriptController.abort();
-  transcriptController = new AbortController();
-  transcriptRows.clear();
-  transcriptMinId = transcriptCursor = undefined;
-  transcriptAfter = transcriptUpdatedAfter = 0;
-  transcriptLoaded = false;
-  $('messages').replaceChildren();
-}
+const transcriptDeps = {
+  api,
+  apiBlob,
+  triggerBlobDownload,
+  safe,
+  node,
+  daily,
+  getState: () => state,
+};
+const primaryTranscript = createTranscriptView($('messages'), transcriptDeps);
+let transcriptStage = '',
+  transcriptStageOptions = '';
 $('transcript-stage').onchange = () => {
   transcriptStage = $('transcript-stage').value;
-  resetTranscript();
+  primaryTranscript.reset(selected, transcriptStage);
+  syncPrimaryRun(true);
   void refresh();
 };
-function mergeTranscript(events) {
-  for (const event of events) {
-    const previous = transcriptRows.get(event.id);
-    if (previous && previous.at === event.at && previous.text === event.text) continue;
-    transcriptRows.set(event.id, event);
-    transcriptMinId = Math.min(transcriptMinId ?? event.id, event.id);
-    transcriptAfter = Math.max(transcriptAfter, event.id);
-  }
-}
-async function transcriptPage(id, params, signal) {
-  if (transcriptStage) params.set('stage', transcriptStage);
-  const query = params.toString();
-  try {
-    return await api(
-      `/sessions/${id}/transcript${query ? '?' + query : ''}`,
-      undefined,
-      AbortSignal.any([signal, AbortSignal.timeout(15000)]),
-    );
-  } catch (error) {
-    if (signal.aborted) return;
-    if (error.status !== 404 || params.has('before')) throw error;
-    try {
-      return {
-        events: await api(
-          `/sessions/${id}/events`,
-          undefined,
-          AbortSignal.any([signal, AbortSignal.timeout(15000)]),
-        ),
-      };
-    } catch (fallbackError) {
-      if (!signal.aborted) throw fallbackError;
-    }
-  }
-}
-async function refreshTranscript(id) {
-  const { signal } = transcriptController;
-  const params = new URLSearchParams();
-  if (transcriptAfter) {
-    params.set('after', String(transcriptAfter));
-    params.set('updatedAfter', String(transcriptUpdatedAfter));
-    params.set('minId', String(transcriptMinId));
-  }
-  const page = await transcriptPage(id, params, signal);
-  if (signal.aborted) return;
-  if (!transcriptLoaded) transcriptCursor = page.nextBefore;
-  const changes = [...page.events];
-  // One stream notification can cover more than a page of edits and appends.
-  // Keep the first page's time watermark so concurrent edits aren't skipped.
-  let rows = page.events;
-  while (rows.length === 240 && page.maxAt !== undefined) {
-    const last = rows.at(-1).id;
-    params.set('minId', String(last + 1));
-    params.set('after', String(Math.max(transcriptAfter, last)));
-    const next = await transcriptPage(id, params, signal);
-    if (signal.aborted) return;
-    rows = next.events;
-    changes.push(...rows);
-  }
-  mergeTranscript(changes);
-  transcriptUpdatedAfter = Math.max(transcriptUpdatedAfter, page.maxAt ?? 0);
-  if (!transcriptLoaded || changes.length)
-    renderEvents([...transcriptRows.values()].sort((a, b) => a.id - b.id));
-  transcriptLoaded = true;
-}
 let draftStorage;
 try {
   draftStorage = window.localStorage;
@@ -318,6 +253,7 @@ async function apiBlob(path, { signal, timeoutMs = 120_000 } = {}) {
     signal: combined,
   });
   if (response.status === 401) {
+    disconnect();
     if (!$('auth-dialog').open) $('auth-dialog').showModal();
     throw new Error('访问令牌无效，请从本机终端获取。');
   }
@@ -490,6 +426,17 @@ async function submitChild(mode) {
 for (const mode of ['settings', 'parallel', 'queued'])
   $('child-' + mode).onclick = safe(() => submitChild(mode));
 
+let primaryRunning = false;
+function syncPrimaryRun(hydrate = false) {
+  const session = state?.sessions.find((s) => s.id === selected);
+  const running =
+    session?.status === 'running' &&
+    (!transcriptStage || transcriptStage === session.currentStageId);
+  primaryTranscript.setRunningHint(running ? session.activeRun || {} : null);
+  if (running && (hydrate || !primaryRunning))
+    void primaryTranscript.hydrateLiveStream().catch(showError);
+  primaryRunning = running;
+}
 function setSelected(id) {
   if (selected === id) return;
   scopeConfirmation?.dialog.close();
@@ -499,8 +446,10 @@ function setSelected(id) {
   movedMessage = undefined;
   $('prompt').value = drafts.get(id) || '';
   interactionSignature = '';
-  resetTranscript();
+  primaryTranscript.reset(id);
   transcriptStage = '';
+  clearUnread(id);
+  syncPrimaryRun(true);
   transcriptStageOptions = '';
   $('transcript-stage').value = '';
   $('interactions').replaceChildren();
@@ -805,6 +754,9 @@ function renderQueue(session, task) {
   }
 }
 function renderState() {
+  diffDrawer.sync();
+  splitWatch?.sync();
+  syncPrimaryRun();
   const session = state.sessions.find((s) => s.id === selected);
   renderApprovalPolicyFeedback(session);
   if (!session) return;
@@ -823,7 +775,8 @@ function renderState() {
   renderTurnWarning(session, selectedNode(session.id)?.presentation?.warning);
   renderQueue(session, task);
   const completed = completedTaskActions(session, task);
-  const cancelled = task?.state === 'cancelled';
+  const cancelled =
+    task?.state === 'cancelled' || selectedNode(session.id)?.goalState === 'cancelled';
   $('status').hidden =
     cancelled || (!session.operation && !['interrupted', 'error'].includes(session.status));
   $('status').textContent = session.operation === 'compact' ? '压缩中' : labels[session.status];
@@ -926,7 +879,14 @@ function renderState() {
   $('stop').disabled = !busy;
   $('native').disabled = cancelled || busy || !session.nativeId || session.status === 'closed';
   $('attach').hidden = session.status !== 'detached';
+  $('continue-from-task').hidden =
+    !(cancelled || session.status === 'closed') ||
+    !(session.workspace || selectedNode(session.id)?.workspace);
   $('open-session').hidden = cancelled || session.status !== 'closed';
+  const archiveImpact = describeArchiveImpact(state, session.id);
+  $('close-descendants').hidden =
+    cancelled || session.status !== 'closed' || archiveImpact.closable.length === 0;
+  $('close-descendants').textContent = `归档剩余子任务（${archiveImpact.closable.length}）`;
   $('close-session').hidden = cancelled || session.status === 'closed';
   $('close-session').disabled = session.status === 'detached';
   const record = selectedNode(session.id);
@@ -990,479 +950,6 @@ function renderState() {
               : compose.hint;
   $('compose-hint').textContent =
     [relayHint, hint, target].filter(Boolean).join(' · ') || 'Enter 发送，Shift + Enter 换行';
-}
-const messageFormats = new Map();
-async function openWorkspaceDocument(reference, caller, context = {}) {
-  const params = new URLSearchParams({ path: reference.path });
-  if (context.stageId) params.set('stageId', context.stageId);
-  if (context.eventId) params.set('eventId', String(context.eventId));
-  if (context.reportId) params.set('reportId', context.reportId);
-  if (context.basePath) params.set('basePath', context.basePath);
-  const doc = await api(`/sessions/${caller}/workspace-document?${params}`);
-  if (selected !== caller) return;
-  const rawParams = new URLSearchParams(params);
-  showReportDocument(doc, {
-    line: reference.line,
-    onFileLink: (next) =>
-      void safe(() =>
-        openWorkspaceDocument(next, caller, {
-          stageId: context.stageId,
-          eventId: context.eventId,
-          reportId: context.reportId,
-          basePath: doc.path,
-        }),
-      )(),
-    loadMedia: (signal) =>
-      apiBlob(`/sessions/${caller}/workspace-document/raw?${rawParams}`, { signal }),
-    onDownload: async (signal) => {
-      const dl = new URLSearchParams(rawParams);
-      dl.set('download', '1');
-      const blob = await apiBlob(`/sessions/${caller}/workspace-document/raw?${dl}`, { signal });
-      triggerBlobDownload(blob, doc.filename);
-    },
-  });
-}
-function transcriptMessage(kind, author, event, text) {
-  const message = node('article', 'message ' + kind),
-    content = node('div', 'message-content'),
-    meta = node('div', 'meta'),
-    at = new Date(event.at),
-    timestamp = node('time', '', at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
-  message.dataset.scrollKey = String(event.id);
-  timestamp.dateTime = at.toISOString();
-  timestamp.title = at.toLocaleString();
-  meta.append(node('span', 'role', author), timestamp);
-  const body = node('div', 'body');
-  if (['user', 'assistant', 'response', 'topic_summary_input'].includes(kind)) {
-    const key = `${selected}:${event.id}`,
-      caller = selected;
-    const toggle = node('button', 'message-format');
-    toggle.type = 'button';
-    const draw = () => {
-      const raw = messageFormats.get(key) === 'raw';
-      toggle.textContent = raw ? '格式化阅读' : '查看原文';
-      toggle.setAttribute('aria-pressed', String(raw));
-      if (raw) {
-        body.classList.remove('markdown-body', 'markdown-fallback');
-        body.textContent = text;
-      } else
-        renderMarkdown(body, text, {
-          onFileLink: (reference) =>
-            void safe(() =>
-              openWorkspaceDocument(reference, caller, {
-                stageId: event.stageId,
-                eventId: event.id,
-              }),
-            )(),
-        });
-    };
-    toggle.onclick = () => {
-      const restore = preserveConversationScroll($('messages'));
-      messageFormats.set(key, messageFormats.get(key) === 'raw' ? 'formatted' : 'raw');
-      draw();
-      restore();
-    };
-    meta.append(toggle);
-    draw();
-  } else body.textContent = text;
-  content.append(meta, body);
-  message.append(content);
-  return message;
-}
-// Keep the raw input in the expanded record. Reserve the one-line preview for the command.
-function toolPreview(tool) {
-  const input = tool.input;
-  let preview = input.slice(0, 320);
-  if (tool.name === '执行命令') {
-    preview = preview.replace(/\r?\n工作目录：[^\n]*$/, '');
-    const shell = /^\/(?:usr\/)?bin\/(?:zsh|bash|sh) -lc (['"])([\s\S]+)\1$/.exec(preview);
-    if (shell) preview = shell[2];
-  }
-  return preview.replace(/\s+/g, ' ').trim() + (input.length > 320 ? '…' : '');
-}
-const parsedEvents = new WeakMap();
-function eventPayload(event) {
-  if (!parsedEvents.has(event)) parsedEvents.set(event, JSON.parse(event.text));
-  return parsedEvents.get(event);
-}
-function renderEvents(events, { prepend = false } = {}) {
-  const container = $('messages');
-  const restoreScroll = preserveConversationScroll(container, { prepend });
-  const expanded = new Set(
-    [...container.querySelectorAll('details[open]')].map((e) => e.dataset.key),
-  );
-  const groups = new Map(),
-    inputs = new Map(),
-    coveredUsers = new Set(),
-    visible = [];
-  for (const e of events)
-    if (e.type === 'agent_input') {
-      try {
-        coveredUsers.add(eventPayload(e).userEventId);
-      } catch {}
-    }
-
-  for (const event of events) {
-    if (['user', 'topic_summary_input'].includes(event.type) && coveredUsers.has(event.id))
-      continue;
-    if (event.type === 'agent_input') {
-      try {
-        const input = eventPayload(event);
-        if (inputs.has(input.runId))
-          Object.assign(inputs.get(input.runId), { input, source: event });
-        else {
-          const row = { ...event, input, source: event };
-          inputs.set(input.runId, row);
-          visible.push(row);
-        }
-      } catch {}
-    } else if (event.type === 'tool' || event.type === 'agent_tool') {
-      try {
-        const tool = eventPayload(event);
-        if (!tool.runId || !tool.id) continue;
-        if (!groups.has(tool.runId)) {
-          const group = {
-            type: 'tools',
-            versions: [],
-            id: tool.runId,
-            stageId: event.stageId,
-            tools: new Map(),
-          };
-          groups.set(tool.runId, group);
-          visible.push(group);
-        }
-        groups.get(tool.runId).versions.push(event.id, event.at);
-        const tools = groups.get(tool.runId).tools,
-          prior = tools.get(tool.id);
-        if (
-          prior?.full &&
-          event.type === 'tool' &&
-          ['interrupted', 'unknown'].includes(tool.status)
-        )
-          prior.status = tool.status;
-        else if (!prior?.full || event.type === 'agent_tool')
-          tools.set(tool.id, { ...prior, ...tool, full: event.type === 'agent_tool' });
-      } catch {}
-    } else if (
-      [
-        'user',
-        'assistant',
-        'error',
-        'delivery_error',
-        'activity',
-        'system',
-        'decision',
-        'topic_summary_input',
-        'task_coordination',
-        'task_report_read',
-      ].includes(event.type)
-    )
-      visible.push(event);
-  }
-  const stages = state.agentStageStates?.[selected] || [];
-  const agentName = (id) => state.agentCatalog?.find((a) => a.id === id)?.name || id;
-  let precedingStage;
-  const withBoundaries = visible.flatMap((event) => {
-    const key = event.stageId || 'legacy';
-    if (key === precedingStage) return [event];
-    precedingStage = key;
-    const stage = stages.find((s) => s.id === event.stageId);
-    return [
-      {
-        type: 'stage-boundary',
-        id: key,
-        label: stage
-          ? `阶段 ${stage.ordinal} · ${agentName(stage.agent)}`
-          : event.stageId
-            ? `执行阶段 · ${event.stageId.slice(0, 8)}`
-            : '历史记录 · 未登记执行阶段',
-      },
-      event,
-    ];
-  });
-  function renderItem(event) {
-    if (event.type === 'stage-boundary') return node('div', 'stage-boundary', event.label);
-    if (event.type === 'tools') {
-      const names = {
-        running: '等待工具结果',
-        waiting: '待审批',
-        waiting_answer: '待回答',
-        blocked: '未执行',
-        completed: '已完成',
-        failed: '失败',
-        interrupted: '已中断',
-        unknown: '结果未上报',
-      };
-      const group = node('details', 'tool-run');
-      group.dataset.key = event.id;
-      group.dataset.scrollKey = 'tools:' + event.id;
-      group.open = expanded.has(event.id);
-      const tools = [...event.tools.values()];
-      const heading = node('summary', 'tool-heading', '工具调用 · ' + tools.length + ' 次');
-      for (const state of [
-        'failed',
-        'waiting',
-        'waiting_answer',
-        'running',
-        'interrupted',
-        'blocked',
-        'unknown',
-      ]) {
-        const count = tools.filter((tool) => tool.status === state).length;
-        if (!count) continue;
-        const flag = node('span', 'tool-status', count + ' 项' + names[state]);
-        flag.dataset.status = state;
-        heading.append(flag);
-      }
-      group.append(heading);
-      for (const tool of tools) {
-        const item = node('details', 'tool-item');
-        item.dataset.key = event.id + ':' + tool.id;
-        item.open = expanded.has(item.dataset.key);
-        const row = node('summary', 'tool-row');
-        const status = node('span', 'tool-status', names[tool.status] || tool.status);
-        status.dataset.status = tool.status;
-        const name = node('button', 'tool-name tool-detail-open', tool.name);
-        name.type = 'button';
-        name.title = tool.name;
-        name.setAttribute('aria-label', '查看完整工具详情：' + tool.name);
-        const caller = selected,
-          key = item.dataset.key;
-        name.dataset.toolDetailKey = key + ':name';
-        const openDetail = (event) => {
-          event.preventDefault();
-          event.stopPropagation();
-          const focusKey = event.currentTarget.dataset.toolDetailKey;
-          showToolDetail(tool, {
-            isCurrent: () => selected === caller,
-            returnFocus: () =>
-              [...$('messages').querySelectorAll('[data-tool-detail-key]')].find(
-                (element) => element.dataset.toolDetailKey === focusKey,
-              ),
-          });
-        };
-        name.onclick = openDetail;
-        row.append(status, name);
-        if (tool.input) row.append(node('span', 'tool-preview', toolPreview(tool)));
-        if (tool.durationMs !== undefined) {
-          const duration =
-            tool.durationMs < 1000
-              ? Math.round(tool.durationMs) + ' ms'
-              : (tool.durationMs / 1000).toFixed(1) + ' 秒';
-          row.append(node('span', 'tool-duration', duration));
-        }
-        const detail = node('div', 'tool-detail');
-        const expand = node('button', 'tool-detail-read', '展开阅读');
-        expand.type = 'button';
-        expand.dataset.toolDetailKey = key + ':detail';
-        expand.onclick = openDetail;
-        detail.append(expand);
-        if (tool.name?.length > 6 || (!tool.input && !tool.output && tool.exitCode === undefined))
-          detail.append(node('div', '', tool.name));
-        if (tool.input) detail.append(node('strong', '', '调用内容'), node('pre', '', tool.input));
-        if (tool.output)
-          detail.append(node('strong', '', '执行结果'), node('pre', '', tool.output));
-        if (tool.exitCode !== undefined) detail.append(node('span', '', '退出码 ' + tool.exitCode));
-        item.append(row, detail);
-        group.append(item);
-      }
-      return group;
-    }
-    if (event.type === 'activity') return node('div', 'activity', `↳ ${event.text}`);
-    if (event.type === 'task_report_read') {
-      try {
-        const r = JSON.parse(event.text);
-        return node(
-          'div',
-          'activity',
-          `报告全文已由框架提供 · ${r.reportId} · v${r.version} · 运行 ${r.runId}`,
-        );
-      } catch {
-        return node('div', 'activity', '报告读取记录无法解析');
-      }
-    }
-    if (event.type === 'agent_input') {
-      const input = event.input;
-      const task = state.tasks?.find((t) => t.sessionId === selected);
-      const initial =
-        task &&
-        input.userText?.startsWith(
-          '任务：' +
-            task.title +
-            '\n目标：' +
-            task.objective +
-            '\n验收条件：' +
-            task.criteria +
-            '\n',
-        ) &&
-        input.userText.includes('这是一个独立任务 session');
-      const author =
-        input.origin === 'task-coordination'
-          ? '任务协调'
-          : input.origin === 'child-report'
-            ? '子任务报告'
-            : initial
-              ? '任务目标'
-              : '用户';
-      const explicit = '\n\n用户本次要求：\n';
-      const extra = initial && input.userText.indexOf(explicit);
-      const summary = initial
-        ? task.objective + (extra >= 0 ? input.userText.slice(extra) : '')
-        : input.userText;
-      const message = transcriptMessage(
-        input.origin === 'task-coordination' || input.origin === 'child-report' ? 'report' : 'user',
-        author,
-        event,
-        summary,
-      );
-      const details = node('details', 'agent-input');
-      details.dataset.key = `input:${input.runId}`;
-      details.open = expanded.has(details.dataset.key);
-      details.append(
-        node(
-          'summary',
-          '',
-          `${input.status === 'submitted' && input.receipt ? '原生 Agent 已受理' : input.status === 'submitted' ? '已记录提交，历史记录没有受理回执' : input.status === 'sending' ? '正在发送，尚未确认原生受理' : '输入已准备，尚未发送'} · 输入详情`,
-        ),
-        node(
-          'p',
-          'footnote',
-          `${input.agent} · ${input.workspace} · ${input.nativeId || '原生会话待建立'}`,
-        ),
-        node('pre', '', input.text),
-      );
-      if (input.instructions)
-        details.append(
-          node(
-            'strong',
-            '',
-            `本轮框架提供的附加指令（${input.instructionMode || '原生配置字段'}）`,
-          ),
-          node('pre', '', input.instructions),
-        );
-      for (const h of input.handoffs || []) {
-        const report = node('details', 'task-settings');
-        report.dataset.key = `handoff:${event.id}:${h.reportId}`;
-        report.open = expanded.has(report.dataset.key);
-        report.append(
-          node(
-            'summary',
-            '',
-            `关联交接资料：${h.sourceTitle} · ${h.sourceSessionId.slice(0, 8)} · v${h.version}`,
-          ),
-          node('p', '', h.summary),
-        );
-        const view = node('button', '', '查看交接文档 ↗'),
-          caller = selected;
-        view.onclick = safe(async () =>
-          showReportDocument(await api(`/sessions/${caller}/reports/${h.reportId}/document`), {
-            onFileLink: (next) =>
-              void safe(() => openWorkspaceDocument(next, caller, { reportId: h.reportId }))(),
-          }),
-        );
-        report.append(view);
-        details.append(report);
-      }
-      message.append(details);
-      return message;
-    }
-    if (event.type === 'decision') {
-      try {
-        const entry = JSON.parse(event.text);
-        if (entry.source === 'parent') {
-          const message = transcriptMessage('decision', '父任务已代答', event, '');
-          const details = node('details', '');
-          details.dataset.key = 'answer-' + entry.id;
-          details.open = expanded.has(details.dataset.key);
-          details.append(node('summary', '', entry.parentTitle + ' · 查看回答与依据'));
-          for (const q of entry.questions)
-            details.append(node('p', '', q.question + ' ' + entry.answer.answers[q.id].join('、')));
-          details.append(node('p', '', '依据：' + entry.reason));
-          message.querySelector('.body').append(details);
-          return message;
-        }
-        if (entry.answer?.answers)
-          return transcriptMessage(
-            'decision',
-            '用户回答',
-            event,
-            Object.values(entry.answer.answers).flat().join('、'),
-          );
-      } catch {}
-    }
-    // Resolve authors from this event's stage. The current agent may have taken over later.
-    const agent = stages.find((s) => s.id === event.stageId)?.agent;
-    const author =
-      {
-        user: '用户',
-        assistant: state.agentCatalog?.find((a) => a.id === agent)?.name || agent || 'Agent',
-        decision: '审批决定',
-        topic_summary_input: '子任务报告',
-        task_coordination: '任务进展',
-        error: '执行异常',
-        delivery_error: '投递异常',
-      }[event.type] || '系统';
-    return transcriptMessage(event.type, author, event, taskEventText(event));
-  }
-  const { keep, commit } = createTranscriptPatch(container);
-  if (transcriptCursor)
-    keep('older', transcriptCursor, () => {
-      const more = node('button', '', '加载更早的对话');
-      more.onclick = safe(async () => {
-        const { signal } = transcriptController;
-        more.disabled = true;
-        try {
-          const page = await transcriptPage(
-            selected,
-            new URLSearchParams({ before: String(transcriptCursor) }),
-            signal,
-          );
-          if (signal.aborted) return;
-          mergeTranscript(page.events);
-          transcriptCursor = page.nextBefore;
-          renderEvents(
-            [...transcriptRows.values()].sort((a, b) => a.id - b.id),
-            { prepend: true },
-          );
-        } finally {
-          more.disabled = false;
-        }
-      });
-      return more;
-    });
-  if (!daily)
-    keep('coverage', true, () =>
-      node(
-        'p',
-        'footnote',
-        '展示框架实际提交的输入、公开回复和工具事件；原生未暴露的内部上下文不在此列，旧轮次可能缺少输入快照。',
-      ),
-    );
-  const items =
-    daily && stages.length === 1 && visible.every((e) => e.stageId === stages[0].id)
-      ? visible
-      : withBoundaries;
-  const boundaries = new Map();
-  for (const item of items) {
-    let key = String(item.id),
-      signature = item.source ?? item;
-    if (item.type === 'tools') {
-      key = 'tools:' + item.id;
-      signature = item.versions.join(',');
-    } else if (item.type === 'stage-boundary') {
-      const count = boundaries.get(item.id) ?? 0;
-      boundaries.set(item.id, count + 1);
-      key = 'stage:' + item.id + (count ? ':' + count : '');
-      signature = item.label;
-    }
-    keep(key, signature, () => renderItem(item));
-  }
-  if (!visible.length)
-    keep('empty', true, () =>
-      node('p', 'empty-messages', '会话已就绪。发送第一条消息，让 Agent 开始工作。'),
-    );
-  commit();
-  restoreScroll();
 }
 if (!$('approval-reader')) {
   const dialog = node('dialog', 'approval-reader');
@@ -1697,38 +1184,7 @@ function interactionCard(request, drawer = false) {
     card.append(details, takeover);
     return card;
   }
-  if (request.kind === 'approval') {
-    card.classList.add('approval-card');
-    const risk = request.approvalRisk;
-    const level = risk?.level || 'unknown';
-    const banner = node('div', 'approval-risk-banner risk-' + level);
-    banner.append(
-      node('strong', '', riskLabels[level]),
-      node('span', '', risk?.reason || '请核对操作和参数。'),
-    );
-    card.append(banner);
-    const summary = request.approvalSummary;
-    const heading = node('div', 'approval-heading');
-    const expand = node('button', 'approval-expand', '展开审批');
-    expand.type = 'button';
-    expand.onclick = () => showApprovalReader(card, request, expand);
-    heading.append(
-      node('h3', 'approval-operation', summary?.operation || request.title),
-      ...(drawer ? [] : [expand]),
-    );
-    card.append(heading);
-    if (summary?.preview?.text)
-      card.append(node('pre', 'approval-command-preview', summary.preview.text));
-  } else card.append(node('h3', '', request.title));
   const origin = state.sessions.find((s) => s.id === request.sessionId);
-  if (!drawer)
-    card.append(
-      node(
-        'p',
-        request.kind === 'approval' ? 'approval-origin' : 'footnote',
-        `来自：${origin?.title || request.sessionId} · ${request.sessionId.slice(0, 8)}`,
-      ),
-    );
   const decide = safe(async (answer) => {
     if (!card.isConnected || submittingAnswers.has(request.id)) return;
     submittingAnswers.add(request.id);
@@ -1759,192 +1215,88 @@ function interactionCard(request, drawer = false) {
       buttons.forEach((b) => (b.disabled = false));
     }
   });
+  if (request.kind === 'approval')
+    return renderApprovalCardBody(card, request, {
+      node,
+      origin,
+      decide,
+      compact: drawer,
+      confirmApprovalScope,
+      showApprovalReader,
+      openApprovalPolicy,
+      chooseFutureTurns,
+    });
+  card.append(node('h3', '', request.title));
+  if (!drawer)
+    card.append(
+      node(
+        'p',
+        'footnote',
+        `来自：${origin?.title || request.sessionId} · ${request.sessionId.slice(0, 8)}`,
+      ),
+    );
+
   if (request.elicitation) {
-    if (request.kind === 'question') card.append(node('p', 'elicitation-detail', request.detail));
-    if (request.elicitation.url) {
-      try {
-        const url = new URL(request.elicitation.url);
-        if (['http:', 'https:'].includes(url.protocol) && !url.username && !url.password) {
-          const link = node('a', 'button-link', '打开授权页面 ↗');
-          link.href = url.href;
-          link.target = '_blank';
-          link.rel = 'noopener noreferrer';
-          card.append(link);
-        }
-      } catch {}
-    }
+    card.append(node('p', 'elicitation-detail', request.detail));
+    appendElicitationLink(card, request, node);
   }
-  if (request.kind === 'approval') {
-    const summary = request.approvalSummary;
-    if (summary) {
-      const facts = node('dl', 'approval-facts');
-      for (const fact of summary.facts) {
-        if (
-          summary.preview?.text &&
-          ['命令预览', '变更行数', '文件概览'].includes(fact.label) &&
-          fact.value === summary.preview.text
-        )
-          continue;
-        facts.append(node('dt', '', fact.label), node('dd', '', fact.value));
-      }
-      if (facts.childElementCount) card.append(facts);
-      if (summary.caution) card.append(node('p', 'approval-caution', summary.caution));
+  const inputs = new Map();
+  if (request.detail) card.append(node('p', 'approval-caution', request.detail));
+  for (const question of request.questions || []) {
+    const group = node('fieldset', 'question');
+    group.append(node('legend', '', question.question));
+    const choices = [];
+    let other;
+    for (const [index, option] of (question.options || []).entries()) {
+      const label = node('label', 'choice'),
+        input = node('input');
+      input.type = question.multiSelect ? 'checkbox' : 'radio';
+      input.name = `${drawer ? 'inbox:' : ''}${request.id}:${question.id}`;
+      input.value = option;
+      input.onchange = () => {
+        if (input.checked && other) other.value = '';
+      };
+      const detail = node('span', '', option);
+      if (question.descriptions?.[index])
+        detail.append(node('small', '', question.descriptions[index]));
+      label.append(input, detail);
+      group.append(label);
+      choices.push(input);
     }
-    const options = supportedApprovalOptions(request);
-    const rule = request.approvalRisk?.rule;
-    const count = request.approvalRuleCount;
-    const directory = ['path-boundary', 'workspace-boundary'].includes(rule);
-    if (!drawer && (directory || count > 1)) {
-      const hint = node('div', 'approval-repeat');
-      hint.append(
-        node(
-          'strong',
-          '',
-          (request.approvalRisk?.scope?.directory ? '文件在工作目录外' : approvalReason(rule)) +
-            (count ? ' · 同类申请第 ' + count + ' 次' : ''),
-        ),
-      );
-      if (options.some((o) => o.id === 'directory')) {
-        const risk = request.approvalRisk;
-        hint.append(
-          node('p', '', '工作目录为 ' + (origin?.workspace || '未上报') + '。本次目标在以下目录。'),
-          node('code', 'directory-scope', risk.scope.directory),
-          node(
-            'p',
-            '',
-            risk.category === 'directory-edit'
-              ? '如需连续编辑，可只授权本轮在此目录新建或修改直属普通文件。'
-              : '如需连续读取，可只授权本轮读取此目录的直属普通文件。',
-          ),
-        );
-      } else if (directory && origin)
-        hint.append(
-          node(
-            'p',
-            '',
-            '当前工作目录为 ' +
-              origin.workspace +
-              '。若目标属于其他项目，可在本轮结束后切换目录。受保护路径仍需单独确认。',
-          ),
-        );
-      else if (options.some((o) => o.id === 'class'))
-        hint.append(
-          node('p', '', '可选择「本轮允许此类」。符合授权范围的待审批和后续请求将自动通过。'),
-        );
-      const settings = node('button', '', count > 1 ? '太频繁？调整任务权限' : '查看任务权限');
-      settings.type = 'button';
-      settings.onclick = () => openApprovalPolicy(request.sessionId);
-      hint.append(settings);
-      card.append(hint);
+    if (!choices.length || question.allowOther !== false) {
+      const label = node('label', '', choices.length ? '自定义回答（与选项二选一）' : '回答');
+      other = node('input');
+      other.placeholder = '输入回答';
+      other.maxLength = 8000;
+      other.oninput = () => {
+        if (other.value) choices.forEach((c) => (c.checked = false));
+      };
+      label.append(other);
+      group.append(label);
     }
-    const actions = node('div', 'answers');
-    for (const option of options) {
-      const style =
-        option.id === 'allow'
-          ? 'primary'
-          : option.id === 'deny' && request.approvalRisk?.level === 'high'
-            ? 'danger'
-            : '';
-      const b = node('button', style, option.label);
-      b.type = 'button';
-      b.dataset.approvalOption = option.id;
-      b.title = option.description || '';
-      const submit = ({ id }) =>
-        decide(
-          ['class', 'directory'].includes(id)
-            ? { allow: true, scope: id, offerId: request.approvalOffer?.id }
-            : id === 'session'
-              ? { allow: true, scope: 'session' }
-              : id === 'cancel'
-                ? { allow: false, cancel: true }
-                : { allow: id === 'allow' },
-        );
-      b.onclick = ['class', 'directory', 'session'].includes(option.id)
-        ? () => confirmApprovalScope(card, request, option, submit)
-        : () => submit(option);
+    if (question.multiSelect) group.append(node('small', '', '可选择多项。'));
+    inputs.set(question.id, () =>
+      other?.value.trim() ? [other.value] : choices.filter((c) => c.checked).map((c) => c.value),
+    );
+    card.append(group);
+  }
+  const actions = node('div', 'answers');
+  if (request.elicitation)
+    for (const [action, label] of [
+      ['decline', '拒绝本次请求'],
+      ['cancel', '取消本次请求'],
+    ]) {
+      const b = node('button', '', label);
+      b.onclick = () => decide({ answers: {}, action });
       actions.append(b);
     }
-    card.append(actions);
-    if (!drawer && request.futureTurnChoice) {
-      const choose = node('button', 'future-turn-policy', '设置本会话后续轮次审批');
-      choose.type = 'button';
-      choose.onclick = () => chooseFutureTurns(card, request, origin);
-      card.append(choose);
-    }
-    const detail = node('details', 'approval-detail');
-    detail.open =
-      !drawer &&
-      !summary?.preview?.text &&
-      ['high', 'unknown'].includes(request.approvalRisk?.level);
-    detail.append(
-      node(
-        'summary',
-        '',
-        !drawer && summary?.preview?.truncated ? '展开完整命令与参数' : '查看完整参数',
-      ),
-      node('pre', '', request.detail),
-    );
-    const policy = request.approvalContext ? ' · 策略：' + request.approvalContext.label : '';
-    card.append(detail, node('p', 'approval-footer', '仅按所选范围生效 · 超时自动拒绝' + policy));
-  } else {
-    const inputs = new Map();
-    if (request.detail) card.append(node('p', 'approval-caution', request.detail));
-    for (const question of request.questions || []) {
-      const group = node('fieldset', 'question');
-      group.append(node('legend', '', question.question));
-      const choices = [];
-      let other;
-      for (const [index, option] of (question.options || []).entries()) {
-        const label = node('label', 'choice'),
-          input = node('input');
-        input.type = question.multiSelect ? 'checkbox' : 'radio';
-        input.name = `${drawer ? 'inbox:' : ''}${request.id}:${question.id}`;
-        input.value = option;
-        input.onchange = () => {
-          if (input.checked && other) other.value = '';
-        };
-        const detail = node('span', '', option);
-        if (question.descriptions?.[index])
-          detail.append(node('small', '', question.descriptions[index]));
-        label.append(input, detail);
-        group.append(label);
-        choices.push(input);
-      }
-      if (!choices.length || question.allowOther !== false) {
-        const label = node('label', '', choices.length ? '自定义回答（与选项二选一）' : '回答');
-        other = node('input');
-        other.placeholder = '输入回答';
-        other.maxLength = 8000;
-        other.oninput = () => {
-          if (other.value) choices.forEach((c) => (c.checked = false));
-        };
-        label.append(other);
-        group.append(label);
-      }
-      if (question.multiSelect) group.append(node('small', '', '可选择多项。'));
-      inputs.set(question.id, () =>
-        other?.value.trim() ? [other.value] : choices.filter((c) => c.checked).map((c) => c.value),
-      );
-      card.append(group);
-    }
-    const actions = node('div', 'answers');
-    if (request.elicitation)
-      for (const [action, label] of [
-        ['decline', '拒绝本次请求'],
-        ['cancel', '取消本次请求'],
-      ]) {
-        const b = node('button', '', label);
-        b.onclick = () => decide({ answers: {}, action });
-        actions.append(b);
-      }
-    const submit = node('button', 'primary', '提交全部回答');
-    submit.onclick = () =>
-      decide({
-        answers: Object.fromEntries([...inputs].map(([id, values]) => [id, values()])),
-      });
-    actions.append(submit);
-    card.append(actions);
-  }
+  const submit = node('button', 'primary', '提交全部回答');
+  submit.onclick = () =>
+    decide({
+      answers: Object.fromEntries([...inputs].map(([id, values]) => [id, values()])),
+    });
+  actions.append(submit);
+  card.append(actions);
   return card;
 }
 function renderInteractions() {
@@ -2125,13 +1477,17 @@ function createGlobalInbox() {
       focused.focus({ preventScroll: true });
   }
 
-  function open() {
+  function open(sessionId) {
     if (drawer.hidden) previousFocus = document.activeElement;
     drawer.hidden = false;
     launch.setAttribute('aria-expanded', 'true');
     filter = 'all';
     list.scrollTop = 0;
     render(true);
+    if (sessionId) {
+      const target = items.findIndex((item) => item.sessionId === sessionId);
+      if (target >= 0) highlight(target);
+    }
   }
   launch.onclick = () => (drawer.hidden ? open() : close());
   $('global-inbox-close').onclick = close;
@@ -2190,7 +1546,7 @@ function createGlobalInbox() {
       }
     }
   }
-  return (snapshot) => {
+  function update(snapshot) {
     all = collectAttentionItems(snapshot);
     const count = $('global-inbox-count');
     count.textContent = all.length;
@@ -2199,7 +1555,8 @@ function createGlobalInbox() {
     $('global-inbox-summary').textContent = `共 ${all.length} 项`;
     if (drawer.hidden) pruneCards();
     else render();
-  };
+  }
+  return { update, open };
 }
 
 let approvalPolicyTarget,
@@ -2734,14 +2091,19 @@ async function refresh(mode = 'full') {
     const currentToken = token;
     const next = await api('/state');
     if (currentToken !== token) return;
+    checkNotifications(next);
+    // Keep the visible projection unchanged so its first foreground refresh
+    // still paints updates seen by a background conditional request.
+    if (document.hidden) return;
     // api() returns the same cached object for a 304.
     const stateChanged = next !== state;
     state = next;
     syncConnection(stateChanged ? state.channels : undefined);
+    const previousWatch = splitWatch?.sessionId;
     if (!stateChanged && mode === 'safety' && !pollingError) return;
     if (stateChanged) {
       drafts.prune(state.sessions.filter((s) => s.status !== 'closed').map((s) => s.id));
-      updateGlobalInbox(state);
+      globalInbox.update(state);
       setSelected(consoleUI.sync(state));
       const restoreScroll = preserveConversationScroll($('messages'));
       try {
@@ -2753,6 +2115,8 @@ async function refresh(mode = 'full') {
       }
       await refreshQueuedApprovalPolicy();
     }
+    if (mode !== 'state' && previousWatch && previousWatch === splitWatch.sessionId)
+      void watchTranscript.refresh().catch(showError);
     refreshUsage();
     if (!$('agent-plans-panel').hidden) agentPlansUI.refresh(selected);
     else agentPlansUI.hide();
@@ -2763,7 +2127,7 @@ async function refresh(mode = 'full') {
       if (recordsVisible)
         $('records-note').textContent = '记录服务正在等待空闲更新；当前审批仍可在上方处理。';
     }
-    if ((mode !== 'state' || !transcriptLoaded) && selected && !$('workspace').hidden) {
+    if ((mode !== 'state' || !primaryTranscript.loaded) && selected && !$('workspace').hidden) {
       const id = selected;
       const stages = (state.agentStageStates?.[id] || []).filter(
           (s) => s.state === 'active' || s.state === 'ended',
@@ -2784,7 +2148,7 @@ async function refresh(mode = 'full') {
         );
         $('transcript-stage').value = transcriptStage;
       }
-      await refreshTranscript(id);
+      await primaryTranscript.refresh();
     }
     if (pollingError && shownError === pollingError) {
       $('error').hidden = true;
@@ -2814,13 +2178,39 @@ $('auth-form').onsubmit = (event) => {
   event.preventDefault();
   consoleUI.clearPendingReviews();
   disconnect();
-  stateCache = undefined;
   token = $('token-input').value.trim();
   sessionStorage.setItem('tab-ai-token', token);
   $('auth-dialog').close();
   $('error').hidden = true;
   reconnect();
 };
+async function sendMessage(id, text, inputVersion, steerRunId, valid, action = 'messages') {
+  const previous = unconfirmedInputs.get(id);
+  if (previous?.text === text && previous.unconfirmed) {
+    if (
+      !(await confirmAction(
+        '再次发送',
+        '上次追加未确认送达。请先核对原生会话，确认仍要再次发送这条消息？',
+      ))
+    )
+      return false;
+    if (!valid()) throw Error('任务或草稿已变化，消息未发送。');
+  }
+  const key = previous?.text === text && !previous.unconfirmed ? previous.key : taskCreationKey();
+  unconfirmedInputs.set(id, { text, key });
+  const response = await api(`/sessions/${id}/${action}`, {
+    text,
+    key,
+    inputVersion,
+    steerRunId,
+  }).catch((error) => {
+    if (error.unconfirmedSteer) unconfirmedInputs.set(id, { text, key, unconfirmed: true });
+    throw error;
+  });
+  if (response?.queued) queuedInputs.add(id);
+  unconfirmedInputs.delete(id);
+  return true;
+}
 $('composer').onsubmit = (event) => {
   event.preventDefault();
   if (childDrafts.has(selected)) {
@@ -2894,36 +2284,11 @@ $('composer').onsubmit = (event) => {
           return;
         }
       } else {
-        const previous = unconfirmedInputs.get(id);
-        if (previous?.text === text && previous.unconfirmed) {
-          if (
-            !(await confirmAction(
-              '再次发送',
-              '上次追加未确认送达。请先核对原生会话，确认仍要再次发送这条消息？',
-            ))
-          )
-            return;
-          if (
-            selected !== id ||
-            $('prompt').value !== draft ||
-            selectedNode(id)?.inputVersion !== inputVersion
-          )
-            throw Error('任务或草稿已变化，消息未发送。');
-        }
-        const key =
-          previous?.text === text && !previous.unconfirmed ? previous.key : taskCreationKey();
-        unconfirmedInputs.set(id, { text, key });
-        const response = await api(`/sessions/${id}/messages`, {
-          text,
-          key,
-          inputVersion,
-          steerRunId,
-        }).catch((error) => {
-          if (error.unconfirmedSteer) unconfirmedInputs.set(id, { text, key, unconfirmed: true });
-          throw error;
-        });
-        if (response?.queued) queuedInputs.add(id);
-        unconfirmedInputs.delete(id);
+        const valid = () =>
+          selected === id &&
+          $('prompt').value === draft &&
+          selectedNode(id)?.inputVersion === inputVersion;
+        if (!(await sendMessage(id, text, inputVersion, steerRunId, valid))) return;
         if (task?.state === 'blocked')
           taskRecoveryFeedback.set(id, {
             text: '补充说明已保存到故障诊断；修正执行条件后会带入原任务。',
@@ -3073,9 +2438,31 @@ $('pause-task').onclick = safe(async () => {
   await api('/tasks/' + task.id + '/pause', {});
   await refresh();
 });
-$('close-session').onclick = safe(async () => {
-  await api(`/sessions/${selected}/close`, {});
+async function archiveSession(id, cascade) {
+  const res = await api(`/sessions/${id}/close`, cascade ? { cascade: true } : {});
   await refresh();
+  if (res?.skipped?.length) {
+    const reasons = res.skipped.map(({ title, reason }) => `「${title}」：${reason}`).join('；');
+    showError(
+      `已归档 ${res.closed.length} 项；另有 ${res.skipped.length} 个子任务未归档：${reasons}`,
+    );
+  }
+}
+$('close-session').onclick = safe(async () => {
+  const id = selected;
+  const impact = describeArchiveImpact(state, id);
+  if (impact.total === 0) return archiveSession(id, false);
+  const choice = await chooseAction(buildArchiveDialogSpec(impact, { parentClosed: false }));
+  if (choice === 'cancel') return;
+  await archiveSession(id, choice === 'primary' && impact.closable.length > 0);
+});
+$('close-descendants').onclick = safe(async () => {
+  const id = selected;
+  const impact = describeArchiveImpact(state, id);
+  if (impact.closable.length === 0) return;
+  const choice = await chooseAction(buildArchiveDialogSpec(impact, { parentClosed: true }));
+  if (choice !== 'primary') return;
+  await archiveSession(id, true);
 });
 $('open-session').onclick = safe(async () => {
   await api(`/sessions/${selected}/open`, {});
@@ -3478,8 +2865,140 @@ $('settings-form').onsubmit = (event) => {
     }
   })();
 };
-const consoleUI = createConsole({ api, refresh, selectSession: select, showError });
-const updateGlobalInbox = createGlobalInbox();
+const diffDrawer = createDiffDrawer({
+  api,
+  confirmAction,
+  copyText,
+  highlightCode,
+  refreshState: refresh,
+  getState: () => (stateCache?.token === token ? state : undefined),
+  getSelectedSession: () => state?.sessions.find((s) => s.id === selected),
+  showError,
+});
+const unread = new Set();
+const consoleUI = createConsole({
+  api,
+  refresh,
+  selectSession: select,
+  showError,
+  unread,
+  onPinWatch: (id) => splitWatch.pin(id),
+});
+const notifier = createNotifier({ read, save, baseTitle: document.title });
+const notifyToggle = $('notify-toggle');
+function renderNotifyToggle() {
+  const { desktop, sound } = notifier.state();
+  notifyToggle.setAttribute('aria-pressed', String(desktop || sound));
+  notifyToggle.title = '后台桌面与声音提醒' + (desktop ? '（已开启）' : sound ? '（仅声音）' : '');
+}
+renderNotifyToggle();
+notifyToggle.onclick = async () => {
+  notifyToggle.disabled = true;
+  const { desktop, sound } = notifier.state();
+  const enabled = !sound && !desktop;
+  if (sound !== enabled) notifier.toggleSound();
+  if (desktop !== enabled) await notifier.toggleDesktop();
+  renderNotifyToggle();
+  notifyToggle.disabled = false;
+};
+
+let notificationState,
+  attention = new Set();
+const backgroundProgress = new Set();
+const backgroundResponses = new Set();
+function updateTitle() {
+  notifier.updateTitle({
+    attentionCount: attention.size,
+    unreadCount: unread.size + backgroundProgress.size,
+  });
+}
+function clearUnread(id) {
+  if (unread.delete(id)) {
+    updateTitle();
+    consoleUI.redrawUnread?.();
+  }
+}
+function checkNotifications(next) {
+  if (notificationState === next && !backgroundResponses.size) return;
+  const items = collectAttentionItems(next);
+  const attentionKey = (item) =>
+    item.kind + ':' + item.id + (item.kind === 'review' ? ':' + item.task.revision : '');
+  const pending = new Set(items.map((item) => item.sessionId));
+  if (notificationState) {
+    for (const item of items) {
+      if (attention.has(attentionKey(item))) continue;
+      notifier.notify({
+        title: { approval: '有待审批的操作', question: '有待回答的问题', review: '任务待验收' }[
+          item.kind
+        ],
+        body: item.title,
+        tag: attentionKey(item),
+        kind: 'attention',
+        onClick: () => {
+          globalInbox.update(notificationState);
+          globalInbox.open(item.sessionId);
+        },
+      });
+    }
+    const priorSessions = new Map(notificationState.sessions.map((s) => [s.id, s]));
+    const priorTasks = new Map(notificationState.tasks.map((t) => [t.id, t.state]));
+    const tasks = new Map(next.tasks.map((t) => [t.sessionId, t]));
+    for (const session of next.sessions) {
+      const { id, status } = session,
+        prior = priorSessions.get(id),
+        task = tasks.get(id);
+      // A short run can start and finish between two conditional state requests.
+      const responded = backgroundResponses.delete(id);
+      if (!prior || pending.has(id)) continue;
+      const error = status === 'error' && prior.status !== 'error';
+      const done =
+        (status === 'idle' &&
+          (responded || ['running', 'waiting'].includes(prior.status)) &&
+          !session.stopped) ||
+        (task?.state === 'completed' && priorTasks.get(task.id) !== 'completed');
+      if (!error && !done) continue;
+      if (document.hidden && !unread.has(id)) backgroundProgress.add(id);
+      notifier.notify({
+        title: error ? '执行出错' : '执行完成',
+        body: task?.title || sessionDisplayTitle(session),
+        tag: 'result:' + id,
+        kind: error ? 'error' : 'done',
+        onClick: () => select(id, task?.id, { tab: 'conversation' }),
+      });
+    }
+  }
+  notificationState = next;
+  attention = new Set(items.map(attentionKey));
+  updateTitle();
+}
+
+function hydrateRunning() {
+  if (document.hidden) return;
+  const running = (id) => state?.sessions.some((s) => s.id === id && s.status === 'running');
+  if (running(selected)) syncPrimaryRun(true);
+  if (splitWatch?.sessionId && running(splitWatch.sessionId))
+    void watchTranscript.hydrateLiveStream().catch(showError);
+}
+
+const globalInbox = createGlobalInbox();
+const watchTranscript = daily && createTranscriptView($('split-watch-messages'), transcriptDeps);
+const splitWatch = daily
+  ? createSplitWatch({
+      api,
+      clearUnread,
+      current: () => state,
+      primary: () => selected,
+      transcript: watchTranscript,
+      select,
+      openInbox: globalInbox.open,
+      sessionDisplayTitle,
+      sendMessage,
+      sending,
+      refresh,
+      renderState,
+      showError,
+    })
+  : undefined;
 let pollTimer,
   pollDelay,
   eventTimer,
@@ -3507,6 +3026,8 @@ function scheduleRefresh(transcript) {
 }
 
 function disconnect() {
+  stateCache = undefined;
+  diffDrawer.close();
   sse.stop();
   clearTimeout(pollTimer);
   clearTimeout(eventTimer);
@@ -3525,21 +3046,50 @@ const sse = createSseClient({
     }
     schedulePoll();
     // Catch up even if the state projection and its ETag did not change.
-    if (status === 'connected') scheduleRefresh(true);
+    if (status === 'connected') {
+      scheduleRefresh(true);
+      hydrateRunning();
+    }
   },
   onEvent(event) {
-    if (
-      event.type === 'transcript_event' &&
-      event.sessionId !== selected &&
-      ['assistant', 'response', 'agent_run'].includes(event.eventType)
-    )
-      consoleUI.markUnread?.(event.sessionId);
-    if (event.type === 'heartbeat' || document.hidden) return;
-    scheduleRefresh(event.type === 'transcript_event' && event.sessionId === selected);
+    if (event.type === 'heartbeat') return;
+    const primary = event.sessionId === selected;
+    const watched = splitWatch?.sessionId && event.sessionId === splitWatch.sessionId;
+    if (event.type === 'stream_delta') {
+      if (document.hidden) return;
+      if (
+        primary &&
+        (!transcriptStage ||
+          transcriptStage === state?.sessions.find((s) => s.id === selected)?.currentStageId)
+      )
+        primaryTranscript.applyStreamDelta(event);
+      if (watched) watchTranscript.applyStreamDelta(event);
+      return;
+    }
+    if (event.type === 'transcript_event') {
+      if (document.hidden && event.eventType === 'response')
+        backgroundResponses.add(event.sessionId);
+      if (
+        !primary &&
+        !watched &&
+        ['assistant', 'response', 'agent_run', 'error'].includes(event.eventType) &&
+        !unread.has(event.sessionId)
+      ) {
+        unread.add(event.sessionId);
+        backgroundProgress.delete(event.sessionId);
+        updateTitle();
+        if (!document.hidden) consoleUI.redrawUnread?.();
+      }
+      if (!document.hidden) {
+        if (primary && !$('workspace').hidden) void primaryTranscript.refresh().catch(showError);
+        if (watched) void watchTranscript.refresh().catch(showError);
+      }
+    }
+    scheduleRefresh(false);
   },
 });
 function reconnect() {
-  if (!token || document.hidden || $('auth-dialog').open) return;
+  if (!token || $('auth-dialog').open) return;
   sse.reconnectNow();
   schedulePoll();
   scheduleRefresh(true);
@@ -3548,6 +3098,10 @@ if (!token) $('auth-dialog').showModal();
 else reconnect();
 window.addEventListener('online', reconnect);
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) disconnect();
-  else reconnect();
+  if (document.hidden || !token || $('auth-dialog').open) return;
+  backgroundProgress.clear();
+  updateTitle();
+  consoleUI.redrawUnread?.();
+  scheduleRefresh(true);
+  hydrateRunning();
 });

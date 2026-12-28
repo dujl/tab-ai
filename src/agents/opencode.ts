@@ -502,8 +502,14 @@ export class OpenCodeAdapter implements AgentAdapter {
             (part.type === 'text' || part.type === 'reasoning') &&
             typeof part.text === 'string' &&
             part.text.length > 0
-          )
+          ) {
             hooks.outputActivity?.();
+            hooks.streamDelta?.({
+              kind: part.type,
+              snapshot: part.text,
+              itemId: typeof part.id === 'string' ? part.id : undefined,
+            });
+          }
           const tool = openCodeTool(event.properties.part);
           if (tool) {
             if (

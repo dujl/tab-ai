@@ -39,6 +39,12 @@ flowchart TD
 ### 核心模块
 
 - `src/web/server.ts` 校验 Host、Origin 和访问令牌，分发健康检查、静态资源和 API 请求。`src/web/routes/*` 按 SSE、接入配置、聊天接续、通道、任务和会话拆分路由。`src/web/http.ts` 统一处理 JSON 请求与响应、`HttpError` 和静态资源。静态资源和 `/api/state` 支持 ETag 条件请求与 gzip 压缩，工作区文件仍按 Range 流式传输。
+- `transcript-view.js` 按会话和运行序号合并 SSE `stream_delta` 与 `GET /api/sessions/:id/live-stream` 快照，按动画帧刷新临时预览。正式记录独立增量加载，工具组和工具项按键原地更新。Markdown 与代码高亮用 DOM 文本节点构造，可复制原文；本地图片经鉴权读取，切换会话时释放对象 URL，网络图片仅展示说明。
+- `diff-drawer.js` 通过 `⌘D` / `Ctrl+D` 打开，按需读取 `/api/sessions/:id/git/status` 和 `diff`。切换会话时取消旧请求，轮次结束后刷新。抽屉与对话工具卡共用 `highlightCode` 展示补丁。提交按路径发送，回滚由服务端先创建安全快照。
+- 工作台创建任务和子任务时通过 `workspaceMode` 选择共享目录或独立 Git Worktree。侧栏结合 `state.workspaceConflicts` 和本地目录统计显示并发写入。抽屉清理工作树前在页内确认，再调用 `git/worktree/remove`。
+- 后台保留 SSE，通过条件请求更新待办和执行结果，暂停对话绘制。回到前台时同步记录与实时快照。`notifications.js` 管理标题计数和可选的桌面及声音提醒。
+- 网页区分已取消和已归档，两者仍按历史记录筛选。`buildContinuationDraft` 继承工作目录和执行者，使用现有创建接口在可用的原父节点下或根层级新建任务。
+- `src/web/public/split-pane.js` 管理工作台分屏偏好、候选会话和状态文字。工作台支持侧栏指定副栏、调整分屏比例、独立停止和按栏清除未读。`app.js` 按会话分发同一条 SSE 连接的通知，两栏各自使用 `transcript-view.js` 维护增量游标、请求取消和滚动位置。对话列表与全局待办抽屉共用 `approval-card.js` 渲染审批风险、脱敏预览、事实和操作。
 - `src/core/manager.ts` 保留 `Manager` 入口。`src/core/manager/` 分别处理 Store 变更与事件订阅、任务节点批量操作、执行策略和交互审批。HTTP 批量接口与单节点操作共用同一套目标校验。
 - `src/core/continuity.ts` 的 `TaskContinuity` 协调聊天接续。`src/core/continuity/` 管理数据结构、授权与可见范围、确认凭据、卡片和通知队列。`ContinuityStore` 复用 Store 的 SQLite 连接与事务。重启时，发送中断的提醒标为未确认，避免重复投递。
 - 四个 IM 适配器通过 `ChannelCapabilities` 声明通道能力。`src/channels/capabilities.ts` 的 `channelCapabilities()` 对未声明能力的通道按方法推断。能力标记描述通道实现，具体请求仍需校验用户和平台权限。

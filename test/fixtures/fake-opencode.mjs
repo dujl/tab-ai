@@ -99,6 +99,27 @@ const server = createServer(async (req, res) => {
     return;
   }
   if (path.endsWith('/message')) {
+    if (mode === 'stream') {
+      for (const [sessionID, type, id, text] of [
+        ['ses_child', 'text', 'a', 'foreign'],
+        ['ses_created', 'reasoning', 'r', 'private'],
+        ['ses_created', 'reasoning', 'r', 'private thought'],
+        ['ses_created', 'text', 'a', 'Visible'],
+        ['ses_created', 'text', 'a', 'Visible result'],
+      ])
+        emit('message.part.updated', { part: { sessionID, type, id, text } });
+      setTimeout(
+        () =>
+          res.end(
+            JSON.stringify({
+              info: { sessionID: 'ses_created' },
+              parts: [{ type: 'text', text: 'Visible result' }],
+            }),
+          ),
+        100,
+      );
+      return;
+    }
     if (mode === 'usage') {
       const info = (id, input, sessionID = 'ses_created', parentID = 'user_current') => ({
         id,
