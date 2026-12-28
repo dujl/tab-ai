@@ -40,6 +40,36 @@ test('a paused task offers continuation but preserves the explicit paused state'
   assert.equal(task.state, 'paused');
 });
 
+test('a stopped waiting task offers resume and disables its composer', async () => {
+  const { composerState, taskRecoveryState } = await module();
+  const session = { status: 'idle', stopped: true };
+  const task = { state: 'waiting' };
+  assert.deepEqual(taskRecoveryState(session, task), {
+    needed: true,
+    canResume: true,
+    action: 'resume',
+    text: '任务已手动停止。点击“继续任务”恢复此任务。',
+  });
+  assert.deepEqual(composerState(session, task), {
+    disabled: true,
+    hint: '任务已暂停，请先继续任务。',
+  });
+
+  for (const unaffected of [
+    { state: 'completed' },
+    { state: 'cancelled' },
+    { state: 'waiting', executionMode: 'interactive' },
+  ]) {
+    const unstoppedSession = { ...session, stopped: false };
+    assert.equal(taskRecoveryState(session, unaffected).needed, false);
+    assert.equal(taskRecoveryState(session, unaffected).canResume, false);
+    assert.deepEqual(
+      composerState(session, unaffected),
+      composerState(unstoppedSession, unaffected),
+    );
+  }
+});
+
 test('a historical shutdown error describes the interrupted turn while ordinary text stays intact', async () => {
   const { taskEventText } = await module();
   assert.match(taskEventText({ type: 'error', text: '服务正在关闭' }), /该轮因服务重启中断/);

@@ -528,6 +528,73 @@ test('old plans and late adapter callbacks cannot appear in the new execution st
   }
 });
 
+test('switching agents keeps a manually stopped task paused until explicit resume', async () => {
+  const f = setup();
+  const run = f.agent.handler;
+  f.agent.handler = async (input) => {
+    await run(input);
+    if (input.session.agent === 'codex')
+      await new Promise<void>((resolve) =>
+        input.signal.addEventListener('abort', () => resolve(), { once: true }),
+      );
+  };
+  try {
+    const source = f.store.create(incoming('', 'alice', '').route, 'codex', f.dir);
+    const task = await f.manager.createTask({
+      sourceSessionId: source.id,
+      key: 'stopped-relay',
+      title: '主任务',
+      objective: '验证接口',
+      workspace: 'default',
+    });
+    const id = task.sessionId!;
+    await until(() => f.agent.inputs.length === 1);
+    f.manager.stop(id);
+    await f.manager.idle();
+    const blocked = f.store.taskRecord(task.id)!;
+    assert.equal(blocked.state, 'blocked');
+    assert.ok(blocked.failure);
+    assert.equal(f.store.get(id)!.stopped, true);
+
+    // Relay permits held work, which explicit resume returns to the pending queue.
+    const queued = '继续核对接口';
+    const job = f.store.enqueueTask(task.id, 'held-work', queued);
+    job.state = 'held';
+    job.holdReason = 'automatic_budget';
+    f.store.saveTaskJob(job);
+
+    const stage = await f.manager.relay.prepare(id, { agent: 'claude', key: 'switch-stopped' });
+    await ready(f, stage.id);
+    await f.manager.relay.confirm(id, stage.id);
+    const paused = f.store.taskRecord(task.id)!;
+    assert.equal(paused.agent, 'claude');
+    assert.equal(paused.state, 'paused');
+    assert.equal(paused.failure, undefined);
+    const archived = f.store.events(id).find((event) => event.type === 'task_failure_archived');
+    assert.ok(archived);
+    assert.deepEqual(JSON.parse(archived.text), {
+      reason: 'agent-stage-changed',
+      failure: blocked.failure,
+    });
+    f.manager.tasks.kick();
+    await f.manager.idle();
+    assert.equal(f.store.get(id)!.stopped, true);
+    assert.equal(
+      f.store.taskJobsByTask(task.id, ['held']).some((j) => j.id === job.id),
+      true,
+    );
+    assert.equal(f.agent.inputs.length, 1);
+
+    f.manager.tasks.resume(task.id);
+    assert.equal(f.store.get(id)!.stopped, undefined);
+    await until(() => f.store.taskJobsByTask(task.id, ['done']).some((j) => j.id === job.id));
+    const resumed = f.agent.inputs.find((input) => input.text.includes(queued));
+    assert.equal(resumed?.session.agent, 'claude');
+  } finally {
+    await f.cleanup();
+  }
+});
+
 test('activation failure retains queued messages until an explicit recovery decision', async () => {
   const f = setup();
   let reject!: (error: Error) => void;

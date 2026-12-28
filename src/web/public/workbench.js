@@ -1139,7 +1139,14 @@ export function composerState(session, task, requests = [], now = Date.now(), ca
   if (session.status === 'closed') return disabled('取消归档后可重新打开会话。');
   if (session.status === 'detached') return disabled('终端接管中，请先交回会话。');
   const recovery = taskRecoveryState(session, task);
-  if (task?.state === 'paused' && !['model', 'reconcile'].includes(recovery.action))
+  if (
+    (task?.state === 'paused' ||
+      (session.stopped &&
+        task &&
+        task.executionMode !== 'interactive' &&
+        !['blocked', 'completed', 'cancelled'].includes(task.state))) &&
+    !['model', 'reconcile'].includes(recovery.action)
+  )
     return disabled('任务已暂停，请先继续任务。');
   if (session.pendingInitialTask !== undefined) return disabled('请先确认并开始首条要求。');
   if (
@@ -1201,8 +1208,11 @@ export function acceptanceNeedsUser(task) {
 }
 
 export function taskRecoveryState(session, task) {
+  const stopped = !!session?.stopped && !['completed', 'cancelled'].includes(task?.state);
   const needed =
-    !!task && task.executionMode !== 'interactive' && ['blocked', 'paused'].includes(task.state);
+    !!task &&
+    task.executionMode !== 'interactive' &&
+    (['blocked', 'paused'].includes(task.state) || stopped);
   const canResume =
     needed &&
     !!session &&
@@ -1214,9 +1224,11 @@ export function taskRecoveryState(session, task) {
     text =
       task.state === 'paused'
         ? '任务已暂停。点击“继续任务”恢复此任务。'
-        : session?.status === 'interrupted'
-          ? '上轮已中断。点击“继续任务”开启新轮，先核对已有进度；保留的未执行补充会进入原任务。'
-          : '上轮未完成。核对执行记录后，可点击“继续任务”继续此任务。';
+        : task.state !== 'blocked'
+          ? '任务已手动停止。点击“继续任务”恢复此任务。'
+          : session?.status === 'interrupted'
+            ? '上轮已中断。点击“继续任务”开启新轮，先核对已有进度；保留的未执行补充会进入原任务。'
+            : '上轮未完成。核对执行记录后，可点击“继续任务”继续此任务。';
     if (session?.status === 'closed')
       text = '取消归档会重新打开会话。需要继续执行时，再点击“继续任务”。';
     if (session?.status === 'detached') text = '请先从原生终端交回会话，再点击“继续任务”。';

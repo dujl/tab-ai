@@ -2083,7 +2083,7 @@ export function createConsole({
           );
         // Use the conversation's recovery controls so diagnostics and evidence
         // requirements are the same whichever tab the user started from.
-        if (task.state === 'blocked' || task.state === 'paused') {
+        if (task.state === 'blocked' || task.state === 'paused' || n.session?.stopped) {
           if (n.session && n.displayState !== 'active')
             actions.append(button('查看恢复操作', () => choose(n, true)));
         } else if (n.displayState !== 'paused') {

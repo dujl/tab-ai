@@ -369,7 +369,7 @@ export class AgentRelay {
         );
         delete task.failure;
         delete task.error;
-        if (task.state === 'blocked') task.state = 'waiting';
+        if (task.state === 'blocked') task.state = session.stopped ? 'paused' : 'waiting';
       }
       this.store.saveTask(task);
     }
