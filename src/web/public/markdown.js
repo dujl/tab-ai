@@ -1,6 +1,7 @@
 import { copyWithFeedback } from './task-structure.js';
 import { highlightCode } from './syntax-highlight.js';
-import { Lexer } from './vendor/marked-15.0.12.js';
+import { isMathEnvironment, renderMath } from './math-render.js';
+import { Marked, Tokenizer } from './vendor/marked-15.0.12.js';
 
 export { copyWithFeedback };
 
@@ -10,6 +11,146 @@ const MAX_SOURCE_LENGTH = 200_000;
 const MAX_TOKENS = 20_000;
 const MAX_DEPTH = 32;
 const ENTITY = /&(?:#(?:x[\da-f]+|\d+)|[a-z][a-z\d]+);/gi;
+
+const BLOCK_MATH_OPEN = /^ {0,3}(\\\[|\$\$|\\begin[ \t]*\{([a-zA-Z]+\*?)\})/;
+const INLINE_MATH_OPEN = /\\(?:\(|\[)|\$\$?/;
+const MATH_CLOSE = new Map([
+  ['\\(', '\\)'],
+  ['\\[', '\\]'],
+  ['$$', '$$'],
+  ['$', '$'],
+]);
+
+function escapedAt(src, index) {
+  let start = index;
+  while (start > 0 && src[start - 1] === '\\') start--;
+  return (index - start) % 2 === 1;
+}
+
+function delimitedMath(src, open, start) {
+  const close = MATH_CLOSE.get(open);
+  if (open === '$' && (!src[start] || /\s/.test(src[start]))) return;
+  const candidates = /\\[()[\]]|\$+|\x60|\n[ \t]*\n/g;
+  candidates.lastIndex = start;
+  let match;
+  while ((match = candidates.exec(src))) {
+    const { index, 0: delimiter } = match;
+    if (escapedAt(src, index)) continue;
+    if (delimiter === close) {
+      const text = src.slice(start, index);
+      const end = index + close.length;
+      if (!text.trim()) return;
+      if (open === '$') {
+        if (/[\s\\]/.test(src[index - 1]) || /\d/.test(src[end] ?? '')) return;
+        // A second shell variable can follow a path separator or punctuation.
+        if (/^[A-Za-z_]\w*[/.:=\-]/.test(text) && /[A-Za-z_]/.test(src[end] ?? '')) return;
+      }
+      return { text, end };
+    }
+    if (delimiter === open || (open === '$' && /^(?:\x60|\n|\$)/.test(delimiter))) return;
+  }
+}
+
+// Scan nested environments once per search. An unfinished environment can
+// still contain a complete inner one in a streamed reply.
+function* mathEnvironments(src, start) {
+  const commands = /\\(begin|end)[ \t]*\{([a-zA-Z]+\*?)\}|\\[^\n]|%[^\n]*/g;
+  commands.lastIndex = start;
+  const stack = [];
+  let match;
+  while ((match = commands.exec(src))) {
+    if (match[1] === 'begin') stack.push({ name: match[2], start: match.index });
+    else if (match[1] === 'end') {
+      const open = stack.pop();
+      if (open?.name === match[2]) yield [open.start, commands.lastIndex];
+      else stack.length = 0;
+    }
+  }
+}
+
+function standaloneMath(src, start, end, text) {
+  const lineEnd = /^[ \t]*(?:\n+|$)/.exec(src.slice(end));
+  if (!lineEnd) return;
+  return { type: 'mathBlock', raw: src.slice(start, end + lineEnd[0].length), text };
+}
+
+function mathBlock(src) {
+  const open = BLOCK_MATH_OPEN.exec(src);
+  if (!open) return;
+  if (open[2]) {
+    if (!isMathEnvironment(open[2])) return;
+    const start = open[0].indexOf('\\');
+    for (const [begin, end] of mathEnvironments(src, start)) {
+      if (begin === start) return standaloneMath(src, 0, end, src.slice(start, end));
+    }
+    return;
+  }
+  const match = delimitedMath(src, open[1], open[0].length);
+  if (match) return standaloneMath(src, 0, match.end, match.text);
+}
+
+function findMathBlock(src, before = Infinity) {
+  const candidates = /\n(?= {0,3}(?:\\\[|\$\$|\\begin[ \t]*\{))/g;
+  let environments;
+  let match;
+  while ((match = candidates.exec(src)) && match.index < before) {
+    const start = match.index + 1;
+    const tail = src.slice(start);
+    const open = BLOCK_MATH_OPEN.exec(tail);
+    if (!open) continue;
+    if (open[2]) {
+      if (!isMathEnvironment(open[2])) continue;
+      const begin = start + open[0].indexOf('\\');
+      environments ??= new Map(mathEnvironments(src, begin));
+      const end = environments.get(begin);
+      if (end !== undefined && standaloneMath(src, start, end, '')) return start;
+    } else if (mathBlock(tail)) return start;
+  }
+}
+
+const mathBlockExtension = {
+  name: 'mathBlock',
+  level: 'block',
+  start: findMathBlock,
+  tokenizer: mathBlock,
+};
+
+const mathInlineExtension = {
+  name: 'mathInline',
+  level: 'inline',
+  start(src) {
+    return src.search(INLINE_MATH_OPEN);
+  },
+  tokenizer(src, tokens) {
+    const open = INLINE_MATH_OPEN.exec(src);
+    if (open?.index !== 0) return;
+    const previous = tokens.at(-1)?.raw;
+    if (open[0] === '$' && (src.startsWith('$$') || /[\\$]$/.test(previous ?? ''))) return;
+    const match = delimitedMath(src, open[0], open[0].length);
+    if (match) {
+      return {
+        type: 'mathInline',
+        raw: src.slice(0, match.end),
+        text: match.text,
+        display: !['$', '\\('].includes(open[0]),
+      };
+    }
+  },
+};
+
+const markdownLexer = new Marked({
+  gfm: true,
+  breaks: false,
+  extensions: [mathBlockExtension, mathInlineExtension],
+  tokenizer: {
+    lheading(src) {
+      // Marked checks for Setext headings before it calls the block start hook.
+      const heading = this.rules.block.lheading.exec(src);
+      if (!heading || findMathBlock(src, heading[1].length) !== undefined) return;
+      return Tokenizer.prototype.lheading.call(this, src);
+    },
+  },
+});
 
 /**
  * Render Markdown into one existing element, synchronously. The caller retains
@@ -114,6 +255,13 @@ export function renderMarkdown(target, text, { onFileLink, onCopyCode, onLocalIm
           node = element(token.type);
           inline(node, token.tokens, depth + 1);
           break;
+        case 'mathInline':
+          node = element('span');
+          node.classList.add('markdown-math-inline');
+          if (token.display) node.classList.add('markdown-math-display');
+          node.setAttribute('data-tex', token.text);
+          node.append(renderMath(document, token.text, token.display));
+          break;
         case 'codespan':
           node = element('code', token.text);
           break;
@@ -192,6 +340,25 @@ export function renderMarkdown(target, text, { onFileLink, onCopyCode, onLocalIm
           if (token.tokens) inline(parent, token.tokens, depth + 1);
           else parent.append(document.createTextNode(decode(token.text)));
           continue;
+        case 'mathBlock': {
+          node = element('div');
+          node.classList.add('markdown-math-block');
+          node.setAttribute('data-tex', token.text);
+          const scroll = element('div');
+          scroll.classList.add('markdown-math-scroll');
+          scroll.append(renderMath(document, token.text, true));
+          node.append(scroll);
+          if (typeof onCopyCode === 'function') {
+            const copy = element('button', '复制 LaTeX');
+            copy.classList.add('math-copy');
+            copy.setAttribute('type', 'button');
+            copy.addEventListener('click', () =>
+              copyWithFeedback(onCopyCode, token.text, copy, '复制 LaTeX'),
+            );
+            node.append(copy);
+          }
+          break;
+        }
         case 'code': {
           node = element('pre');
           const code = element('code'),
@@ -281,7 +448,7 @@ export function renderMarkdown(target, text, { onFileLink, onCopyCode, onLocalIm
   try {
     if (source.length > MAX_SOURCE_LENGTH) throw new Error('Markdown source limit reached');
     const fragment = document.createDocumentFragment();
-    blocks(fragment, Lexer.lex(source, { gfm: true, breaks: false }), 0);
+    blocks(fragment, markdownLexer.lexer(source), 0);
     target.replaceChildren(fragment);
   } catch {
     target.classList.add('markdown-fallback');

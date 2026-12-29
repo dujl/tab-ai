@@ -16,6 +16,7 @@
     "src/web/public/diff-drawer.js",
     "src/web/public/scripts-drawer.js",
     "src/web/public/syntax-highlight.js",
+    "src/web/public/math-render.js",
     "src/web/public/notifications.js",
     "src/web/public/split-pane.js",
     "src/web/public/usage-analytics.js",

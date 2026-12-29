@@ -35,6 +35,7 @@ const publicFiles = new Map([
   ['/scripts-drawer.js', 'scripts-drawer.js'],
   ['/action-dialog.js', 'action-dialog.js'],
   ['/markdown.js', 'markdown.js'],
+  ['/math-render.js', 'math-render.js'],
   ['/syntax-highlight.js', 'syntax-highlight.js'],
   ['/notifications.js', 'notifications.js'],
   ['/markdown.css', 'markdown.css'],

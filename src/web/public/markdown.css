@@ -212,3 +212,93 @@
   object-fit: contain;
   border-radius: 7px;
 }
+
+.markdown-body math {
+  font-family: 'STIX Two Math', 'Cambria Math', 'Latin Modern Math', 'Noto Sans Math', math;
+  white-space: nowrap;
+  overflow-wrap: normal;
+}
+.markdown-body math[display='block'] {
+  math-style: normal;
+}
+.markdown-body math[display='inline'] {
+  math-style: compact;
+}
+.markdown-math-block {
+  position: relative;
+  margin: 0.75em 0;
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--rail);
+}
+.markdown-math-scroll,
+.markdown-math-inline.markdown-math-display {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  padding: 0.85em 1.05em;
+}
+.markdown-math-scroll math,
+.markdown-math-display math {
+  inline-size: max-content;
+  min-inline-size: 100%;
+}
+.markdown-math-block:has(.math-copy) .markdown-math-scroll {
+  padding: 1.45em 1.05em 0.95em;
+}
+.markdown-math-inline {
+  white-space: nowrap;
+}
+.markdown-math-block .math-copy {
+  position: absolute;
+  inset-block-start: 4px;
+  inset-inline-end: 6px;
+  padding: 2px 7px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: var(--rail);
+  color: var(--muted);
+  font-size: 0.75rem;
+  cursor: pointer;
+  opacity: 0;
+}
+.markdown-math-block:hover .math-copy,
+.markdown-math-block .math-copy:focus-visible {
+  opacity: 1;
+}
+.markdown-math-block .math-copy:hover,
+.markdown-math-block .math-copy:focus-visible {
+  border-color: var(--line);
+  color: var(--accent);
+}
+.markdown-math-block .math-copy:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+@media (hover: none) {
+  .markdown-math-block .math-copy {
+    opacity: 1;
+  }
+}
+.markdown-math-fallback {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.math-negative-space {
+  margin-inline-start: -0.167em;
+}
+.math-boxed {
+  border: 1px solid currentColor;
+  border-radius: 2px;
+  padding: 0.15em 0.25em;
+}
+.math-cases mtd {
+  padding-inline: 0.25em 0.6em;
+}
+.math-cell-l {
+  text-align: left;
+}
+.math-cell-r {
+  text-align: right;
+}
