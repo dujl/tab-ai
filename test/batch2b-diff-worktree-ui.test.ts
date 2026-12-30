@@ -19,7 +19,7 @@ import {
 } from '../src/web/public/workbench-extras.js';
 import { createDashboard } from '../src/web/server.js';
 import { fixture } from './helpers.js';
-import { diffControlIds, doc, node } from './dashboard-dom.js';
+import { analyticsControlIds, diffControlIds, doc, node } from './dashboard-dom.js';
 
 const first = `diff --git a/a.txt b/a.txt
 --- a/a.txt
@@ -269,7 +269,7 @@ test('all 353 prior IDs remain intact and each new control is unique', () => {
   );
   const original = new Set(ids);
   assert.equal(original.size, ids.length);
-  for (const id of diffControlIds) assert.ok(original.delete(id), id);
+  for (const id of [...diffControlIds, ...analyticsControlIds]) assert.ok(original.delete(id), id);
   assert.equal(original.size, 353);
   assert.equal(
     createHash('sha256')

@@ -773,7 +773,23 @@ export function taskTabs(daily) {
   ];
 }
 
-export function createConsole({ api, refresh, selectSession, showError, onPinWatch, unread }) {
+const pages = ['overview', 'agents', 'bots', 'analytics'];
+export function dashboardView(pathname, params) {
+  const requested = params.get('view') || (pathname === '/analytics' ? 'analytics' : 'tasks');
+  return pages.includes(requested) ? requested : 'tasks';
+}
+
+export function createConsole({
+  api,
+  apiBlob,
+  triggerBlobDownload,
+  restoreSelection,
+  refresh,
+  selectSession,
+  showError,
+  onPinWatch,
+  unread,
+}) {
   const daily = location.pathname === '/work';
   const tabs = taskTabs(daily);
   const pending = pendingReviews(),
@@ -787,13 +803,39 @@ export function createConsole({ api, refresh, selectSession, showError, onPinWat
   let state,
     inbox,
     tree = { nodes: new Map(), roots: [] },
-    view = initial.get('view') || 'tasks',
+    view = dashboardView(location.pathname, initial),
     selectedKey = initial.get('node') || '',
     focusKey = initial.get('focus') || '',
     tab = normalizeTab(initial.get('tab')),
     mode = treeMode(initial.get('tree'));
-  if (view === 'sessions') view = 'tasks';
-  if (!['tasks', 'overview', 'agents', 'bots'].includes(view)) view = 'tasks';
+  let analyticsUI,
+    analyticsLoading = false;
+  async function syncAnalytics() {
+    if (view !== 'analytics') {
+      analyticsUI?.deactivate();
+      return;
+    }
+    if (analyticsLoading) return;
+    if (!analyticsUI) {
+      analyticsLoading = true;
+      try {
+        const { createUsageAnalytics } = await import('./usage-analytics.js');
+        analyticsUI = createUsageAnalytics({
+          api,
+          apiBlob,
+          triggerBlobDownload,
+          openSession: selectSession,
+          showError,
+        });
+      } catch (error) {
+        showError(error);
+        return;
+      } finally {
+        analyticsLoading = false;
+      }
+    }
+    if (view === 'analytics') await analyticsUI.activate();
+  }
   let pendingKey = '',
     query = '',
     botFilter = '',
@@ -987,6 +1029,7 @@ export function createConsole({ api, refresh, selectSession, showError, onPinWat
   if (work && !selectedKey) selectedKey = work.lastKey();
   function remember(push = false) {
     const url = new URL(location.href);
+    if (url.pathname === '/analytics' && view !== 'analytics') url.pathname = '/';
     url.searchParams.set('view', view);
     if (selectedKey) url.searchParams.set('node', selectedKey);
     if (focusKey) url.searchParams.set('focus', focusKey);
@@ -1096,7 +1139,8 @@ export function createConsole({ api, refresh, selectSession, showError, onPinWat
       b.classList.toggle('active', b.dataset.view === view);
       b.setAttribute('aria-current', b.dataset.view === view ? 'page' : 'false');
     }
-    for (const name of ['overview', 'agents', 'bots']) $(`${name}-page`).hidden = view !== name;
+    for (const name of pages) $(`${name}-page`).hidden = view !== name;
+    void syncAnalytics();
     const n = tree.nodes.get(selectedKey),
       isTaskView = view === 'tasks';
     const plansAvailable =
@@ -1148,6 +1192,7 @@ export function createConsole({ api, refresh, selectSession, showError, onPinWat
         agents: 'Agents',
         bots: 'Bots',
         overview: 'Overview',
+        analytics: 'Analytics',
       }[view];
       $('subtitle').textContent =
         view === 'agents'
@@ -1156,7 +1201,9 @@ export function createConsole({ api, refresh, selectSession, showError, onPinWat
             ? '管理机器人接入、授权与群行为模式。'
             : view === 'overview'
               ? '查看任务进度，处理审批和提问。'
-              : '管理会话、执行状态和交付记录。';
+              : view === 'analytics'
+                ? '对比任务用量、缓存效率与运行趋势。'
+                : '管理会话、执行状态和交付记录。';
     }
     const options = JSON.stringify(state.channels.map((c) => [c.id, c.displayName]));
     if (bot.dataset.signature !== options) {
@@ -2464,14 +2511,14 @@ export function createConsole({ api, refresh, selectSession, showError, onPinWat
   }
   window.addEventListener('popstate', () => {
     const url = new URLSearchParams(location.search);
-    view = url.get('view') === 'sessions' ? 'tasks' : url.get('view') || 'tasks';
+    view = dashboardView(location.pathname, url);
     selectedKey = url.get('node') || '';
     focusKey = url.get('focus') || '';
     tab = normalizeTab(url.get('tab'));
     mode = treeMode(url.get('tree'));
     treeSignature = '';
     detailSignature = '';
-    void refresh();
+    restoreSelection();
   });
   function renderBots() {
     const counts = state.channels.map((c) => [
@@ -2715,6 +2762,7 @@ export function createConsole({ api, refresh, selectSession, showError, onPinWat
         throw Error('当前任务已变化，请重新选择。');
       work.create(parent, undefined, { childDraft: draft });
     },
+    deactivateAnalytics: () => analyticsUI?.deactivate(),
     clearPendingReviews: pending.clear,
     pendingInteractions: () => inbox?.branches.get(selectedKey)?.requests ?? [],
   };

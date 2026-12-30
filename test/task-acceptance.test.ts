@@ -565,11 +565,14 @@ test('service restart reconnects an interrupted acceptance without replaying chi
 
 test('a report-producing turn that times out cannot enter automatic acceptance', async () => {
   const f = fixture();
-  f.config.turnTimeoutMs = 80;
   f.agent.handler = async (run) => {
     const task = f.manager.tasks.forSession(run.session.id)!;
     if (!task.parentId) {
-      if (run.text.startsWith('任务：')) await f.manager.tasks.createChild(run.session.id, child());
+      if (run.text.startsWith('任务：')) {
+        // Apply the tight timeout only to the child turn so slow CI runners do not time out parent createChild().
+        f.config.turnTimeoutMs = 150;
+        await f.manager.tasks.createChild(run.session.id, child());
+      }
     } else {
       f.manager.tasks.report(run.session.id, result('premature'));
       await new Promise<void>((r) =>

@@ -62,7 +62,18 @@ test('root/children auto scheduling keeps native sessions and task inputs indepe
   };
   try {
     const t = await root(f);
-    await until(() => f.manager.tasks.tree(t).filter((c) => c.state === 'review').length === 2);
+    await until(
+      () =>
+        f.manager.tasks
+          .tree(t)
+          .filter(
+            (c) =>
+              c.state === 'review' &&
+              c.sessionId &&
+              f.store.get(c.sessionId)?.status === 'idle' &&
+              f.store.reports.task(c.id, c.revision)?.state === 'ready',
+          ).length === 2,
+    );
     await f.manager.idle();
     const a = f.manager.tasks.tree(t).find((c) => c.title === 'A')!;
     await f.manager.receive({ ...incoming('/tab report send'), route: a.route });

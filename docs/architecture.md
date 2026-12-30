@@ -40,6 +40,7 @@ flowchart TD
 
 - `src/web/server.ts` 校验 Host、Origin 和访问令牌，分发健康检查、静态资源和 API 请求。`src/web/routes/*` 按 SSE、接入配置、聊天接续、通道、任务和会话拆分路由。`src/web/http.ts` 统一处理 JSON 请求与响应、`HttpError` 和静态资源。静态资源和 `/api/state` 支持 ETag 条件请求与 gzip 压缩，工作区文件仍按 Range 流式传输。
 - `transcript-view.js` 按会话和运行序号合并 SSE `stream_delta` 与 `GET /api/sessions/:id/live-stream` 快照，按动画帧刷新临时预览。正式记录独立增量加载，工具组和工具项按键原地更新。Markdown 与代码高亮用 DOM 文本节点构造，可复制原文；本地图片经鉴权读取，切换会话时释放对象 URL，网络图片仅展示说明。
+- `/analytics` 与顶栏 **Analytics** 共用 `usage-analytics.js`，进入视图时按需加载。认证接口 `/api/analytics/usage` 由 `src/core/usage-analytics.ts` 聚合用量账本，按 UTC 时段和 Agent 提供趋势数据。前端以 SVG 绘图，切换筛选或离开时取消旧请求。`/sessions/:id` 子路由按时间范围提供会话明细，`/export` 子路由按全局筛选导出 CSV 或 JSON。
 - `diff-drawer.js` 通过 `⌘D` / `Ctrl+D` 打开，按需读取 `/api/sessions/:id/git/status` 和 `diff`。切换会话时取消旧请求，轮次结束后刷新。抽屉与对话工具卡共用 `highlightCode` 展示补丁。提交按路径发送，回滚由服务端先创建安全快照。
 - 工作台创建任务和子任务时通过 `workspaceMode` 选择共享目录或独立 Git Worktree。侧栏结合 `state.workspaceConflicts` 和本地目录统计显示并发写入。抽屉清理工作树前在页内确认，再调用 `git/worktree/remove`。
 - 后台保留 SSE，通过条件请求更新待办和执行结果，暂停对话绘制。回到前台时同步记录与实时快照。`notifications.js` 管理标题计数和可选的桌面及声音提醒。

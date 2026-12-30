@@ -95,3 +95,17 @@ export const diffControlIds = `
 `
   .trim()
   .split(/\s+/);
+
+export const analyticsControlIds = `
+  analytics-page analytics-refresh analytics-export-csv
+  analytics-export-json analytics-range analytics-agent
+  analytics-model analytics-workspace analytics-status
+  analytics-status-bar analytics-report analytics-kpis
+  analytics-insights analytics-trend-metric analytics-trend-chart
+  analytics-trend-legend analytics-agent-bars analytics-agent-table
+  analytics-rank-tabs analytics-rank-body analytics-drilldown
+  analytics-drilldown-title analytics-drilldown-open analytics-drilldown-close
+  analytics-drilldown-body
+`
+  .trim()
+  .split(/\s+/);

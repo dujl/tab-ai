@@ -10,6 +10,7 @@ import {
   type RouteHandler,
   type StateCache,
 } from './http.js';
+import { handleAnalyticsRoutes } from './routes/analytics.js';
 import { handleChannelRoutes, handleHealthz } from './routes/channels.js';
 import { handleContinuityRoutes } from './routes/continuity.js';
 import { handleGitRoutes } from './routes/git.js';
@@ -22,6 +23,9 @@ const publicDirUrl = new URL('./public/', import.meta.url);
 const publicFiles = new Map([
   ['/', 'index.html'],
   ['/work', 'index.html'],
+  ['/analytics', 'index.html'],
+  ['/usage-analytics.js', 'usage-analytics.js'],
+  ['/usage-analytics.css', 'usage-analytics.css'],
   ['/split-pane.js', 'split-pane.js'],
   ['/approval-card.js', 'approval-card.js'],
   ['/transcript-view.js', 'transcript-view.js'],
@@ -74,6 +78,7 @@ export function createDashboard(
   );
   const routes: RouteHandler[] = [
     streams.handle,
+    handleAnalyticsRoutes,
     handleSetupRoutes,
     handleContinuityRoutes,
     handleChannelRoutes,

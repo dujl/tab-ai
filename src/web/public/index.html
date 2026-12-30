@@ -10,6 +10,7 @@
     <link rel="stylesheet" href="/style.css" />
     <link rel="stylesheet" href="/markdown.css" />
     <link rel="stylesheet" href="/workbench.css" />
+    <link rel="stylesheet" href="/usage-analytics.css" />
   </head>
   <body>
     <div class="appbar">
@@ -33,6 +34,12 @@
             <path d="M2 12h5l3-8 4 16 3-8h5" />
           </svg>
           <span id="overview-label">Overview</span><span id="activity-count" hidden></span>
+        </button>
+        <button type="button" data-view="analytics" title="Token 消耗分析">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M3 21h18M6 17v-6m6 6V3m6 14V7" />
+          </svg>
+          Analytics
         </button>
         <button type="button" data-view="agents" title="执行者">
           <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -318,6 +325,106 @@
           <p id="agent-plans-note" class="footnote" role="status"></p>
           <div id="agent-plans-list"></div>
           <button id="agent-plans-more" type="button" hidden>加载更早计划</button>
+        </section>
+        <section id="analytics-page" class="page analytics-page" hidden>
+          <div class="usage-heading">
+            <h2>Token 消耗分析</h2>
+            <div class="usage-actions">
+              <button type="button" id="analytics-refresh" class="primary">刷新</button>
+              <button type="button" id="analytics-export-csv">导出 CSV</button>
+              <button type="button" id="analytics-export-json">导出 JSON</button>
+            </div>
+          </div>
+          <div class="usage-filters">
+            <label
+              >时间范围<select id="analytics-range">
+                <option value="24h">最近 24 小时</option>
+                <option value="7d" selected>最近 7 天</option>
+                <option value="30d">最近 30 天</option>
+                <option value="all">全部时间</option>
+              </select></label
+            >
+            <label
+              >Agent<select id="analytics-agent">
+                <option value="">全部 Agent</option>
+              </select></label
+            >
+            <label
+              >实际模型<select id="analytics-model">
+                <option value="">全部模型</option>
+              </select></label
+            >
+            <label
+              >工作目录<select id="analytics-workspace">
+                <option value="">全部目录</option>
+              </select></label
+            >
+            <label
+              >运行状态<select id="analytics-status">
+                <option value="all">全部状态</option>
+                <option value="completed">已完成</option>
+                <option value="wasted">失败 / 中断</option>
+              </select></label
+            >
+          </div>
+          <div id="analytics-status-bar" role="status"></div>
+          <div id="analytics-report" class="usage-report" hidden>
+            <div id="analytics-kpis" class="usage-kpis"></div>
+            <section class="usage-panel">
+              <h3>工作流优化建议</h3>
+              <div id="analytics-insights" class="usage-insights"></div>
+            </section>
+            <div class="usage-charts">
+              <section class="usage-panel">
+                <div class="usage-heading">
+                  <h3>消耗趋势 · UTC</h3>
+                  <select id="analytics-trend-metric" aria-label="趋势指标">
+                    <option value="totalTokens">总 Token</option>
+                    <option value="uncachedInputTokens">净新增输入</option>
+                    <option value="outputTokens">输出</option>
+                    <option value="wastedTokens">失败浪费</option>
+                    <option value="runs">轮次</option>
+                  </select>
+                </div>
+                <div id="analytics-trend-chart"></div>
+                <div id="analytics-trend-legend" class="usage-legend"></div>
+              </section>
+              <section class="usage-panel">
+                <h3>Agent 与模型</h3>
+                <div id="analytics-agent-bars"></div>
+                <div id="analytics-agent-table" class="usage-scroll"></div>
+              </section>
+            </div>
+            <section class="usage-panel">
+              <div id="analytics-rank-tabs" role="group" aria-label="排行方式">
+                <button type="button" data-rank="rootTasks" aria-pressed="true">
+                  按任务树汇总
+                </button>
+                <button type="button" data-rank="topSessions" aria-pressed="false">
+                  按单会话排行
+                </button>
+                <button type="button" data-rank="byWorkspace" aria-pressed="false">
+                  按工作目录
+                </button>
+                <button type="button" data-rank="outlierRuns" aria-pressed="false">
+                  单轮异常 Top 20
+                </button>
+              </div>
+              <div id="analytics-rank-body" class="usage-scroll"></div>
+            </section>
+          </div>
+          <dialog id="analytics-drilldown" aria-labelledby="analytics-drilldown-title">
+            <div class="usage-heading">
+              <h2 id="analytics-drilldown-title">会话用量</h2>
+              <div class="usage-actions">
+                <button type="button" id="analytics-drilldown-open" class="primary">
+                  在工作台打开 ↗
+                </button>
+                <button type="button" id="analytics-drilldown-close">关闭</button>
+              </div>
+            </div>
+            <div id="analytics-drilldown-body"></div>
+          </dialog>
         </section>
         <section id="agents-page" hidden>
           <div class="panel-heading">

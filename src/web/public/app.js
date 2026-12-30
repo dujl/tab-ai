@@ -458,6 +458,9 @@ function setSelected(id) {
 function select(id, taskId, options) {
   setSelected(id);
   consoleUI.activate(id, taskId, options);
+  renderSelection();
+}
+function renderSelection() {
   if (state) {
     renderState();
     renderInteractions();
@@ -2878,8 +2881,15 @@ const diffDrawer = createDiffDrawer({
 const unread = new Set();
 const consoleUI = createConsole({
   api,
+  apiBlob,
+  triggerBlobDownload,
   refresh,
   selectSession: select,
+  restoreSelection() {
+    // A conditional /state refresh can return 304 after Back or Forward.
+    if (state) setSelected(consoleUI.sync(state));
+    renderSelection();
+  },
   showError,
   unread,
   onPinWatch: (id) => splitWatch.pin(id),
@@ -3027,6 +3037,7 @@ function scheduleRefresh(transcript) {
 
 function disconnect() {
   stateCache = undefined;
+  consoleUI.deactivateAnalytics();
   diffDrawer.close();
   sse.stop();
   clearTimeout(pollTimer);

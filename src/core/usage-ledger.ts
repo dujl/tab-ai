@@ -8,6 +8,7 @@ const fields = [
   'cacheWriteInputTokens',
   'reasoningOutputTokens',
 ] as const;
+const tokenFields = [...fields, 'totalTokens'] as const;
 type Field = (typeof fields)[number];
 type Counters = Record<Field, { value: number; missing: number }>;
 export interface UsageRun {
@@ -29,6 +30,35 @@ export interface UsageRun {
   fresh: boolean;
   counterReset?: boolean;
   authoritative?: boolean;
+}
+interface UsageRange {
+  since?: number;
+  until?: number;
+  limit?: number;
+}
+function validSnapshot(run: UsageRun): boolean {
+  const value = run?.value;
+  return (
+    typeof run?.sessionId === 'string' &&
+    typeof run.runId === 'string' &&
+    typeof run.agent === 'string' &&
+    typeof run.partial === 'boolean' &&
+    (run.kind === 'turn' || run.kind === 'compact') &&
+    ['running', 'completed', 'failed', 'interrupted'].includes(run.status) &&
+    Number.isSafeInteger(run.startedAt) &&
+    Math.abs(run.startedAt) <= 8640000000000000 &&
+    (run.endedAt === undefined || Number.isSafeInteger(run.endedAt)) &&
+    (run.actualModel === undefined || typeof run.actualModel === 'string') &&
+    (run.stageId === undefined || typeof run.stageId === 'string') &&
+    (value === undefined ||
+      (value !== null &&
+        typeof value === 'object' &&
+        !Array.isArray(value) &&
+        tokenFields.every((key) => {
+          const n = value[key];
+          return n === undefined || (Number.isSafeInteger(n) && n >= 0);
+        })))
+  );
 }
 export interface UsageSummary {
   agent: AgentKind;
@@ -82,14 +112,14 @@ const zero = (): TokenBreakdown => ({
 });
 export function addUsage(a: TokenBreakdown, b: TokenBreakdown): TokenBreakdown {
   const result = {} as TokenBreakdown;
-  for (const key of [...fields, 'totalTokens'] as const) {
+  for (const key of tokenFields) {
     if (a[key] !== undefined && b[key] !== undefined) result[key] = a[key]! + b[key]!;
   }
   return result;
 }
 function delta(a: TokenBreakdown, b: TokenBreakdown): TokenBreakdown | undefined {
   const result = {} as TokenBreakdown;
-  for (const key of [...fields, 'totalTokens'] as const) {
+  for (const key of tokenFields) {
     if (a[key] === undefined || b[key] === undefined) continue;
     if (a[key]! < b[key]!) return;
     result[key] = a[key]! - b[key]!;
@@ -119,7 +149,48 @@ export class UsageLedger {
   ) {
     db.exec(`CREATE TABLE IF NOT EXISTS usage_runs (session_id TEXT NOT NULL, run_id TEXT NOT NULL, started_at INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(session_id,run_id));
       CREATE INDEX IF NOT EXISTS usage_runs_page ON usage_runs(session_id,started_at,run_id);
+      CREATE INDEX IF NOT EXISTS usage_runs_started_at ON usage_runs(started_at DESC, session_id);
       CREATE TABLE IF NOT EXISTS usage_samples (session_id TEXT NOT NULL, run_id TEXT NOT NULL, sample_id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(session_id,run_id,sample_id));`);
+  }
+  listByRange(options: UsageRange = {}): UsageRun[] {
+    return this.readRange(options);
+  }
+  listBySession(sessionId: string, options: UsageRange = {}): UsageRun[] {
+    return this.readRange(options, sessionId);
+  }
+  private readRange({ since, until, limit }: UsageRange, sessionId?: string): UsageRun[] {
+    const conditions: string[] = [];
+    const params: (string | number)[] = [];
+    if (sessionId !== undefined) {
+      conditions.push('session_id = ?');
+      params.push(sessionId);
+    }
+    if (since !== undefined) {
+      conditions.push('started_at >= ?');
+      params.push(since);
+    }
+    if (until !== undefined) {
+      conditions.push('started_at <= ?');
+      params.push(until);
+    }
+    const where = conditions.length ? 'WHERE ' + conditions.join(' AND ') : '';
+    const order =
+      sessionId === undefined ? 'started_at DESC, run_id DESC' : 'started_at ASC, rowid ASC';
+    const size = limit ?? (sessionId === undefined ? 50_000 : 5_000);
+    const rows = this.db
+      .prepare(`SELECT data FROM usage_runs ${where} ORDER BY ${order} LIMIT ?`)
+      .iterate(...params, Math.max(0, Math.min(100_000, Math.trunc(size) || 0)));
+    const runs: UsageRun[] = [];
+    for (const row of rows) {
+      try {
+        const run = JSON.parse(String(row.data)) as UsageRun;
+        if (!validSnapshot(run)) continue;
+        runs.push(run);
+      } catch {
+        // A damaged snapshot must not hide the rest of the history.
+      }
+    }
+    return runs;
   }
   get(sessionId: string, runId: string): UsageRun | undefined {
     const row = this.db

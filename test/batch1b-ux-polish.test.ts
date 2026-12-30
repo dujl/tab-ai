@@ -11,7 +11,7 @@ import { taskDisplayState, taskDisplayLabel } from '../src/web/public/workbench.
 import { isHistory } from '../src/web/public/work-navigation.js';
 import { createTranscriptView } from '../src/web/public/transcript-view.js';
 
-import { node, diffControlIds } from './dashboard-dom.js';
+import { node, diffControlIds, analyticsControlIds } from './dashboard-dom.js';
 
 test('highlight tokens preserve source, including markup, CRLF and fallback text', () => {
   const code = node('code');
@@ -338,6 +338,7 @@ test('all 349 original dashboard IDs remain and all new controls have unique IDs
     'split-watch-resizer',
     'continue-from-task',
     ...diffControlIds,
+    ...analyticsControlIds,
   ])
     assert.ok(unique.delete(key), key);
   assert.equal(unique.size, 349);
