@@ -31,8 +31,7 @@ export function interactiveTask(
     executionMode: 'interactive',
     ...(session.titleRevision ? { titleRevision: session.titleRevision } : {}),
     title:
-      !session.titleRevision &&
-      /^【tab-ai (?:话题交付摘要|话题阶段汇报)/.test(session.title ?? '')
+      !session.titleRevision && /^【tab-ai (?:话题交付摘要|话题阶段汇报)/.test(session.title ?? '')
         ? '群主任务'
         : (session.title ?? `${session.agent} 任务`),
     objective: session.topicObjective ?? firstTask ?? '',

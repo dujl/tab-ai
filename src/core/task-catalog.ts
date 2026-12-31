@@ -132,8 +132,7 @@ export function taskCatalog(
       parent = id ? byId.get(id) : undefined;
     const objective = s.topicObjective?.trim() || firstTask(s.id)?.trim() || '';
     const title =
-      !s.titleRevision &&
-      /^【tab-ai (?:话题交付摘要|话题阶段汇报)/.test(s.title ?? '')
+      !s.titleRevision && /^【tab-ai (?:话题交付摘要|话题阶段汇报)/.test(s.title ?? '')
         ? '群主任务'
         : s.title || `${s.agent} 任务`;
     entries.push({

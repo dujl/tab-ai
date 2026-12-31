@@ -63,8 +63,8 @@ test('manager keeps active native work alive beyond the idle window', async (t) 
 for (const kind of ['idle', 'total'] as const) {
   test(`manager audits ${kind} timeout, preserves context and never replays aborted work`, async () => {
     const f = fixture();
-    f.config.turnIdleTimeoutMs = kind === 'idle' ? 100 : 5000;
-    f.config.turnTimeoutMs = kind === 'total' ? 100 : 5000;
+    f.config.turnIdleTimeoutMs = kind === 'idle' ? 200 : 5000;
+    f.config.turnTimeoutMs = kind === 'total' ? 200 : 5000;
     f.agent.handler = async (run) => {
       run.hooks.nativeId('keep-native');
       run.hooks.text('Saved partial result');
@@ -83,7 +83,7 @@ for (const kind of ['idle', 'total'] as const) {
       const events = f.store.events(session.id);
       const timeout = JSON.parse(events.find((e) => e.type === 'turn_timeout')!.text);
       assert.equal(timeout.kind, kind);
-      assert.equal(timeout.limitMs, 100);
+      assert.equal(timeout.limitMs, 200);
       assert.ok(timeout.runId);
       assert.ok(events.some((e) => e.type === 'assistant' && e.text === 'Saved partial result'));
       assert.ok(
@@ -93,6 +93,8 @@ for (const kind of ['idle', 'total'] as const) {
         f.channel.sent.at(-1)!.text,
         kind === 'idle' ? /未收到 Agent 活动/ : /总时长上限/,
       );
+      f.config.turnIdleTimeoutMs = 5000;
+      f.config.turnTimeoutMs = 5000;
       f.agent.handler = async (run) => {
         assert.equal(run.session.nativeId, 'keep-native');
       };
